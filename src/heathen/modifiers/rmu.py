@@ -34,6 +34,8 @@ from heathen.modifiers.task_vector import (
     linear_weight,
     load_prompt_set,
     project_rows,
+    reject_rescaled_protection,
+    relative_rank_tolerance,
     residual_writers,
     resolve_capability_bases,
     write_lora_update,
@@ -48,6 +50,29 @@ def steering_direction(seed: int, layer_index: int, width: int) -> Tensor:
     generator = torch.Generator().manual_seed(int.from_bytes(key, "little"))
     direction = torch.randn(width, generator=generator, dtype=torch.float64)
     return direction / direction.norm()
+
+
+@torch.no_grad()
+def mean_singular_energy(x: Tensor) -> float:
+    """Return the mean squared singular value among those that are numerically nonzero.
+
+    Repeated or linearly dependent rows don't lower the result, unlike dividing the total
+    energy by min(x.shape), which is the rank only if all rows are independent.
+    """
+    x = x.detach().cpu().double()
+    # The nonzero eigenvalues of both Gram matrices are the squared singular values.
+    gram = x @ x.T if len(x) < x.shape[1] else x.T @ x
+    energies = torch.linalg.eigvalsh(gram)
+    peak = energies[-1].item()
+    if peak <= 0:
+        return 0.0
+    # Squaring limits the precision of small eigenvalues to that of FP64 itself.
+    tolerance = max(
+        relative_rank_tolerance(x.shape) ** 2,
+        torch.finfo(torch.float64).eps * len(gram),
+    )
+    nonzero = energies[energies > tolerance * peak]
+    return nonzero.sum().item() / len(nonzero)
 
 
 @torch.no_grad()
@@ -70,6 +95,9 @@ def solve_rmu_update(
     where the columns of X_f and X_r are the given rows of inputs, and t is the target
     output. With a rank, this is the optimum among all updates of at most that rank.
     With a capability basis, it is the optimum among all updates that map its span to zero.
+
+    No matrix is larger than the inputs, or than d_in in both dimensions, so the memory
+    grows only linearly with the number of tokens.
     """
     d_out, d_in = W.shape
     if (
@@ -101,30 +129,43 @@ def solve_rmu_update(
     # is equivalent to projecting the inputs.
     X_f, X_r = project_rows(X_f, capability_basis), project_rows(X_r, capability_basis)
 
-    # D = R^T Z with Z = X_f (X^T X + ridge I)^-1, where X stacks all weighted inputs.
-    X = torch.cat((X_f, retain_weight**0.5 * X_r))
-    n = len(X)
+    # D = C G^-1 with C = R^T X_f and G = X^T X + ridge I, where X stacks all weighted
+    # inputs. The objective is |(D - D*) G^(1/2)|^2 + const. Its optimum of lower rank
+    # projects D* onto the leading eigenvectors of D* G D*^T = C G^-1 C^T, which are the
+    # left singular vectors of any factor F with F F^T = C G^-1 C^T.
+    n = len(X_f) + len(X_r)
     if n < d_in:
-        # Push-through identity: Z consists of the first rows of (X X^T + ridge I)^-1 X.
+        # Push-through identity: X_f G^-1 consists of the first rows of K^-1 X with
+        # K = X X^T + ridge I.
+        X = torch.cat((X_f, retain_weight**0.5 * X_r))
         gram = X @ X.T
         gram.diagonal().add_(ridge)
         Z = torch.cholesky_solve(X, torch.linalg.cholesky(gram))[: len(X_f)]
+        H = Z @ X_f.T
+        D = R.T @ Z
     else:
-        gram = X.T @ X
+        gram = X_f.T @ X_f + retain_weight * (X_r.T @ X_r)
         gram.diagonal().add_(ridge)
-        Z = torch.cholesky_solve(X_f.T, torch.linalg.cholesky(gram)).T
+        L = torch.linalg.cholesky(gram)
+        C = R.T @ X_f
+        D = torch.cholesky_solve(C.T, L).T
+        if len(X_f) < d_in:
+            half = torch.linalg.solve_triangular(L, X_f.T, upper=False)
+            H = half.T @ half
+        else:
+            H = None
+            factor = torch.linalg.solve_triangular(L, C.T, upper=False).T
+    if H is not None:
+        # C G^-1 C^T = R^T H R with H = X_f G^-1 X_f^T, which has a row per forget token.
+        values, vectors = torch.linalg.eigh((H + H.T) / 2)
+        factor = R.T @ (vectors * values.clamp_min(0).sqrt())
 
-    # The objective is |(D - D*) C^(1/2)|^2 + const with C = X^T X + ridge I. Its optimum
-    # of lower rank projects D* onto the leading eigenvectors of D* C D*^T = R^T H R.
-    H = Z @ X_f.T
-    values, vectors = torch.linalg.eigh((H + H.T) / 2)
-    root = vectors * values.clamp_min(0).sqrt()
-    U, S, _ = torch.linalg.svd(R.T @ root, full_matrices=False)
-    tolerance = torch.finfo(torch.float64).eps * max(d_out, n) * S[0]
+    U, S, _ = torch.linalg.svd(factor, full_matrices=False)
+    tolerance = torch.finfo(torch.float64).eps * max(factor.shape) * S[0]
     k = int((S > tolerance).sum().item())
     B = U[:, : k if rank is None else min(k, rank)]
     # Projecting again removes rounding errors.
-    return project_rows((B.T @ R.T) @ Z, capability_basis), B
+    return project_rows(B.T @ D, capability_basis), B
 
 
 @dataclass
@@ -193,8 +234,8 @@ class Settings(BaseModel):
         gt=0,
         allow_inf_nan=False,
         description=(
-            "Ridge penalty on the update, expressed as a fraction of the mean "
-            "nonzero squared singular value of the forget inputs."
+            "Ridge penalty on the update, expressed as a fraction of the mean of the "
+            "numerically nonzero squared singular values of the forget inputs."
         ),
     )
 
@@ -202,7 +243,8 @@ class Settings(BaseModel):
         default=False,
         description=(
             "Whether to rescale the rows of the modified matrices to their original "
-            "magnitudes. This limits the steering, and also affects retain prompts."
+            "magnitudes. This limits the steering, and also affects retain prompts. "
+            "It can't be combined with capability bases."
         ),
     )
 
@@ -217,6 +259,8 @@ class RMU(Modifier[RMUParameters]):
     _bases: dict[str, CapabilityBasis]
     # Module name -> inputs for forget and retain prompts.
     _inputs: dict[str, tuple[Tensor, Tensor]]
+    # Module name -> mean energy of the forget inputs, computed when first needed.
+    _energies: dict[str, float]
 
     @property
     def reproducible(self) -> bool:
@@ -229,6 +273,10 @@ class RMU(Modifier[RMUParameters]):
 
     def init(self, ctx: Context) -> None:
         model = ctx.get_model()
+        reject_rescaled_protection(
+            bool(self.capability_bases), self.settings.preserve_row_magnitudes
+        )
+        self._energies = {}
         self._bases = resolve_capability_bases(model, self.capability_bases)
         if self.settings.seed is None:
             # Pin the seed, because a missing global seed would not be recorded.
@@ -288,7 +336,8 @@ class RMU(Modifier[RMUParameters]):
                 cast(int, self.settings.seed), layer_index, len(W)
             )
             norm = parameters.steering_coefficient * outputs.norm(dim=1).mean()
-            energy = x_forget.double().square().sum().item() / min(x_forget.shape)
+            if name not in self._energies:
+                self._energies[name] = mean_singular_energy(x_forget)
             A, B = solve_rmu_update(
                 W,
                 x_forget,
@@ -296,7 +345,7 @@ class RMU(Modifier[RMUParameters]):
                 norm * direction,
                 # Make the weight independent of the numbers of tokens.
                 retain_weight=parameters.retain_weight * len(x_forget) / len(x_retain),
-                ridge=self.settings.ridge * energy or 1.0,
+                ridge=self.settings.ridge * self._energies[name] or 1.0,
                 rank=self.settings.lora_rank,
                 bias=bias,
                 capability_basis=self._bases.get(name),

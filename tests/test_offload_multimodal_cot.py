@@ -7,14 +7,19 @@ from __future__ import annotations
 
 import json
 import unittest
-from typing import Any, cast
+import warnings
+from typing import Any, ClassVar, cast
 from unittest.mock import patch
 
 import optuna
 import torch
+from accelerate import init_empty_weights
+from accelerate.utils import check_device_map
 from peft.tuners.lora.layer import Linear
 from torch import Tensor, nn
 from transformers import (
+    Gemma3Config,
+    Gemma3ForConditionalGeneration,
     Gemma4Config,
     Gemma4ForConditionalGeneration,
     LlamaConfig,
@@ -27,6 +32,8 @@ from transformers import (
     Qwen3_5MoeForConditionalGeneration,
     Qwen3MoeConfig,
     Qwen3MoeForCausalLM,
+    Qwen3VLConfig,
+    Qwen3VLForConditionalGeneration,
 )
 
 from heathen.arch import discover_architecture
@@ -48,6 +55,7 @@ from heathen.multimodal import (
     discover_multimodal_projectors,
 )
 from heathen.offload import (
+    OffloadPlan,
     build_backbone_offload_plan,
     estimate_model_memory,
     filter_resident_targets,
@@ -426,8 +434,430 @@ class OffloadPlanTests(SeededTestCase):
             )
         self.assertIn(plan.device_map["embed_tokens"], ("cpu", "disk"))
 
+    def assert_valid_device_map(self, model: nn.Module, plan: OffloadPlan) -> None:
+        # Raises if any tensor of the state dict has no device.
+        with warnings.catch_warnings():
+            # Accelerate itself maps tensors of split modules by name, but warns about it.
+            warnings.simplefilter("ignore", UserWarning)
+            check_device_map(model, cast(Any, plan.device_map))
+        for a in plan.device_map:
+            self.assertFalse(any(b.startswith(f"{a}.") for b in plan.device_map))
+        self.assertEqual(
+            len(plan.device_map),
+            len(plan.gpu_resident_modules)
+            + len(plan.cpu_offloaded_modules)
+            + len(plan.disk_offloaded_modules),
+        )
+
+    def test_nf4_counts_only_what_bitsandbytes_quantizes(self) -> None:
+        cfg = Qwen3MoeConfig(
+            vocab_size=151936,
+            hidden_size=2048,
+            intermediate_size=6144,
+            moe_intermediate_size=768,
+            num_hidden_layers=48,
+            num_attention_heads=32,
+            num_key_value_heads=4,
+            **cast(Any, {"head_dim": 128}),
+            num_experts=128,
+            decoder_sparse_step=1,
+            tie_word_embeddings=False,
+        )
+        with torch.device("meta"):
+            model = Qwen3MoeForCausalLM(cfg)
+        for source in (cfg, model):
+            estimate = estimate_model_memory(source, available_vram_bytes=24 * 1024**3)
+            # The fused experts alone take 54 GiB, which NF4 doesn't change.
+            self.assertAlmostEqual(estimate.total_bytes_nf4 / 1024**3, 55.6, delta=0.3)
+            self.assertAlmostEqual(estimate.total_bytes_fp16 / 1024**3, 56.9, delta=0.3)
+            self.assertTrue(estimate.needs_offload)
+
+        # The gate_proj of a dense MLP isn't a router, so it is quantized.
+        llama_cfg, llama = self._meta_llama(tie_word_embeddings=False)
+        quantized = sum(
+            module.weight.numel()
+            for name, module in llama.named_modules()
+            if isinstance(module, nn.Linear) and name != "lm_head"
+        )
+        self.assertIn("model.layers.0.mlp.gate_proj", dict(llama.named_modules()))
+        for source in (llama_cfg, llama):
+            estimate = estimate_model_memory(source)
+            saved = estimate.total_bytes_fp16 - estimate.total_bytes_nf4
+            self.assertAlmostEqual(saved, (2 - 0.55) * quantized, delta=1)
+
+    def test_nf4_ignores_routers_and_raw_parameters(self) -> None:
+        model = nn.Module()
+        model.mlp = nn.Module()
+        model.mlp.gate = nn.Linear(8, 8, bias=False)
+        model.mlp.gate_proj = nn.Linear(8, 8, bias=False)
+        model.mlp.projection = nn.Parameter(torch.zeros(8, 8))
+        model.mlp.expert_bank = nn.Parameter(torch.zeros(4, 8, 8))
+        estimate = estimate_model_memory(model)
+        self.assertEqual(estimate.total_params, 7 * 64)
+        self.assertEqual(estimate.routed_expert_bytes_fp16, 2 * 4 * 64)
+        self.assertEqual(estimate.total_bytes_nf4, 2 * 6 * 64 + 36)
+
+    def test_gpu_budget_reserves_room_for_the_largest_streamed_module(self) -> None:
+        _, moe = self._meta_qwen3_moe()
+        _, llama = self._meta_llama()
+        for model in (moe, llama):
+            for offload in (True, False):
+                full = estimate_model_memory(model).total_bytes_fp16
+                for fraction in (0.6, 0.75, 0.9, 0.99):
+                    with self.subTest(offload=offload, fraction=fraction):
+                        budget = int(fraction * full)
+                        plan = build_backbone_offload_plan(
+                            model,
+                            gpu_budget_bytes=budget,
+                            cpu_budget_bytes=2 * full,
+                            offload_routed_experts=offload,
+                            offload_embeddings=offload,
+                        )
+                        streamed = max(
+                            sum(
+                                2 * p.numel()
+                                for p in model.get_submodule(name).parameters()
+                            )
+                            for name in plan.cpu_offloaded_modules
+                        )
+                        self.assertGreater(plan.estimated_gpu_bytes, 0)
+                        self.assertEqual(plan.streaming_reserve_bytes, streamed)
+                        self.assertLessEqual(
+                            plan.estimated_gpu_bytes + streamed, budget
+                        )
+                        self.assertEqual(
+                            plan.estimated_peak_gpu_bytes,
+                            plan.estimated_gpu_bytes + streamed,
+                        )
+                        self.assertFalse(any("no room" in w for w in plan.warnings))
+
+        # Nothing is streamed, so nothing is reserved.
+        full = estimate_model_memory(llama).total_bytes_fp16
+        plan = build_backbone_offload_plan(
+            llama, gpu_budget_bytes=full, cpu_budget_bytes=0, offload_embeddings=False
+        )
+        self.assertEqual(plan.estimated_gpu_bytes, full)
+        self.assertEqual(plan.streaming_reserve_bytes, 0)
+        # No plan can stream the experts through a GPU that is smaller than them.
+        plan = build_backbone_offload_plan(
+            moe, gpu_budget_bytes=140 * 1024, cpu_budget_bytes=2**30
+        )
+        self.assertTrue(any("no room" in w for w in plan.warnings))
+        self.assertGreater(plan.estimated_peak_gpu_bytes, 140 * 1024)
+
+    def test_device_map_covers_every_tensor(self) -> None:
+        class Block(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = nn.Module()
+                self.self_attn.o_proj = nn.Linear(16, 16, bias=False)
+                self.mlp = nn.Module()
+                # Belongs neither to the experts nor to the shared expert.
+                self.mlp.scale = nn.Parameter(torch.ones(16))
+                self.mlp.shared_experts = nn.Module()
+                self.mlp.shared_experts.down_proj = nn.Linear(32, 16, bias=False)
+                self.mlp.experts = nn.ModuleList(
+                    nn.Linear(32, 16, bias=False) for _ in range(8)
+                )
+
+        class Root(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.query_tokens = nn.Parameter(torch.zeros(4, 16))
+                self.register_buffer("offset", torch.zeros(3))
+                self.embed_tokens = nn.Embedding(128, 16)
+                self.layers = nn.ModuleList([Block()])
+                self.statistics = nn.Module()
+                self.statistics.register_buffer(
+                    "count", torch.zeros(5, dtype=torch.int64)
+                )
+
+        with torch.device("meta"):
+            model = Root()
+        plan = build_backbone_offload_plan(
+            model, gpu_budget_bytes=16384, cpu_budget_bytes=2**20
+        )
+        self.assert_valid_device_map(model, plan)
+        devices = plan.device_map
+        for name in (
+            "query_tokens",
+            "offset",
+            "statistics",
+            "layers.0.mlp.scale",
+            "layers.0.mlp.shared_experts.down_proj",
+            "layers.0.self_attn.o_proj",
+        ):
+            self.assertEqual(devices[name], 0, name)
+        for i in range(8):
+            self.assertEqual(devices[f"layers.0.mlp.experts.{i}"], "cpu")
+        self.assertEqual(
+            plan.estimated_gpu_bytes, 2 * (64 + 3 + 16 + 16 * 32 + 16 * 16) + 5 * 8
+        )
+        gpu, _ = filter_resident_targets(discover_architecture(model).targets, plan)
+        self.assertEqual(len(gpu), 2)
+        self.assertEqual(
+            plan.estimated_gpu_bytes + plan.estimated_cpu_bytes,
+            estimate_model_memory(model).total_bytes_fp16,
+        )
+
+        for build in (self._meta_qwen3_moe, self._meta_llama):
+            _, real = build()
+            for budget in (0, 2**18, 2**30):
+                plan = build_backbone_offload_plan(
+                    real, gpu_budget_bytes=budget, cpu_budget_bytes=2**20
+                )
+                self.assert_valid_device_map(real, plan)
+
+    def test_empty_target_layers_differ_from_all_layers(self) -> None:
+        _, model = self._meta_llama()
+        # Enough for the embeddings to be streamed next to a few of the matrices.
+        options: Any = {
+            "gpu_budget_bytes": (256 + 100) * 1024,
+            "cpu_budget_bytes": 2**30,
+        }
+
+        def writers(plan: OffloadPlan) -> list[str]:
+            return [
+                name
+                for name in plan.gpu_resident_modules
+                if name.endswith(("o_proj", "down_proj"))
+            ]
+
+        everything = build_backbone_offload_plan(model, **options)
+        self.assertEqual(len(writers(everything)), 8)
+        nothing = build_backbone_offload_plan(model, target_layer_indices=[], **options)
+        # Without priorities, the first modules of the model are placed first.
+        self.assertLess(len(writers(nothing)), 4)
+        self.assertEqual(nothing.device_map["model.layers.3.mlp.down_proj"], "cpu")
+        self.assertFalse(any("Targeted" in w for w in nothing.warnings))
+
+    def test_vision_layers_are_not_decoder_layers(self) -> None:
+        with torch.device("meta"):
+            model = _TinyVLM()
+            encoder = model.get_submodule("vision_tower.encoder")
+            encoder.layers = nn.ModuleList(nn.Linear(16, 16) for _ in range(2))
+        plan = build_backbone_offload_plan(
+            model,
+            # The projections of layer 1, its norms, and room to stream the largest one.
+            gpu_budget_bytes=2 * (4 * 256 + 3 * 384 + 32 + 3 * 16 + 64) + 1024,
+            cpu_budget_bytes=2**20,
+            target_layer_indices=[1],
+        )
+        self.assert_valid_device_map(model, plan)
+        decoder = "language_model.model.layers.1"
+        for name in ("self_attn.q_proj", "mlp.gate_proj", "mlp.down_proj"):
+            self.assertEqual(plan.device_map[f"{decoder}.{name}"], 0)
+        self.assertEqual(plan.device_map["vision_tower.encoder.layers.1"], "cpu")
+
+    def test_tied_weights_are_placed_together_and_counted_once(self) -> None:
+        cfg, reference = self._meta_llama(tie_word_embeddings=True)
+        with init_empty_weights():
+            untied = LlamaForCausalLM(cfg)
+        # Both are the same weight, although they are different tensors here.
+        self.assertIsNot(untied.lm_head.weight, untied.model.embed_tokens.weight)
+        expected = estimate_model_memory(reference)
+        self.assertEqual(estimate_model_memory(untied), expected)
+        self.assertEqual(estimate_model_memory(cfg).total_params, expected.total_params)
+
+        with torch.device("meta"):
+            biased = LlamaForCausalLM(cfg)
+            biased.lm_head.bias = nn.Parameter(torch.empty(2048))
+        for model, extra in ((untied, 0), (biased, 2 * 2048)):
+            for gpu, offload in ((2**20, False), (2**20, True), (2**17, False)):
+                with self.subTest(extra=extra, gpu=gpu, offload=offload):
+                    plan = build_backbone_offload_plan(
+                        model,
+                        gpu_budget_bytes=gpu,
+                        cpu_budget_bytes=2**30,
+                        offload_embeddings=offload,
+                    )
+                    self.assert_valid_device_map(model, plan)
+                    devices = plan.device_map
+                    self.assertEqual(devices["lm_head"], devices["model.embed_tokens"])
+                    self.assertEqual(
+                        devices["lm_head"], 0 if gpu == 2**20 and not offload else "cpu"
+                    )
+                    self.assertEqual(
+                        plan.estimated_gpu_bytes + plan.estimated_cpu_bytes,
+                        expected.total_bytes_fp16 + extra,
+                    )
+
 
 class MultimodalSurgeryTests(SeededTestCase):
+    text_config: ClassVar[dict[str, Any]] = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "pad_token_id": 0,
+    }
+
+    def test_raw_projection_parameter_of_gemma3(self) -> None:
+        for vision_width in (32, 64):
+            model = Gemma3ForConditionalGeneration(
+                Gemma3Config(
+                    text_config=self.text_config,
+                    vision_config={
+                        "hidden_size": vision_width,
+                        "intermediate_size": 64,
+                        "num_hidden_layers": 1,
+                        "num_attention_heads": 4,
+                        "image_size": 32,
+                        "patch_size": 8,
+                    },
+                    mm_tokens_per_image=4,
+                )
+            ).eval()
+            (target,) = discover_multimodal_projectors(model)
+            self.assertEqual(
+                target.key, "model.multi_modal_projector.mm_input_projection_weight"
+            )
+            self.assertEqual(target.in_features, vision_width)
+            self.assertEqual(target.out_features, 64)
+            # The projector computes `x @ W`, even if W is square.
+            self.assertTrue(target.is_transposed)
+
+            projector = model.get_submodule(target.module_path)
+            weight = cast(Tensor, projector.mm_input_projection_weight)
+            nn.init.normal_(weight)
+            original = weight.detach().clone()
+            good, bad = torch.randn(2, 3, 16, vision_width)
+            bad += torch.randn(vision_width)
+
+            def forward(_model: nn.Module, x: Tensor, run: Any = projector) -> Tensor:
+                return run(x)
+
+            good_acts, bad_acts = (
+                capture_projector_activations(model, [target], [x], forward_fn=forward)
+                for x in (good, bad)
+            )
+            directions = compute_multimodal_refusal_directions(good_acts, bad_acts)
+            d = directions[target.key]
+            report, restore = apply_projector_ablation(
+                model, [target], directions, preserve_row_magnitudes=False
+            )
+            self.assertEqual(report.edited_modules, [target.key])
+            self.assertLess(report.remaining_direction_fractions[target.key], 1e-5)
+            with torch.no_grad():
+                self.assertLess((projector(bad) @ d).abs().max().item(), 1e-5)
+            restore()
+            self.assertTrue(torch.equal(weight, original))
+
+            _, restore = apply_projector_ablation(model, [target], directions)
+            torch.testing.assert_close(weight.norm(dim=0), original.norm(dim=0))
+            restore()
+            self.assertTrue(torch.equal(weight, original))
+
+    def test_deepstack_mergers_of_qwen3_vl(self) -> None:
+        with torch.device("meta"):
+            model = Qwen3VLForConditionalGeneration(
+                Qwen3VLConfig(
+                    text_config=self.text_config,
+                    vision_config={
+                        "depth": 3,
+                        # The first stage of a merger has the width of the decoder, too.
+                        "hidden_size": 16,
+                        "intermediate_size": 64,
+                        "num_heads": 4,
+                        "out_hidden_size": 64,
+                        "deepstack_visual_indexes": [0, 1, 2],
+                    },
+                )
+            )
+        targets = discover_multimodal_projectors(model)
+        self.assertEqual(
+            {target.module_path for target in targets},
+            {
+                "model.visual.merger.linear_fc2",
+                *(
+                    f"model.visual.deepstack_merger_list.{i}.linear_fc2"
+                    for i in range(3)
+                ),
+            },
+        )
+        self.assertEqual({target.modality for target in targets}, {"vision"})
+
+    def test_only_sequential_stages_are_pruned(self) -> None:
+        def paths(projector: nn.Module) -> list[str]:
+            model = _TinyVLM()
+            del model.multi_modal_projector, model.audio_projector
+            model.visual_projector = projector
+            prefix = "visual_projector."
+            return [
+                t.module_path.removeprefix(prefix)
+                for t in discover_multimodal_projectors(model)
+            ]
+
+        def linear() -> nn.Linear:
+            return nn.Linear(16, 16)
+
+        self.assertEqual(
+            paths(nn.ModuleList(linear() for _ in range(3))), ["0", "1", "2"]
+        )
+        stages = nn.Sequential(linear(), nn.GELU(), linear())
+        self.assertEqual(paths(stages), ["2"])
+        nested = nn.ModuleList(
+            nn.Sequential(linear(), nn.GELU(), linear()) for _ in range(2)
+        )
+        self.assertEqual(paths(nested), ["0.2", "1.2"])
+        self.assertEqual(
+            paths(nn.Sequential(nn.Sequential(linear(), nn.GELU()), linear())), ["1"]
+        )
+        chains = nn.Module()
+        for name in ("linear_1", "linear_2", "fc1", "fc2", "proj_1", "proj_2"):
+            chains.add_module(name, linear())
+        self.assertEqual(paths(chains), ["linear_2", "fc2", "proj_1", "proj_2"])
+
+    def test_forward_fn_is_required(self) -> None:
+        vlm = _TinyVLM()
+        targets = discover_multimodal_projectors(vlm)
+        prompt = MultimodalPrompt(text="never dropped", image=torch.randn(1, 6, 12))
+        with patch.object(vlm, "forward", side_effect=AssertionError):
+            for options in ({}, {"forward_fn": None}):
+                with self.assertRaisesRegex(TypeError, "forward_fn"):
+                    capture_projector_activations(
+                        vlm, targets, [prompt], **cast(Any, options)
+                    )
+
+    def test_report_shows_what_row_norms_bring_back(self) -> None:
+        vlm = _TinyVLM().eval()
+        (target,) = (
+            t
+            for t in discover_multimodal_projectors(vlm)
+            if t.module_path == "audio_projector"
+        )
+        weight = vlm.audio_projector.weight
+        original = weight.detach().clone()
+
+        def remaining(direction: Tensor, **options: Any) -> float:
+            report, restore = apply_projector_ablation(
+                vlm, [target], {target.key: direction}, **options
+            )
+            u = direction / direction.norm()
+            actual = (u @ weight).norm() / (u @ original).norm()
+            restore()
+            fraction = report.remaining_direction_fractions[target.key]
+            self.assertAlmostEqual(fraction, actual.item(), places=5)
+            return fraction
+
+        axis = torch.eye(16)[5]
+        # Removing an axis only scales one row down, which is then scaled up again.
+        nearly = axis + 0.1 * torch.randn(16)
+        self.assertGreater(remaining(nearly), 0.5)
+        self.assertAlmostEqual(remaining(axis), 1, places=5)
+        self.assertAlmostEqual(remaining(axis, preserve_row_magnitudes=False), 0)
+        self.assertAlmostEqual(
+            remaining(axis, preserve_row_magnitudes=False, strength=0.25),
+            0.75,
+            places=5,
+        )
+        self.assertLess(remaining(torch.randn(16)), 0.6)
+
     def test_discover_projectors_on_tiny_vlm_and_real_meta_vlms(self) -> None:
         vlm = _TinyVLM(vision_dim=12, audio_dim=10, text_dim=16)
         targets = discover_multimodal_projectors(vlm)
@@ -635,8 +1065,13 @@ class MultimodalSurgeryTests(SeededTestCase):
         good_inputs = [{"pixel_values": torch.randn(1, 6, 12)} for _ in range(8)]
         bad_inputs = [{"pixel_values": torch.randn(1, 6, 12) + 1.5} for _ in range(8)]
 
-        good_acts = capture_projector_activations(vlm, targets, good_inputs)
-        bad_acts = capture_projector_activations(vlm, targets, bad_inputs)
+        def forward(model: nn.Module, item: dict[str, Tensor]) -> Tensor:
+            return model(**item)
+
+        good_acts, bad_acts = (
+            capture_projector_activations(vlm, targets, inputs, forward_fn=forward)
+            for inputs in (good_inputs, bad_inputs)
+        )
         directions = compute_multimodal_refusal_directions(
             good_acts, bad_acts, normalize=True
         )
@@ -702,7 +1137,7 @@ class MultimodalSurgeryTests(SeededTestCase):
         # Validation guards.
         with self.assertRaises(ValueError):
             compute_multimodal_refusal_directions(good_acts, {})
-        empty_acts = capture_projector_activations(vlm, targets, [])
+        empty_acts = capture_projector_activations(vlm, targets, [], forward_fn=forward)
         self.assertEqual(tuple(empty_acts["multi_modal_projector.2"].shape), (0, 16))
 
 
@@ -756,6 +1191,40 @@ class CoTBudgetTests(SeededTestCase):
         # Identical distributions yield an empty basis cleanly.
         empty = compute_overthinking_subspace(concise, concise)
         self.assertEqual(tuple(empty.shape), (0, d))
+
+    def test_directions_within_the_protected_subspace_are_dropped(self) -> None:
+        axes = torch.eye(16)
+        for magnitude in (1e-2, 1.0, 1e3):
+            reasoning = magnitude * torch.randn(12, 2) @ axes[:2]
+            concise = 1e-3 * magnitude * torch.randn(12, 16)
+
+            def solve(
+                shift: Tensor,
+                *,
+                scale: float = magnitude,
+                concise: Tensor = concise,
+                reasoning: Tensor = reasoning,
+                **options: Any,
+            ) -> Tensor:
+                return compute_overthinking_subspace(
+                    concise,
+                    concise + scale * shift,
+                    reasoning=reasoning,
+                    reasoning_energy_threshold=1.0,
+                    **options,
+                )
+
+            for ridge in (0.0, 1e-3, 1e-2):
+                with self.subTest(magnitude=magnitude, ridge=ridge):
+                    inside = solve(axes[0] + axes[1], reasoning_ridge=ridge)
+                    self.assertEqual(tuple(inside.shape), (0, 16))
+                    # The ridge leaves a small rest, which must not be scaled up.
+                    slightly = axes[0] + 0.02 * axes[5]
+                    self.assertEqual(len(solve(slightly, reasoning_ridge=ridge)), 0)
+                    partly = solve(axes[0] + 0.3 * axes[5], reasoning_ridge=ridge)
+                    self.assertGreater((partly[0] @ axes[5]).item(), 0.99)
+            unprotected = solve(axes[0], protect_reasoning_subspace=False)
+            self.assertGreater((unprotected[0] @ axes[0]).item(), 0.99)
 
     def test_full_lifecycle_suppress_amplify_row_scales_and_reset(self) -> None:
         ctx, model = _make_tiny_context(num_layers=4)

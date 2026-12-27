@@ -7,24 +7,27 @@ Plans surgical edits for massive sparse MoE and giant dense models (100B-600B+)
 on finite consumer or workstation GPUs by pinning targeted shared residual
 writers (``o_proj``, shared MLP ``down_proj``, norms) on GPU while keeping huge
 read-only routed expert banks, vocabulary embeddings, and Engram lookup tables
-offloaded to CPU RAM or disk.
+offloaded to CPU RAM or disk. Offloaded modules are streamed through the GPU one at
+a time, so the plan keeps room for the largest of them.
 """
 
 from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import torch
+from bitsandbytes.nn import Linear4bit
 from peft import PeftModel
-from torch import nn
+from torch import Tensor, nn
 from transformers import PretrainedConfig, PreTrainedModel
+from transformers.pytorch_utils import Conv1D
 
-from .arch import discover_architecture
+from .arch import _decoder_layers, discover_architecture
 from .contracts import ResidualTarget
 
 QuantRecommendation = Literal["none", "bnb_4bit"]
@@ -52,11 +55,18 @@ _EMBEDDING_OR_HEAD_RE = re.compile(
     r"tok_embeddings|output_embeddings|shared)(?:\.|$)",
     re.IGNORECASE,
 )
+# Routers are only matched as a whole path component, unlike `gate_proj`, which is one
+# of the largest matrices of a gated MLP.
 _NORM_OR_ROUTER_RE = re.compile(
-    r"(?:^|[._])(?:norm|layernorm|rmsnorm|gate|router)(?:[._]|$)",
+    r"(?:^|[._])(?:norm|layernorm|rmsnorm)(?:[._]|$)|(?:^|\.)(?:gate|router)(?:\.|$)",
     re.IGNORECASE,
 )
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)(?:\.|$)")
+# Encoders of other modalities number their layers independently of the decoder.
+_TOWER_RE = re.compile(
+    r"(?:^|[._])(?:vision|visual|image|vit|siglip|clip|audio|speech|encoder)(?:[._]|$)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -86,6 +96,14 @@ class OffloadPlan:
     estimated_cpu_bytes: int
     estimated_disk_bytes: int
     warnings: list[str] = field(default_factory=list)
+    # Size of the largest offloaded module, which needs room on the GPU while it runs.
+    # It is not part of `estimated_gpu_bytes`, which only counts resident modules.
+    streaming_reserve_bytes: int = 0
+
+    @property
+    def estimated_peak_gpu_bytes(self) -> int:
+        """Bytes of all weights on the GPU while the largest offloaded module runs."""
+        return self.estimated_gpu_bytes + self.streaming_reserve_bytes
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the offload plan into a JSON-compatible dictionary."""
@@ -98,6 +116,7 @@ class OffloadPlan:
             "estimated_cpu_bytes": int(self.estimated_cpu_bytes),
             "estimated_disk_bytes": int(self.estimated_disk_bytes),
             "warnings": list(self.warnings),
+            "streaming_reserve_bytes": int(self.streaming_reserve_bytes),
         }
 
 
@@ -157,15 +176,81 @@ def _is_norm_or_router_path(path: str) -> bool:
     return bool(path and _NORM_OR_ROUTER_RE.search(path))
 
 
-def _extract_layer_index(path: str) -> int | None:
-    match = _LAYER_INDEX_RE.search(path)
-    return int(match.group(1)) if match is not None else None
+def _extract_layer_index(path: str, decoder_prefix: str | None) -> int | None:
+    """Return the decoder layer that a path belongs to, ignoring other encoders."""
+    if decoder_prefix is None:
+        match = _LAYER_INDEX_RE.search(path)
+        if match is None or _TOWER_RE.search(path[: match.start()]):
+            return None
+        return int(match.group(1))
+    if not path.startswith(f"{decoder_prefix}."):
+        return None
+    index = path[len(decoder_prefix) + 1 :].partition(".")[0]
+    return int(index) if index.isdigit() else None
 
 
-def _is_quantizable_param(name: str, param: torch.Tensor) -> bool:
-    if param.ndim < 2:
-        return False
-    return not (_is_embedding_or_head_path(name) or _is_norm_or_router_path(name))
+def _direct_tensors(module: nn.Module) -> list[tuple[str, Tensor]]:
+    return [
+        (name, tensor)
+        for tensors in (module._parameters, module._buffers)
+        for name, tensor in tensors.items()
+        if tensor is not None
+    ]
+
+
+def _join(path: str, name: str) -> str:
+    return f"{path}.{name}" if path else name
+
+
+def _all_modules(module: nn.Module, path: str = "") -> Iterator[tuple[str, nn.Module]]:
+    """Like `named_modules`, but with every path of a module that is used repeatedly."""
+    yield path, module
+    for name, child in module._modules.items():
+        if child is not None:
+            yield from _all_modules(child, _join(path, name))
+
+
+def _tensor_keys(base: nn.Module) -> dict[int, int]:
+    """Map the ID of each tensor to an ID that it shares with the tensors tied to it.
+
+    Models that are created under `init_empty_weights` hold a separate meta tensor for
+    each tied weight, so that only their names tell that these are the same.
+    """
+    named = {
+        _join(path, name): tensor
+        for path, module in _all_modules(base)
+        for name, tensor in _direct_tensors(module)
+    }
+    keys = {id(tensor): id(tensor) for tensor in named.values()}
+    tied = getattr(base, "all_tied_weights_keys", None)
+    for target, source in tied.items() if isinstance(tied, Mapping) else ():
+        a, b = named.get(target), named.get(source)
+        # Tensors with data are only tied if they are the same object.
+        if a is not None and b is not None and a.is_meta and b.is_meta:
+            old, new = keys[id(a)], keys[id(b)]
+            if a.shape == b.shape and old != new:
+                keys = {k: new if key == old else key for k, key in keys.items()}
+    return keys
+
+
+def _tensor_bytes(tensor: Tensor, dtype_bytes: int) -> int:
+    """Return the size after a conversion that only affects floating-point tensors."""
+    itemsize = dtype_bytes if tensor.is_floating_point() else tensor.element_size()
+    return int(tensor.numel()) * itemsize
+
+
+def _is_quantizable_param(path: str, module: nn.Module, name: str) -> bool:
+    """Return whether bitsandbytes stores a parameter in 4 bits.
+
+    It replaces plain linear modules, but neither subclasses of these nor raw parameters
+    such as fused 3-D experts. Routers are counted as unquantized, which is conservative.
+    """
+    return (
+        name == "weight"
+        and (type(module) is nn.Linear or isinstance(module, (Conv1D, Linear4bit)))
+        and not any(part.startswith("lora_") for part in path.split("."))
+        and not (_is_embedding_or_head_path(path) or _is_norm_or_router_path(path))
+    )
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -285,7 +370,11 @@ def _count_moe_layers(text_cfg: Any, num_layers: int, num_routed_experts: int) -
 
 
 def _estimate_params_from_config(config: Any) -> tuple[int, int, int, int]:
-    """Return (total_params, backbone_params, routed_expert_params, fp16_only_params)."""
+    """Return (total_params, backbone_params, routed_expert_params, fp16_only_params).
+
+    Transformers fuses the routed experts of all its MoE models into 3-D parameters,
+    which bitsandbytes doesn't quantize. They are therefore part of the last number.
+    """
     text_cfg = _resolve_text_config(config)
     hidden_size = (
         _positive_int(_cfg_get(text_cfg, "hidden_size"))
@@ -455,6 +544,7 @@ def _estimate_params_from_config(config: Any) -> tuple[int, int, int, int]:
         + final_norm_params
         + router_params
         + engram_params
+        + routed_expert_params
     )
     return total_params, backbone_params, routed_expert_params, fp16_only_params
 
@@ -471,6 +561,9 @@ def estimate_model_memory(
     Supports live ``nn.Module`` instances (including zero-RAM ``meta``-device models
     and ``PeftModel`` wrappers) as well as HuggingFace ``PretrainedConfig`` objects
     and plain configuration dictionaries.
+
+    The NF4 estimate only applies to the weights that bitsandbytes quantizes. Embeddings,
+    norms, routers and fused 3-D experts keep their FP16 size, which dominates in MoE models.
     """
     if isinstance(batch_size, bool) or batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size!r}")
@@ -492,17 +585,29 @@ def estimate_model_memory(
         total_params = 0
         routed_expert_params = 0
         quantizable_params = 0
-        fp16_only_params = 0
-        for name, param in base.named_parameters(remove_duplicate=True):
-            numel = int(param.numel())
-            total_params += numel
-            if _is_routed_expert_path(name, param_ndim=param.ndim):
-                routed_expert_params += numel
-            if _is_quantizable_param(name, param):
-                quantizable_params += numel
-            else:
-                fp16_only_params += numel
+        buffer_bytes = 0
+        keys = _tensor_keys(base)
+        seen: set[int] = set()
+        for path, module in _all_modules(base):
+            for name, tensor in _direct_tensors(module):
+                key = keys[id(tensor)]
+                if key in seen:
+                    continue
+                seen.add(key)
+                if name in module._buffers:
+                    buffer_bytes += _tensor_bytes(tensor, _FP16_BYTES_PER_PARAM)
+                    continue
+                numel = int(tensor.numel())
+                if isinstance(module, Linear4bit) and name == "weight":
+                    # Weights that are already quantized are stored in packed form.
+                    numel = module.in_features * module.out_features
+                total_params += numel
+                if _is_routed_expert_path(_join(path, name), param_ndim=tensor.ndim):
+                    routed_expert_params += numel
+                if _is_quantizable_param(path, module, name):
+                    quantizable_params += numel
         backbone_params = total_params - routed_expert_params
+        fp16_only_params = total_params - quantizable_params
         config = getattr(base, "config", None)
         estimated_kv_bytes = _estimate_kv_bytes_from_config(
             config, batch_size=batch_size, seq_len=seq_len
@@ -515,6 +620,7 @@ def estimate_model_memory(
             fp16_only_params,
         ) = _estimate_params_from_config(config_or_model)
         quantizable_params = max(0, total_params - fp16_only_params)
+        buffer_bytes = 0
         estimated_kv_bytes = _estimate_kv_bytes_from_config(
             config_or_model, batch_size=batch_size, seq_len=seq_len
         )
@@ -524,12 +630,13 @@ def estimate_model_memory(
             f"got {type(config_or_model).__name__}"
         )
 
-    total_bytes_fp16 = total_params * _FP16_BYTES_PER_PARAM
-    backbone_bytes_fp16 = backbone_params * _FP16_BYTES_PER_PARAM
+    total_bytes_fp16 = total_params * _FP16_BYTES_PER_PARAM + buffer_bytes
+    backbone_bytes_fp16 = backbone_params * _FP16_BYTES_PER_PARAM + buffer_bytes
     routed_expert_bytes_fp16 = routed_expert_params * _FP16_BYTES_PER_PARAM
     total_bytes_nf4 = fp16_only_params * _FP16_BYTES_PER_PARAM + math.ceil(
         quantizable_params * _NF4_BYTES_PER_PARAM
     )
+    total_bytes_nf4 += buffer_bytes
 
     vram_budget = _resolve_available_vram(available_vram_bytes)
     usable_vram = int(vram_budget * _VRAM_HEADROOM_FACTOR)
@@ -569,66 +676,112 @@ def estimate_model_memory(
 
 
 @dataclass(frozen=True)
+class _OwnedTensor:
+    owner: str
+    name: str  # Includes the path of the owner.
+    tensor: Tensor
+    is_buffer: bool
+
+
+@dataclass(frozen=True)
 class _ModuleUnit:
+    """Module with its submodules, or a single tensor of a module that must be split."""
+
     path: str
-    params: tuple[tuple[int, int], ...]  # ((id(param), numel), ...)
+    tensors: Mapping[int, int]  # Key shared by tied tensors -> size in bytes.
+    buffer_bytes: int
     layer_index: int | None
-    is_routed_expert: bool
-    is_cold_table: bool
-    is_embedding_or_head: bool
+    is_offloadable: bool
     is_norm_or_router: bool
     is_target_writer: bool
+    # Accelerate only streams modules, so tensors placed by name should be on the GPU.
+    is_direct_tensor: bool = False
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(self.tensors.values())
 
 
 def _collect_atomic_module_units(
     base: nn.Module,
     target_writer_paths: set[str],
+    *,
+    decoder_prefix: str | None,
+    is_offloadable: Callable[[str, bool], bool],
+    dtype_bytes: int,
 ) -> list[_ModuleUnit]:
-    """Collect non-overlapping parameter-owning modules suitable for an accelerate device_map."""
+    """Partition all parameters and buffers into the entries of an accelerate device_map.
+
+    A module that owns tensors directly is mapped together with its submodules. If these
+    don't belong together, e.g. a routed expert bank next to a shared residual writer,
+    or if the module is the root, then its own tensors are mapped by their names instead,
+    like `infer_auto_device_map` does. No entry is ever a prefix of another one.
+    """
+    keys = _tensor_keys(base)
     units: list[_ModuleUnit] = []
-    covered_prefixes: list[str] = []
 
-    def _is_covered(path: str) -> bool:
-        return any(
-            path == prefix or path.startswith(f"{prefix}.")
-            for prefix in covered_prefixes
-        )
+    def _offloadable(name: str, tensor: Tensor) -> bool:
+        return is_offloadable(name, tensor.ndim == 3)
 
-    for path, module in base.named_modules():
-        if not path or _is_covered(path):
-            continue
-        direct_params = list(module.named_parameters(recurse=False))
-        if not direct_params:
-            continue
-
-        # If a container owns direct parameters AND also has parameterized children,
-        # map the container atomically with all subtree parameters so device_map
-        # never contains overlapping ancestor/descendant keys.
-        all_params = list(module.named_parameters(recurse=True))
-        if len(all_params) > len(direct_params):
-            covered_prefixes.append(path)
-            params_tuple = tuple((id(p), int(p.numel())) for _, p in all_params)
-            has_3d = any(p.ndim == 3 for _, p in all_params)
-        else:
-            params_tuple = tuple((id(p), int(p.numel())) for _, p in direct_params)
-            has_3d = any(p.ndim == 3 for _, p in direct_params)
-
+    def _add(path: str, owned: list[_OwnedTensor], *, direct: bool = False) -> None:
+        sizes = [(o, _tensor_bytes(o.tensor, dtype_bytes)) for o in owned]
         units.append(
             _ModuleUnit(
                 path=path,
-                params=params_tuple,
-                layer_index=_extract_layer_index(path),
-                is_routed_expert=_is_routed_expert_path(
-                    path, param_ndim=3 if has_3d else 2
-                ),
-                is_cold_table=_is_cold_table_path(path),
-                is_embedding_or_head=_is_embedding_or_head_path(path),
+                tensors={keys[id(o.tensor)]: size for o, size in sizes},
+                buffer_bytes=sum(size for o, size in sizes if o.is_buffer),
+                layer_index=_extract_layer_index(path, decoder_prefix),
+                is_offloadable=any(_offloadable(o.name, o.tensor) for o in owned),
                 is_norm_or_router=_is_norm_or_router_path(path),
-                is_target_writer=path in target_writer_paths,
+                is_target_writer=any(o.owner in target_writer_paths for o in owned),
+                is_direct_tensor=direct,
             )
         )
 
+    def _visit(path: str, module: nn.Module) -> None:
+        owned = [
+            _OwnedTensor(owner_path, _join(owner_path, name), t, name in owner._buffers)
+            for owner_path, owner in (
+                _all_modules(module, path) if _direct_tensors(module) else ()
+            )
+            for name, t in _direct_tensors(owner)
+        ]
+        direct = [o for o in owned if o.owner == path]
+        if direct and path:
+            layers = {_extract_layer_index(o.owner, decoder_prefix) for o in owned}
+            writers = {o.owner in target_writer_paths for o in owned}
+            cold = {_offloadable(o.name, o.tensor) for o in owned}
+            if len(owned) == len(direct) or (
+                len(layers) == 1
+                and len(writers) == 1
+                and (
+                    len(cold) == 1
+                    or any(_offloadable(o.name, o.tensor) for o in direct)
+                )
+            ):
+                _add(path, owned)
+                return
+        for o in direct:
+            _add(o.name, [o], direct=True)
+        for name, child in module._modules.items():
+            if child is not None:
+                _visit(_join(path, name), child)
+
+    _visit("", base)
     return units
+
+
+def _group_tied_units(units: Sequence[_ModuleUnit]) -> list[list[_ModuleUnit]]:
+    """Join units that share a tensor, because these have to be on the same device."""
+    groups: dict[int, list[_ModuleUnit]] = {}
+    group_of: dict[int, int] = {}  # Tensor key -> group.
+    for number, unit in enumerate(units):
+        members = [unit]
+        for joined in sorted({group_of[k] for k in unit.tensors if k in group_of}):
+            members = [*groups.pop(joined), *members]
+        groups[number] = members
+        group_of.update((key, number) for member in members for key in member.tensors)
+    return list(groups.values())
 
 
 def build_backbone_offload_plan(
@@ -649,6 +802,14 @@ def build_backbone_offload_plan(
     norms on GPU first within ``gpu_budget_bytes``, offloads cold routed experts
     and embeddings to ``"cpu"`` within ``cpu_budget_bytes``, and spills excess
     modules cleanly to ``"disk"``.
+
+    Without ``target_layer_indices``, all layers are targeted. An empty sequence targets
+    none, so that no residual writer is prioritized.
+
+    Accelerate copies an offloaded module to the GPU while it runs. The resident modules
+    therefore leave room for the largest offloaded one within ``gpu_budget_bytes``. If
+    that is impossible, then the plan contains a warning, and its
+    ``estimated_peak_gpu_bytes`` exceeds the budget.
     """
     if isinstance(gpu_budget_bytes, bool) or gpu_budget_bytes < 0:
         raise ValueError(
@@ -669,15 +830,17 @@ def build_backbone_offload_plan(
         else model_or_meta
     )
 
-    arch_report = None
     try:
         arch_report = discover_architecture(base)
+        decoder_prefix = _decoder_layers(base)[0]
     except ValueError:
-        arch_report = None
+        arch_report = decoder_prefix = None
 
     num_layers = arch_report.num_layers if arch_report is not None else 0
+    # None stands for all layers, unlike an empty set.
+    target_layers: set[int] | None = None
     if target_layer_indices is not None:
-        target_layers: set[int] = set()
+        target_layers = set()
         for raw_idx in target_layer_indices:
             if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
                 raise TypeError(
@@ -688,14 +851,12 @@ def build_backbone_offload_plan(
                     f"target layer index {raw_idx} out of range [0, {num_layers})"
                 )
             target_layers.add(raw_idx)
-    else:
-        target_layers = set(range(num_layers)) if num_layers > 0 else set()
 
     # Shared residual writers on targeted layers get highest GPU residency priority.
     target_writer_paths: set[str] = set()
     if arch_report is not None:
         for target in arch_report.targets:
-            if target_layers and target.layer_index not in target_layers:
+            if target_layers is not None and target.layer_index not in target_layers:
                 continue
             if offload_routed_experts and (
                 target.kind == "fused_expert_param"
@@ -704,156 +865,144 @@ def build_backbone_offload_plan(
                 continue
             target_writer_paths.add(target.module_path)
 
-    units = _collect_atomic_module_units(base, target_writer_paths)
+    def _is_offloadable(path: str, has_3d: bool) -> bool:
+        return (
+            offload_routed_experts
+            and (
+                _is_routed_expert_path(path, param_ndim=3 if has_3d else 2)
+                or _is_cold_table_path(path)
+            )
+        ) or (offload_embeddings and _is_embedding_or_head_path(path))
 
-    # Partition units into placement priority buckets while preserving module order
-    # within each bucket.
-    tier1_target_writers: list[_ModuleUnit] = []
-    tier2_target_backbone: list[_ModuleUnit] = []
-    tier3_other_backbone: list[_ModuleUnit] = []
-    forced_offload: list[_ModuleUnit] = []
+    units = _collect_atomic_module_units(
+        base,
+        target_writer_paths,
+        decoder_prefix=decoder_prefix,
+        is_offloadable=_is_offloadable,
+        dtype_bytes=dtype_bytes,
+    )
 
-    for unit in units:
-        should_offload = (
-            offload_routed_experts and (unit.is_routed_expert or unit.is_cold_table)
-        ) or (offload_embeddings and unit.is_embedding_or_head)
-        if should_offload:
-            forced_offload.append(unit)
-            continue
-
+    def _priority(unit: _ModuleUnit) -> int:
+        if unit.is_offloadable:
+            return 5
+        if unit.is_direct_tensor:
+            return 0
+        if unit.is_target_writer:
+            return 1
         in_target_layer = (
             unit.layer_index is None
-            or not target_layers
+            or target_layers is None
             or unit.layer_index in target_layers
         )
-        if unit.is_target_writer:
-            tier1_target_writers.append(unit)
-        elif in_target_layer and (
-            unit.is_norm_or_router or unit.layer_index is not None
-        ):
-            tier2_target_backbone.append(unit)
-        else:
-            tier3_other_backbone.append(unit)
+        # Tiny norms come first, to stay GPU-resident even under tight budgets.
+        if in_target_layer and unit.is_norm_or_router:
+            return 2
+        if in_target_layer and unit.layer_index is not None:
+            return 3
+        return 4
 
-    # Place norms ahead of wider companion projections inside tier 2 so tiny norms
-    # stay GPU-resident even under tight budgets.
-    tier2_target_backbone.sort(key=lambda u: 0 if u.is_norm_or_router else 1)
+    # Tied weights (e.g. embed_tokens & lm_head) share a device and are counted once.
+    # Members that aren't tied, such as the bias of an lm_head, move along with them.
+    # Within each priority, the order of the modules is preserved.
+    groups = sorted(
+        _group_tied_units(units), key=lambda group: min(map(_priority, group))
+    )
 
-    device_map: dict[str, int | str] = {}
-    gpu_modules: list[str] = []
-    cpu_modules: list[str] = []
-    disk_modules: list[str] = []
+    def _place(reserve: int) -> tuple[dict[str, int | str], dict[int | str, int]]:
+        placement: dict[str, int | str] = {}
+        used: dict[int | str, int] = {gpu_device: 0, "cpu": 0, "disk": 0}
+        for group in groups:
+            tensors = {
+                key: size for unit in group for key, size in unit.tensors.items()
+            }
+            added = sum(tensors.values())
+            wants_gpu = min(map(_priority, group)) < 5
+            device: int | str = "disk"
+            if wants_gpu and used[gpu_device] + added <= gpu_budget_bytes - reserve:
+                device = gpu_device
+            elif used["cpu"] + added <= cpu_budget_bytes:
+                device = "cpu"
+            used[device] += added
+            placement.update((unit.path, device) for unit in group)
+        return placement, used
+
+    # A larger reserve can displace further modules, which can be larger than it in turn.
+    reserve = 0
+    while True:
+        device_map, used = _place(reserve)
+        largest = max(
+            (unit for unit in units if device_map[unit.path] != gpu_device),
+            key=lambda unit: unit.total_bytes,
+            default=None,
+        )
+        if largest is None or largest.total_bytes <= reserve:
+            break
+        reserve = largest.total_bytes
+        if reserve >= gpu_budget_bytes:
+            # No placement can stream this module, so don't displace others in vain.
+            device_map, used = _place(0)
+            break
+
     warnings: list[str] = []
-
-    gpu_used = 0
-    cpu_used = 0
-    disk_used = 0
-
-    # Track placed parameter IDs -> device so tied weights (e.g. embed_tokens & lm_head)
-    # share the same device and are never double-counted in memory budgets.
-    param_device: dict[int, int | str] = {}
-
-    def _marginal_bytes(unit: _ModuleUnit) -> int:
-        return sum(
-            numel * dtype_bytes for pid, numel in unit.params if pid not in param_device
+    offloaded = [unit for unit in units if device_map[unit.path] != gpu_device]
+    streaming_reserve = 0
+    if used[gpu_device]:
+        # Without resident modules, accelerate runs everything on the CPU.
+        streaming_reserve = max((unit.total_bytes for unit in offloaded), default=0)
+    if used[gpu_device] + streaming_reserve > gpu_budget_bytes:
+        largest = max(offloaded, key=lambda unit: unit.total_bytes)
+        warnings.append(
+            f"gpu_budget_bytes ({_format_bytes(gpu_budget_bytes)}) has no room for "
+            f"streaming the offloaded module '{largest.path}' "
+            f"({_format_bytes(largest.total_bytes)}). Running this plan needs at least "
+            f"{_format_bytes(used[gpu_device] + streaming_reserve)} on the GPU."
+        )
+    for unit in offloaded:
+        if unit.is_target_writer:
+            spilled = (
+                "exceeded gpu_budget_bytes and was spilled to CPU."
+                if device_map[unit.path] == "cpu"
+                else "exceeded both GPU and CPU budgets and was spilled to disk."
+            )
+            warnings.append(
+                f"Targeted residual writer '{unit.path}' "
+                f"({_format_bytes(unit.total_bytes)}) {spilled}"
+            )
+        elif unit.is_direct_tensor and used[gpu_device]:
+            warnings.append(
+                f"'{unit.path}' belongs to a module that is split across devices. It was "
+                "offloaded, but accelerate can't stream individual tensors to the GPU."
+            )
+    offloaded_buffers = sum(unit.buffer_bytes for unit in offloaded)
+    if offloaded_buffers and used[gpu_device]:
+        warnings.append(
+            f"Offloaded modules own {_format_bytes(offloaded_buffers)} of buffers, which "
+            "accelerate keeps on the GPU unless offload_buffers=True."
         )
 
-    def _shared_device(unit: _ModuleUnit) -> int | str | None:
-        for pid, _ in unit.params:
-            if pid in param_device:
-                return param_device[pid]
-        return None
-
-    def _record_placement(
-        unit: _ModuleUnit, device: int | str, added_bytes: int
-    ) -> None:
-        nonlocal gpu_used, cpu_used, disk_used
-        device_map[unit.path] = device
-        for pid, _ in unit.params:
-            param_device.setdefault(pid, device)
-        if isinstance(device, int):
-            gpu_used += added_bytes
-            gpu_modules.append(unit.path)
-        elif device == "cpu":
-            cpu_used += added_bytes
-            cpu_modules.append(unit.path)
-        else:
-            disk_used += added_bytes
-            disk_modules.append(unit.path)
-
-    def _place_offload(unit: _ModuleUnit) -> None:
-        tied_dev = _shared_device(unit)
-        added = _marginal_bytes(unit)
-        if tied_dev is not None and added == 0:
-            _record_placement(unit, tied_dev, 0)
-            return
-        if cpu_used + added <= cpu_budget_bytes:
-            _record_placement(unit, "cpu", added)
-        else:
-            _record_placement(unit, "disk", added)
-
-    def _place_prefer_gpu(
-        unit: _ModuleUnit, *, is_critical_writer: bool = False
-    ) -> None:
-        tied_dev = _shared_device(unit)
-        added = _marginal_bytes(unit)
-        if tied_dev is not None and added == 0:
-            _record_placement(unit, tied_dev, 0)
-            return
-        if gpu_used + added <= gpu_budget_bytes:
-            _record_placement(unit, gpu_device, added)
-            return
-        if cpu_used + added <= cpu_budget_bytes:
-            _record_placement(unit, "cpu", added)
-            if is_critical_writer:
-                warnings.append(
-                    f"Targeted residual writer '{unit.path}' ({_format_bytes(added)}) "
-                    "exceeded gpu_budget_bytes and was spilled to CPU."
-                )
-        else:
-            _record_placement(unit, "disk", added)
-            if is_critical_writer:
-                warnings.append(
-                    f"Targeted residual writer '{unit.path}' ({_format_bytes(added)}) "
-                    "exceeded both GPU and CPU budgets and was spilled to disk."
-                )
-
-    for unit in tier1_target_writers:
-        _place_prefer_gpu(unit, is_critical_writer=True)
-    for unit in tier2_target_backbone:
-        _place_prefer_gpu(unit, is_critical_writer=False)
-    for unit in tier3_other_backbone:
-        _place_prefer_gpu(unit, is_critical_writer=False)
-    for unit in forced_offload:
-        _place_offload(unit)
-
+    gpu_modules, cpu_modules, disk_modules = (
+        [unit.path for unit in units if device_map[unit.path] == device]
+        for device in (gpu_device, "cpu", "disk")
+    )
     if gpu_budget_bytes == 0 and units:
         warnings.append("gpu_budget_bytes is 0; no modules were placed on GPU.")
     if disk_modules:
         warnings.append(
-            f"{len(disk_modules)} module(s) ({_format_bytes(disk_used)}) overflowed "
+            f"{len(disk_modules)} module(s) ({_format_bytes(used['disk'])}) overflowed "
             "cpu_budget_bytes onto disk."
         )
 
-    # Restore natural model traversal order for clean readability in reports.
-    order_index = {unit.path: idx for idx, unit in enumerate(units)}
-    ordered_device_map = {
-        path: device_map[path]
-        for path in sorted(device_map, key=lambda p: order_index.get(p, 0))
-    }
-    gpu_modules.sort(key=lambda p: order_index.get(p, 0))
-    cpu_modules.sort(key=lambda p: order_index.get(p, 0))
-    disk_modules.sort(key=lambda p: order_index.get(p, 0))
-
     return OffloadPlan(
-        device_map=ordered_device_map,
+        # Use the order of the model for clean readability in reports.
+        device_map={unit.path: device_map[unit.path] for unit in units},
         gpu_resident_modules=gpu_modules,
         cpu_offloaded_modules=cpu_modules,
         disk_offloaded_modules=disk_modules,
-        estimated_gpu_bytes=gpu_used,
-        estimated_cpu_bytes=cpu_used,
-        estimated_disk_bytes=disk_used,
+        estimated_gpu_bytes=used[gpu_device],
+        estimated_cpu_bytes=used["cpu"],
+        estimated_disk_bytes=used["disk"],
         warnings=warnings,
+        streaming_reserve_bytes=streaming_reserve,
     )
 
 
@@ -901,7 +1050,10 @@ def filter_resident_targets(
     offloaded_skipped: list[ResidualTarget] = []
 
     for target in targets:
-        device = _resolve_device_for_path(target.module_path, offload_plan.device_map)
+        # Tensors of a module that is split across devices are mapped by their names.
+        device = _resolve_device_for_path(
+            f"{target.module_path}.{target.param_name}", offload_plan.device_map
+        )
         if _is_gpu_device(device) or (
             device is None and target.module_path in gpu_resident_set
         ):
