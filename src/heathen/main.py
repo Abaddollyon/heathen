@@ -37,16 +37,6 @@ if _is_help_invocation():
     Settings()
 
 
-# FIXME: Rich progress bars are currently disabled because of rendering issues
-#        when used from multiple threads in parallel (e.g. by huggingface_hub).
-"""
-from .progress import patch_tqdm
-
-# This patches tqdm class definitions, which must happen
-# before any other module imports tqdm.
-patch_tqdm()
-"""
-
 import json
 import logging
 import math
@@ -55,7 +45,6 @@ import re
 import tempfile
 import time
 import warnings
-from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
 from typing import Any, cast
@@ -82,6 +71,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from . import __version__
 from .composite import load_and_init_composite_modifier
 from .config import (
     DatasetSpecification,
@@ -89,7 +79,12 @@ from .config import (
     QuantizationMethod,
 )
 from .evaluator import Evaluator
-from .export import export_dora_adapter, merge_safetensors_streaming
+from .export import (
+    CVectorManifest,
+    export_dora_adapter,
+    merge_safetensors_streaming,
+    write_gguf_cvector,
+)
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
 from .modifiers.ara_math import ARANumericalError
@@ -125,17 +120,22 @@ from .utils import (
 def obtain_export_strategy(
     settings: Settings,
     model: Model,
+    modifier: Any = None,
+    *,
+    for_upload: bool = False,
 ) -> ExportStrategy | None:
     """
     Gets the export strategy from settings or prompts the user.
     Provides info to the user if the model is quantized on memory use.
+    Only strategies that work for the model, the modifier, and the action
+    (saving or uploading) can be selected.
     Returns an export strategy, or None if cancelled.
     """
 
-    if (
-        settings.quantization == QuantizationMethod.BNB_4BIT
-        and settings.export_strategy is None
-    ):
+    if settings.export_strategy is not None:
+        return settings.export_strategy
+
+    if settings.quantization == QuantizationMethod.BNB_4BIT:
         print()
         print(
             "The model was loaded with quantization. Merging requires reloading the base model."
@@ -179,33 +179,83 @@ def obtain_export_strategy(
 
         print()
 
-    return ask_if_unset(
-        settings.export_strategy,
-        questionary.select(
-            "How do you want to export the model?",
-            choices=[
-                Choice(
-                    title="Merge the LoRA and export the full model"
-                    + (
-                        ""
-                        if settings.quantization == QuantizationMethod.NONE
-                        else " (requires sufficient RAM)"
-                    ),
-                    value=ExportStrategy.MERGE,
-                ),
-                Choice(
-                    title="Export the LoRA only (can be merged later)",
-                    value=ExportStrategy.ADAPTER,
-                ),
-            ],
-            style=Style([("highlighted", "reverse")]),
+    choices = [
+        Choice(
+            title="Merge the LoRA and export the full model"
+            + (
+                ""
+                if settings.quantization == QuantizationMethod.NONE
+                else " (requires sufficient RAM)"
+            ),
+            value=ExportStrategy.MERGE,
         ),
+        Choice(
+            title="Export the LoRA only (can be merged later)",
+            value=ExportStrategy.ADAPTER,
+        ),
+    ]
+
+    # Streaming merges read the checkpoint directly from disk.
+    if not for_upload and Path(settings.model).is_dir():
+        choices.append(
+            Choice(
+                title="Streaming low-RAM safetensors merge (local checkpoint)",
+                value=ExportStrategy.STREAMING_MERGE,
+            )
+        )
+
+    choices.append(
+        Choice(
+            title="Export portable fixed-magnitude DoRA adapter (row-scale exact)",
+            value=ExportStrategy.DORA_ADAPTER,
+            # Additive edits can't be represented as fixed-magnitude DoRA.
+            disabled=None
+            if model.get_active_row_scales()
+            else "requires a modifier that preserves row norms",
+        )
+    )
+
+    if not for_upload and getattr(modifier, "residual_directions", None) is not None:
+        choices.append(
+            Choice(
+                title="Export GGUF v3 Control Vector (llama.cpp compatible)",
+                value=ExportStrategy.CVECTOR,
+            )
+        )
+
+    return questionary.select(
+        "How do you want to export the model?",
+        choices=choices,
+        style=Style([("highlighted", "reverse")]),
+    ).ask()
+
+
+def save_control_vector(
+    model: Model,
+    modifier: Any,
+    save_directory: Path,
+) -> CVectorManifest:
+    """
+    Writes the residual directions of the modifier to
+    "control_vector.gguf" in the given directory.
+    """
+
+    directions = getattr(modifier, "residual_directions", None)
+    if directions is None:
+        raise ValueError(
+            "Control vector export requires a single modifier that computes residual directions (e.g. Abliteration)."
+        )
+
+    return write_gguf_cvector(
+        directions,
+        save_directory / "control_vector.gguf",
+        model_hint=model.model.config.model_type,
     )
 
 
 def run():
     # Modified "Pagga" font from https://budavariam.github.io/asciiart-text/
-    print(f"[cyan]█░█░█▀▀░▄▀█░▀█▀░█░█░█▀▀░█▀█[/]  v{version('heathen-llm')}")
+    print(f"[cyan]█░█░█▀▀░▄▀█░▀█▀░█░█░█▀▀░█▀█[/]  v{__version__}")
     print(
         "[cyan]█▀█░█▀▀░█▀█░░█░░█▀█░█▀▀░█░█[/]  Training-free model surgery & circuit steering"
     )
@@ -269,7 +319,7 @@ def run():
                 f"[red]Unsupported file format version: [bold]{reproduction_information['version']}[/].[/] "
                 "This version of Heathen reads version 4 (plugin-based) reproduce.json files. "
                 "Older files were produced before the introduction of the plugin system and are not supported. "
-                "Please install Heathen 1.4 to use these files."
+                "Please install Heretic 1.4 (the upstream heretic-llm package) to use these files."
             )
             return
 
@@ -781,9 +831,7 @@ def run():
             study_name="heathen",
             load_if_exists=True,
         )
-        study.sampler = make_study_sampler(
-            settings, completed_trials=len(study.trials)
-        )
+        study.sampler = make_study_sampler(settings, completed_trials=len(study.trials))
 
         write_plugin_settings_to_config()
         study.set_user_attr("settings", settings.model_dump_json())
@@ -1102,7 +1150,7 @@ def run():
                             if not save_directory:
                                 continue
 
-                            strategy = obtain_export_strategy(settings, model)
+                            strategy = obtain_export_strategy(settings, model, modifier)
                             if strategy is None:
                                 continue
 
@@ -1113,7 +1161,9 @@ def run():
                                             "Saving fixed-magnitude DoRA adapter to preserve ARA row scaling..."
                                         )
                                         export_dora_adapter(
-                                            model.get_edit_plan(algorithm=modifier_name),
+                                            model.get_edit_plan(
+                                                algorithm=modifier_name
+                                            ),
                                             Path(save_directory),
                                         )
                                     else:
@@ -1134,7 +1184,9 @@ def run():
                                         raise ValueError(
                                             "streaming_merge requires settings.model to be a local safetensors snapshot directory."
                                         )
-                                    print("Saving merged model via streaming shard merge...")
+                                    print(
+                                        "Saving merged model via streaming shard merge..."
+                                    )
                                     merge_safetensors_streaming(
                                         snapshot_path,
                                         model.get_edit_plan(algorithm=modifier_name),
@@ -1163,13 +1215,32 @@ def run():
                                     finally:
                                         if model.needs_reload:
                                             reset_trial_model()
+                                case ExportStrategy.CVECTOR:
+                                    print("Saving GGUF control vector...")
+                                    manifest = save_control_vector(
+                                        model,
+                                        modifier,
+                                        Path(save_directory),
+                                    )
+                                    print(
+                                        f"* [bold]{manifest.path.name}[/] contains directions for [bold]{manifest.layer_count}[/] layers"
+                                    )
+                                    print(
+                                        "* The directions point from good to bad prompts and don't depend on the selected trial. "
+                                        "Use a negative scale in llama.cpp to steer away from the bad prompts."
+                                    )
                                 case _:
                                     raise ValueError(
                                         f"Export strategy {strategy.value!r} is not supported by the interactive save menu; "
                                         "use the heathen.export Python API directly."
                                     )
 
-                            print(f"Model saved to [bold]{save_directory}[/].")
+                            exported = (
+                                "Control vector"
+                                if strategy == ExportStrategy.CVECTOR
+                                else "Model"
+                            )
+                            print(f"{exported} saved to [bold]{save_directory}[/].")
 
                             if reproduction_mode:
                                 print("Verifying hashes of weight files...")
@@ -1252,7 +1323,9 @@ def run():
                                 continue
                             private = visibility == "Private"
 
-                            strategy = obtain_export_strategy(settings, model)
+                            strategy = obtain_export_strategy(
+                                settings, model, modifier, for_upload=True
+                            )
                             if strategy is None:
                                 continue
 
@@ -1361,7 +1434,9 @@ def run():
                                     with tempfile.TemporaryDirectory() as tmpdir:
                                         export_dir = Path(tmpdir) / "dora"
                                         export_dora_adapter(
-                                            model.get_edit_plan(algorithm=modifier_name),
+                                            model.get_edit_plan(
+                                                algorithm=modifier_name
+                                            ),
                                             export_dir,
                                         )
                                         api.upload_folder(
