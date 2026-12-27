@@ -82,6 +82,7 @@ from .evaluator import Evaluator
 from .export import (
     CVectorManifest,
     export_dora_adapter,
+    export_peft_to_gguf_lora,
     merge_safetensors_streaming,
     write_gguf_cvector,
 )
@@ -214,6 +215,14 @@ def obtain_export_strategy(
             else "requires a modifier that preserves row norms",
         )
     )
+
+    if not for_upload:
+        choices.append(
+            Choice(
+                title="Export GGUF v3 LoRA adapter (llama.cpp / Ollama compatible)",
+                value=ExportStrategy.GGUF_LORA,
+            )
+        )
 
     if not for_upload and getattr(modifier, "residual_directions", None) is not None:
         choices.append(
@@ -1218,6 +1227,19 @@ def run():
                                     finally:
                                         if model.needs_reload:
                                             reset_trial_model()
+                                case ExportStrategy.GGUF_LORA:
+                                    print("Saving GGUF v3 LoRA adapter...")
+                                    gguf_out = Path(save_directory)
+                                    gguf_out.mkdir(parents=True, exist_ok=True)
+                                    lora_manifest = export_peft_to_gguf_lora(
+                                        model,
+                                        gguf_out / "adapter.gguf",
+                                    )
+                                    print(
+                                        f"* [bold]{lora_manifest.path.name}[/] exported "
+                                        f"[bold]{lora_manifest.tensor_count}[/] LoRA tensors "
+                                        f"(arch={lora_manifest.architecture}, rank={lora_manifest.rank}, alpha={lora_manifest.alpha:g})"
+                                    )
                                 case ExportStrategy.CVECTOR:
                                     print("Saving GGUF control vector...")
                                     manifest = save_control_vector(
@@ -1241,6 +1263,8 @@ def run():
                             exported = (
                                 "Control vector"
                                 if strategy == ExportStrategy.CVECTOR
+                                else "GGUF LoRA adapter"
+                                if strategy == ExportStrategy.GGUF_LORA
                                 else "Model"
                             )
                             print(f"{exported} saved to [bold]{save_directory}[/].")

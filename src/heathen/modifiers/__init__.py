@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .abliteration import Abliteration
     from .ara import ARA
     from .cascaded_ara import CascadedARA
+    from .gated_lora import GatedLoRA
     from .leace import LEACE
     from .subspace_ablation import SubspaceAblation
 
@@ -20,6 +21,7 @@ _EXPORTS = {
     "ARA": ".ara",
     "Abliteration": ".abliteration",
     "CascadedARA": ".cascaded_ara",
+    "GatedLoRA": ".gated_lora",
     "LEACE": ".leace",
     "SubspaceAblation": ".subspace_ablation",
 }
@@ -29,6 +31,7 @@ __all__ = [
     "LEACE",
     "Abliteration",
     "CascadedARA",
+    "GatedLoRA",
     "SubspaceAblation",
 ]
 

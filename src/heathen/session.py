@@ -29,6 +29,7 @@ from .contracts import FinalistAudit, QuantSurvivalReport, TomographyReport
 from .evaluator import Evaluator
 from .export import (
     export_dora_adapter,
+    export_peft_to_gguf_lora,
     merge_safetensors_streaming,
     write_gguf_cvector,
 )
@@ -408,6 +409,13 @@ class HeathenSession:
                     directions,
                     out_path,
                     model_hint=str(model_hint),
+                    **kwargs,
+                )
+
+            case ExportStrategy.GGUF_LORA:
+                return export_peft_to_gguf_lora(
+                    self.model,
+                    out_path,
                     **kwargs,
                 )
 

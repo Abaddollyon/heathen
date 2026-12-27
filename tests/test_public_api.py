@@ -42,10 +42,22 @@ HEATHEN_EXPORTS = {
     "ExportStrategy": "heathen.config",
     "QuantizationMethod": "heathen.config",
     "CompositeModifier": "heathen.composite",
+    "FisherProfile": "heathen.fisher",
+    "FusedMoEAdapter": "heathen.moe_surgery",
+    "FusedMoEHookManager": "heathen.moe_surgery",
+    "SurgicalConfig": "heathen.surgical",
+    "SurgicalPipeline": "heathen.surgical",
+    "SurgicalPlan": "heathen.surgical",
+    "SurgicalVerification": "heathen.surgical",
+    "TraitCartridge": "heathen.cartridges",
     "discover_architecture": "heathen.arch",
+    "discover_fused_moe_targets": "heathen.moe_surgery",
+    "estimate_fisher_curvature": "heathen.fisher",
     "compute_layer_tomography": "heathen.tomography",
+    "compose_cartridges": "heathen.cartridges",
     "harvest_onset_activations": "heathen.harvest",
     "collect_capability_basis": "heathen.nullspace",
+    "orthogonalize_cartridges": "heathen.cartridges",
     "soup_edit_plans": "heathen.soup",
     "scale_edit_plan": "heathen.soup",
     "check_quantization_survival": "heathen.quant_check",
@@ -56,6 +68,7 @@ MODIFIER_EXPORTS = {
     "Abliteration": "heathen.modifiers.abliteration",
     "ARA": "heathen.modifiers.ara",
     "CascadedARA": "heathen.modifiers.cascaded_ara",
+    "GatedLoRA": "heathen.modifiers.gated_lora",
     "LEACE": "heathen.modifiers.leace",
     "SubspaceAblation": "heathen.modifiers.subspace_ablation",
 }
@@ -156,16 +169,22 @@ class ExportedSymbolTests(unittest.TestCase):
     def test_export(self) -> None:
         functions = {
             "export_dora_adapter",
+            "export_peft_to_gguf_lora",
             "export_svd_refit_lora",
+            "hf_module_to_gguf_tensor_name",
             "merge_safetensors_streaming",
+            "normalize_gguf_architecture",
             "read_gguf_cvector",
+            "read_gguf_lora",
             "register_exporter",
             "write_gguf_cvector",
+            "write_gguf_lora",
         }
         classes = {
             "CVectorData",
             "CVectorManifest",
             "Exporter",
+            "GGUFLoRAManifest",
             "MergeManifest",
             "SvdRefitReport",
             "SvdRefitTarget",
@@ -258,6 +277,7 @@ class ExportStrategyTests(unittest.TestCase):
             ExportStrategy.ADAPTER,
             ExportStrategy.DORA_ADAPTER,
             ExportStrategy.STREAMING_MERGE,
+            ExportStrategy.GGUF_LORA,
             ExportStrategy.CVECTOR,
         ):
             for quantization in QuantizationMethod:
@@ -284,6 +304,7 @@ class ExportStrategyTests(unittest.TestCase):
                 ExportStrategy.MERGE,
                 ExportStrategy.ADAPTER,
                 ExportStrategy.DORA_ADAPTER,
+                ExportStrategy.GGUF_LORA,
             ],
         )
 
@@ -313,6 +334,7 @@ class ExportStrategyTests(unittest.TestCase):
                 model_path=directory, modifier=modifier, for_upload=True
             )
         self.assertNotIn(ExportStrategy.STREAMING_MERGE, choices)
+        self.assertNotIn(ExportStrategy.GGUF_LORA, choices)
         self.assertNotIn(ExportStrategy.CVECTOR, choices)
 
     def test_save_control_vector(self) -> None:

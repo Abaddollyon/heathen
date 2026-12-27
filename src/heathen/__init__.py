@@ -14,14 +14,31 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .arch import discover_architecture
+    from .cartridges import (
+        TraitCartridge,
+        compose_cartridges,
+        orthogonalize_cartridges,
+    )
     from .composite import CompositeModifier
     from .config import ExportStrategy, QuantizationMethod, Settings
+    from .fisher import FisherProfile, estimate_fisher_curvature
     from .harvest import harvest_onset_activations
+    from .moe_surgery import (
+        FusedMoEAdapter,
+        FusedMoEHookManager,
+        discover_fused_moe_targets,
+    )
     from .nullspace import collect_capability_basis
     from .quant_check import check_quantization_survival
     from .report import generate_html_report
     from .session import HeathenSession, HereticSession, StudyResult
     from .soup import scale_edit_plan, soup_edit_plans
+    from .surgical import (
+        SurgicalConfig,
+        SurgicalPipeline,
+        SurgicalPlan,
+        SurgicalVerification,
+    )
     from .tomography import compute_layer_tomography
 
     __version__: str
@@ -30,17 +47,29 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "CompositeModifier": ".composite",
     "ExportStrategy": ".config",
+    "FisherProfile": ".fisher",
+    "FusedMoEAdapter": ".moe_surgery",
+    "FusedMoEHookManager": ".moe_surgery",
     "HeathenSession": ".session",
     "HereticSession": ".session",
     "QuantizationMethod": ".config",
     "Settings": ".config",
     "StudyResult": ".session",
+    "SurgicalConfig": ".surgical",
+    "SurgicalPipeline": ".surgical",
+    "SurgicalPlan": ".surgical",
+    "SurgicalVerification": ".surgical",
+    "TraitCartridge": ".cartridges",
     "check_quantization_survival": ".quant_check",
     "collect_capability_basis": ".nullspace",
+    "compose_cartridges": ".cartridges",
     "compute_layer_tomography": ".tomography",
     "discover_architecture": ".arch",
+    "discover_fused_moe_targets": ".moe_surgery",
+    "estimate_fisher_curvature": ".fisher",
     "generate_html_report": ".report",
     "harvest_onset_activations": ".harvest",
+    "orthogonalize_cartridges": ".cartridges",
     "scale_edit_plan": ".soup",
     "soup_edit_plans": ".soup",
 }
@@ -48,18 +77,30 @@ _EXPORTS = {
 __all__ = [
     "CompositeModifier",
     "ExportStrategy",
+    "FisherProfile",
+    "FusedMoEAdapter",
+    "FusedMoEHookManager",
     "HeathenSession",
     "HereticSession",
     "QuantizationMethod",
     "Settings",
     "StudyResult",
+    "SurgicalConfig",
+    "SurgicalPipeline",
+    "SurgicalPlan",
+    "SurgicalVerification",
+    "TraitCartridge",
     "__version__",
     "check_quantization_survival",
     "collect_capability_basis",
+    "compose_cartridges",
     "compute_layer_tomography",
     "discover_architecture",
+    "discover_fused_moe_targets",
+    "estimate_fisher_curvature",
     "generate_html_report",
     "harvest_onset_activations",
+    "orthogonalize_cartridges",
     "scale_edit_plan",
     "soup_edit_plans",
 ]
