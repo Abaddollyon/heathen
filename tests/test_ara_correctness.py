@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import unittest
 from typing import Any, cast
@@ -11,17 +11,17 @@ from peft.tuners.lora.layer import Linear
 from torch import nn
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.config import InitOnlySettings
-from heretic.model import Model
-from heretic.modifiers.ara import (
+from heathen.config import InitOnlySettings
+from heathen.model import Model
+from heathen.modifiers.ara import (
     ARA,
     Parameters,
     Settings,
     ara_loss,
     mean_distances_to_knn,
 )
-from heretic.modifiers.ara_math import input_span_basis
-from heretic.plugin import Context
+from heathen.modifiers.ara_math import input_span_basis
+from heathen.plugin import Context
 
 
 class ARACorrectnessTests(unittest.TestCase):
@@ -92,8 +92,8 @@ class ARACorrectnessTests(unittest.TestCase):
             # the accepted iterate, including all scaling and bias terms.
             self.ara.settings.print_loss = True
             with (
-                patch("heretic.modifiers.ara.ara_loss", wraps=ara_loss) as loss,
-                patch("heretic.modifiers.ara.print"),
+                patch("heathen.modifiers.ara.ara_loss", wraps=ara_loss) as loss,
+                patch("heathen.modifiers.ara.print"),
             ):
                 self.ara.modify_model(self.ctx, self.params)
             fitted = torch.cat(loss.call_args.args[2:4])

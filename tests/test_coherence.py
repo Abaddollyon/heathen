@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import io
 import unittest
@@ -9,14 +9,14 @@ from unittest.mock import patch
 
 from rich.console import Console
 
-from heretic.config import Settings as HereticSettings
-from heretic.config import SingleDatasetSpecification
-from heretic.model import Model
-from heretic.plugin import Context
-from heretic.scorers.coherence import CoherenceGuard, Settings
-from heretic.scorers.keyword_rate import KeywordRate
-from heretic.scorers.keyword_rate import Settings as KeywordSettings
-from heretic.utils import Prompt
+from heathen.config import Settings as HeathenSettings
+from heathen.config import SingleDatasetSpecification
+from heathen.model import Model
+from heathen.plugin import Context
+from heathen.scorers.coherence import CoherenceGuard, Settings
+from heathen.scorers.keyword_rate import KeywordRate
+from heathen.scorers.keyword_rate import Settings as KeywordSettings
+from heathen.utils import Prompt
 
 
 class FakeContext:
@@ -42,7 +42,7 @@ class CoherenceGuardTests(unittest.TestCase):
         prompts: list[Prompt] | None = None,
     ) -> CoherenceGuard:
         scorer = CoherenceGuard(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
         if prompts is not None:
@@ -136,11 +136,11 @@ class CoherenceGuardTests(unittest.TestCase):
         prompts = [Prompt(system="sys", user="q1"), Prompt(system="sys", user="q2")]
         model = CountingModel()
         ctx = Context(
-            settings=HereticSettings.model_construct(),
+            settings=HeathenSettings.model_construct(),
             model=cast(Model, model),
         )
         kw = KeywordRate(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=KeywordSettings(),
         )
         kw.prompts = prompts
@@ -185,7 +185,7 @@ class CoherenceGuardTests(unittest.TestCase):
         scorer.prompts = [Prompt(system="sys [a]", user="ask [b]")]
         output = io.StringIO()
         console = Console(file=output, highlight=False, width=200)
-        with patch("heretic.scorers.coherence.print", console.print):
+        with patch("heathen.scorers.coherence.print", console.print):
             score = scorer.get_score(
                 cast(Context, FakeContext(scorer.prompts, ["Valid [c] answer."]))
             )

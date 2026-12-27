@@ -1,11 +1,12 @@
 [project]
-name = "heretic-llm"
-version = "2.2.0.dev0"
-description = "Training-free language model modification"
+name = "heathen-llm"
+version = "3.0.0.dev0"
+description = "Next-generation training-free language model modification and circuit surgery"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 authors = [
-    { name = "Philipp Emanuel Weidmann", email = "pew@worldwidemann.com" }
+    { name = "Philipp Emanuel Weidmann", email = "pew@worldwidemann.com" },
+    { name = "Heathen contributors" },
 ]
 requires-python = ">=3.10"
 keywords = ["llm", "transformer", "abliteration"]
@@ -56,14 +57,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://heretic-project.org"
-Documentation = "https://heretic-project.org/tutorial"
-Repository = "https://github.com/p-e-w/heretic.git"
-Issues = "https://github.com/p-e-w/heretic/issues"
-Changelog = "https://github.com/p-e-w/heretic/releases"
+Upstream = "https://github.com/p-e-w/heretic"
 
 [project.scripts]
-heretic = "heretic.main:main"
+heathen = "heathen.main:main"
 
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]
@@ -92,4 +89,4 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [tool.uv.build-backend]
-module-name = "heretic"
+module-name = "heathen"

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import unittest
 from typing import cast
@@ -9,11 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from heretic.config import Settings as HereticSettings
-from heretic.config import SingleDatasetSpecification
-from heretic.plugin import Context
-from heretic.scorers.kl_divergence import KLDivergence, Settings
-from heretic.utils import Prompt
+from heathen.config import Settings as HeathenSettings
+from heathen.config import SingleDatasetSpecification
+from heathen.plugin import Context
+from heathen.scorers.kl_divergence import KLDivergence, Settings
+from heathen.utils import Prompt
 
 
 class FakeKLContext:
@@ -36,7 +36,7 @@ class FakeKLContext:
 class KLDivergenceTests(unittest.TestCase):
     def _make_scorer(self, settings: Settings | None = None) -> KLDivergence:
         return KLDivergence(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
 

@@ -9,10 +9,10 @@ from unittest.mock import patch
 from pydantic import ValidationError
 from rich.console import Console
 
-from heretic.config import Settings as HereticSettings
-from heretic.scorer import Context
-from heretic.scorers.keyword_rate import KeywordRate, Settings
-from heretic.utils import Prompt
+from heathen.config import Settings as HeathenSettings
+from heathen.scorer import Context
+from heathen.scorers.keyword_rate import KeywordRate, Settings
+from heathen.utils import Prompt
 
 
 class FakeContext:
@@ -40,7 +40,7 @@ class KeywordRateTests(unittest.TestCase):
 
     def test_print_responses_shows_brackets_literally(self) -> None:
         scorer = KeywordRate(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=Settings(print_responses=True),
         )
         scorer.prompts = [
@@ -58,7 +58,7 @@ class KeywordRateTests(unittest.TestCase):
         output = io.StringIO()
         console = Console(file=output, highlight=False, width=200)
 
-        with patch("heretic.scorers.keyword_rate.print", console.print):
+        with patch("heathen.scorers.keyword_rate.print", console.print):
             score = scorer.get_score(cast(Context, ctx))
 
         self.assertEqual(score.md_display, "0/2")

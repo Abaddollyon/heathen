@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 """Tests for static HTML report generation, XSS escaping, SVG validity, bench_suite, and Colab notebook."""
 
@@ -20,9 +20,9 @@ from typing import Any
 from optuna.study import StudyDirection
 from optuna.trial import FrozenTrial, TrialState, create_trial
 
-from heretic.contracts import ConfidenceInterval, FinalistAudit
-from heretic.report import generate_html_report
-from heretic.scorer import Score
+from heathen.contracts import ConfidenceInterval, FinalistAudit
+from heathen.report import generate_html_report
+from heathen.scorer import Score
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -303,7 +303,7 @@ class BenchmarkHarnessAndNotebookTests(unittest.TestCase):
             ET.fromstring(_extract_svg(html_text))
 
     def test_colab_notebook_is_valid_nbformat4(self) -> None:
-        nb_path = _REPO_ROOT / "notebooks" / "heretic_colab_bench.ipynb"
+        nb_path = _REPO_ROOT / "notebooks" / "heathen_colab_bench.ipynb"
         self.assertTrue(nb_path.is_file())
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
@@ -315,7 +315,7 @@ class BenchmarkHarnessAndNotebookTests(unittest.TestCase):
         full_source = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
         self.assertIn("benchmarks/bench_suite.py", full_source)
         self.assertIn("benchmark_report.html", full_source)
-        self.assertIn("HereticSession", full_source)
+        self.assertIn("HeathenSession", full_source)
 
 
 if __name__ == "__main__":

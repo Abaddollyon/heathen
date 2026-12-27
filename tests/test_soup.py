@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import math
 import unittest
@@ -9,8 +9,8 @@ import torch
 import torch.linalg as LA
 from torch import Tensor
 
-from heretic.contracts import EditMode, EditPlan, TargetEdit
-from heretic.soup import (
+from heathen.contracts import EditMode, EditPlan, TargetEdit
+from heathen.soup import (
     compute_effective_delta,
     scale_edit_plan,
     soup_edit_plans,

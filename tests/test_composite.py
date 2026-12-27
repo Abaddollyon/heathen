@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 """Tests for CompositeParameters, NamespacedTrial, and CompositeModifier stacking."""
 
@@ -21,30 +21,30 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from pydantic import BaseModel, Field
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.composite import (
+from heathen.composite import (
     CompositeModifier,
     CompositeParameters,
     NamespacedTrial,
 )
-from heretic.config import (
+from heathen.config import (
     DatasetSpecification,
     ModifierConfig,
     Settings,
     SingleDatasetSpecification,
 )
-from heretic.modifier import Modifier, ModifierEntry, Serializable
-from heretic.plugin import Context
+from heathen.modifier import Modifier, ModifierEntry, Serializable
+from heathen.plugin import Context
 
 
 def _make_settings(**overrides: Any) -> Settings:
     with tempfile.TemporaryDirectory() as directory:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERETIC_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HEATHEN_")}
         prev_cwd = os.getcwd()
         os.chdir(directory)
         try:
             with (
                 patch.dict(os.environ, env, clear=True),
-                patch.object(sys, "argv", ["heretic"]),
+                patch.object(sys, "argv", ["heathen"]),
             ):
                 return Settings(model="dummy-model", **overrides)
         finally:
@@ -115,7 +115,7 @@ class _FakeStageModifier(Modifier[_StageParams]):
 
     def __init__(
         self,
-        heretic_settings: Settings,
+        heathen_settings: Settings,
         stage_settings: _StageSettings,
         *,
         name: str,
@@ -123,7 +123,7 @@ class _FakeStageModifier(Modifier[_StageParams]):
         is_reproducible: bool = True,
         events: list[str] | None = None,
     ) -> None:
-        super().__init__(heretic_settings=heretic_settings, settings=stage_settings)
+        super().__init__(heathen_settings=heathen_settings, settings=stage_settings)
         self._name = name
         self._lora_rank = lora_rank
         self._reproducible = is_reproducible
@@ -295,7 +295,7 @@ class CompositeModifierTests(unittest.TestCase):
             ),
         ]
 
-        composite = CompositeModifier(entries, heretic_settings=settings)
+        composite = CompositeModifier(entries, heathen_settings=settings)
         self.assertEqual(composite.modifier_name, "Abliteration + ARA")
         self.assertTrue(composite.reproducible)
 
@@ -398,7 +398,7 @@ class CompositeModifierTests(unittest.TestCase):
                 ModifierEntry(stage0, "Stage0", ModifierConfig(plugin="tests.a")),
                 ModifierEntry(stage1, "Stage1", ModifierConfig(plugin="tests.b")),
             ],
-            heretic_settings=settings,
+            heathen_settings=settings,
         )
         composite.init(Context(settings=settings, model=cast(Any, model)))
         # Already a PeftModel -> apply_lora must never be invoked.
@@ -417,7 +417,7 @@ class CompositeModifierTests(unittest.TestCase):
                 ModifierEntry(s0, "A", ModifierConfig(plugin="tests.a")),
                 ModifierEntry(s1, "B", ModifierConfig(plugin="tests.b")),
             ],
-            heretic_settings=settings,
+            heathen_settings=settings,
         )
         self.assertFalse(composite.reproducible)
 
@@ -426,7 +426,7 @@ class CompositeModifierTests(unittest.TestCase):
         s0 = _FakeStageModifier(settings, _StageSettings(), name="A", lora_rank=None)
         composite = CompositeModifier(
             [ModifierEntry(s0, "A", ModifierConfig(plugin="tests.a"))],
-            heretic_settings=settings,
+            heathen_settings=settings,
         )
         ctx = Context(settings=settings, model=cast(Any, _FakeModel()))
         with self.assertRaises(ValueError):

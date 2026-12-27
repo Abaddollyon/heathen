@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 """Tests for prompt batching, length-sorted planning, padding waste accounting, and OOM retry."""
 
@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import torch
 
-from heretic.batching import (
+from heathen.batching import (
     BatchPlan,
     padding_waste_ratio,
     plan_batches,

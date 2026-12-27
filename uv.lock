@@ -1108,8 +1108,8 @@ wheels = [
 ]
 
 [[package]]
-name = "heretic-llm"
-version = "2.2.0.dev0"
+name = "heathen-llm"
+version = "3.0.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },

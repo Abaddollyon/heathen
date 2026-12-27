@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import unittest
 from types import SimpleNamespace
@@ -10,15 +10,15 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from heretic.config import Settings as HereticSettings
-from heretic.config import SingleDatasetSpecification
-from heretic.contracts import CompletionRecord
-from heretic.model import Model
-from heretic.plugin import Context
-from heretic.scorers.kl_divergence import KLDivergence
-from heretic.scorers.kl_divergence import Settings as KLSettings
-from heretic.scorers.sequence_kl import SequenceKLDivergence, Settings
-from heretic.utils import Prompt
+from heathen.config import Settings as HeathenSettings
+from heathen.config import SingleDatasetSpecification
+from heathen.contracts import CompletionRecord
+from heathen.model import Model
+from heathen.plugin import Context
+from heathen.scorers.kl_divergence import KLDivergence
+from heathen.scorers.kl_divergence import Settings as KLSettings
+from heathen.scorers.sequence_kl import SequenceKLDivergence, Settings
+from heathen.utils import Prompt
 
 
 class TinyCausalLM(nn.Module):
@@ -193,7 +193,7 @@ class FakeSeqContext:
 class SequenceKLDivergenceTests(unittest.TestCase):
     def _make_scorer(self, settings: Settings | None = None) -> SequenceKLDivergence:
         return SequenceKLDivergence(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
 
@@ -310,7 +310,7 @@ class SequenceKLDivergenceTests(unittest.TestCase):
             prompts, None, first_token_logits=[base_first, cand_first]
         )
         kl_scorer = KLDivergence(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=KLSettings(),
         )
         kl_scorer.init(cast(Context, kl_ctx))
@@ -341,7 +341,7 @@ class SequenceKLDivergenceTests(unittest.TestCase):
             prompts, None, first_token_logits=[t0.unsqueeze(0), t0.unsqueeze(0)]
         )
         kl_scorer = KLDivergence(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=KLSettings(),
         )
         kl_scorer.init(cast(Context, kl_ctx))

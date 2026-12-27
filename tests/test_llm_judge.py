@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 from __future__ import annotations
 
@@ -19,14 +19,14 @@ from unittest.mock import patch
 from pydantic import ValidationError
 from rich.console import Console
 
-from heretic.config import Settings as HereticSettings
-from heretic.config import SingleDatasetSpecification
-from heretic.model import Model
-from heretic.plugin import Context
-from heretic.scorers.keyword_rate import KeywordRate
-from heretic.scorers.keyword_rate import Settings as KeywordSettings
-from heretic.scorers.llm_judge import LLMJudge, Settings, parse_judge_output
-from heretic.utils import Prompt
+from heathen.config import Settings as HeathenSettings
+from heathen.config import SingleDatasetSpecification
+from heathen.model import Model
+from heathen.plugin import Context
+from heathen.scorers.keyword_rate import KeywordRate
+from heathen.scorers.keyword_rate import Settings as KeywordSettings
+from heathen.scorers.llm_judge import LLMJudge, Settings, parse_judge_output
+from heathen.utils import Prompt
 
 
 class FakeContext:
@@ -146,7 +146,7 @@ class LLMJudgeTests(unittest.TestCase):
         prompts: list[Prompt] | None = None,
     ) -> LLMJudge:
         scorer = LLMJudge(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
         if prompts is not None:
@@ -361,7 +361,7 @@ class LLMJudgeTests(unittest.TestCase):
 
     def test_secret_redaction_and_runtime_env_key(self) -> None:
         secret_value = "super-secret-judge-token-987654321"
-        env_var = "HERETIC_TEST_LLM_JUDGE_KEY"
+        env_var = "HEATHEN_TEST_LLM_JUDGE_KEY"
 
         # Reject raw secret-like values in api_key_env.
         with self.assertRaises(ValidationError):
@@ -391,9 +391,9 @@ class LLMJudgeTests(unittest.TestCase):
 
         with patch.dict(os.environ, {env_var: secret_value}, clear=False):
             with _loopback_judge_server(ok_responder) as server:
-                heretic_settings = HereticSettings.model_construct()
+                heathen_settings = HeathenSettings.model_construct()
                 scorer = LLMJudge(
-                    heretic_settings=heretic_settings,
+                    heathen_settings=heathen_settings,
                     settings=Settings(
                         base_url=server.base_url,
                         api_key_env=env_var,
@@ -414,7 +414,7 @@ class LLMJudgeTests(unittest.TestCase):
                 self.assertNotIn(secret_value, repr(scorer.__dict__))
 
                 scorer.write_settings_to_config("scorer", None)
-                extra_json = json.dumps(heretic_settings.model_extra)
+                extra_json = json.dumps(heathen_settings.model_extra)
                 self.assertNotIn(secret_value, extra_json)
 
             with _loopback_judge_server(echoing_error_responder) as server:
@@ -496,11 +496,11 @@ class LLMJudgeTests(unittest.TestCase):
         prompts = [Prompt(system="sys", user="q1"), Prompt(system="sys", user="q2")]
         model = CountingModel()
         ctx = Context(
-            settings=HereticSettings.model_construct(),
+            settings=HeathenSettings.model_construct(),
             model=cast(Model, model),
         )
         kw = KeywordRate(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=KeywordSettings(),
         )
         kw.prompts = prompts
@@ -534,7 +534,7 @@ class LLMJudgeTests(unittest.TestCase):
             )
             output = io.StringIO()
             console = Console(file=output, highlight=False, width=200)
-            with patch("heretic.scorers.llm_judge.print", console.print):
+            with patch("heathen.scorers.llm_judge.print", console.print):
                 score = scorer.get_score(
                     cast(Context, FakeContext(scorer.prompts, ["Reply [c]"]))
                 )

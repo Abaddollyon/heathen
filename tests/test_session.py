@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
-"""Tests for headless HereticSession study execution, pruning, ARA recovery, and exports."""
+"""Tests for headless HeathenSession study execution, pruning, ARA recovery, and exports."""
 
 from __future__ import annotations
 
@@ -25,27 +25,27 @@ from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState
 from safetensors.torch import save_file
 
-import heretic.session as session_module
-from heretic.config import ExportStrategy, ScorerConfig, Settings
-from heretic.contracts import EditPlan, TargetEdit
-from heretic.evaluator import Evaluator, ScorerEntry
-from heretic.export import read_gguf_cvector
-from heretic.modifier import Modifier, Serializable
-from heretic.modifiers.ara_math import ARANumericalError
-from heretic.plugin import Context
-from heretic.scorer import Score, Scorer
-from heretic.session import HereticSession, StudyResult
+import heathen.session as session_module
+from heathen.config import ExportStrategy, ScorerConfig, Settings
+from heathen.contracts import EditPlan, TargetEdit
+from heathen.evaluator import Evaluator, ScorerEntry
+from heathen.export import read_gguf_cvector
+from heathen.modifier import Modifier, Serializable
+from heathen.modifiers.ara_math import ARANumericalError
+from heathen.plugin import Context
+from heathen.scorer import Score, Scorer
+from heathen.session import HeathenSession, StudyResult
 
 
 def _make_settings(**overrides: Any) -> Settings:
     with tempfile.TemporaryDirectory() as directory:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERETIC_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HEATHEN_")}
         prev_cwd = os.getcwd()
         os.chdir(directory)
         try:
             with (
                 patch.dict(os.environ, env, clear=True),
-                patch.object(sys, "argv", ["heretic"]),
+                patch.object(sys, "argv", ["heathen"]),
             ):
                 return Settings(
                     model=overrides.pop("model", "dummy-model"), **overrides
@@ -148,12 +148,12 @@ class _DummyModel:
 class _ScriptedModifier(Modifier[_DummyParams]):
     def __init__(
         self,
-        heretic_settings: Settings,
+        heathen_settings: Settings,
         *,
         ara_error_trials: set[int] | None = None,
         x_schedule: list[float] | None = None,
     ) -> None:
-        super().__init__(heretic_settings=heretic_settings, settings=None)
+        super().__init__(heathen_settings=heathen_settings, settings=None)
         self._ara_error_trials = ara_error_trials or set()
         self._x_schedule = x_schedule
         self.reset_calls = 0
@@ -193,14 +193,14 @@ class _ScriptedModifier(Modifier[_DummyParams]):
 class _MetricScorer(Scorer):
     def __init__(
         self,
-        heretic_settings: Settings,
+        heathen_settings: Settings,
         *,
         name: str,
         tier: int,
         baseline: float,
         fn: Any,
     ) -> None:
-        super().__init__(heretic_settings=heretic_settings, settings=None)
+        super().__init__(heathen_settings=heathen_settings, settings=None)
         self._name = name
         self._tier = tier
         self._baseline = baseline
@@ -270,7 +270,7 @@ def _build_evaluator(
     return evaluator, refusal, kl
 
 
-class HereticSessionTests(unittest.TestCase):
+class HeathenSessionTests(unittest.TestCase):
     def setUp(self) -> None:
         optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -305,7 +305,7 @@ class HereticSessionTests(unittest.TestCase):
             x_schedule=[0.9, 0.3, 0.2, 0.6, 0.5],
         )
 
-        session = HereticSession(
+        session = HeathenSession(
             settings,
             model=model,
             evaluator=evaluator,
@@ -362,7 +362,7 @@ class HereticSessionTests(unittest.TestCase):
         model = _DummyModel()
         evaluator, _, _ = _build_evaluator(settings, model)
         modifier = _ScriptedModifier(settings)
-        session = HereticSession(
+        session = HeathenSession(
             settings, model=model, evaluator=evaluator, modifier=modifier
         )
 
@@ -394,7 +394,7 @@ class HereticSessionTests(unittest.TestCase):
             evaluator, _, _ = _build_evaluator(settings, model)
             modifier = _ScriptedModifier(settings, x_schedule=[0.42])
 
-            session = HereticSession(
+            session = HeathenSession(
                 settings, model=model, evaluator=evaluator, modifier=modifier
             )
             result = session.run_study(n_trials=1)

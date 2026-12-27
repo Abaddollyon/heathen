@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import json
 import unittest
@@ -13,19 +13,19 @@ from peft.tuners.lora.layer import Linear
 from torch import Tensor, nn
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.config import InitOnlySettings
-from heretic.model import Model
-from heretic.modifier import Modifier
-from heretic.modifiers.abliteration import WeightDistribution
-from heretic.modifiers.ara_math import ARANumericalError
-from heretic.modifiers.leace import (
+from heathen.config import InitOnlySettings
+from heathen.model import Model
+from heathen.modifier import Modifier
+from heathen.modifiers.abliteration import WeightDistribution
+from heathen.modifiers.ara_math import ARANumericalError
+from heathen.modifiers.leace import (
     LEACE,
     Parameters,
     Settings,
     compute_leace_factors,
 )
-from heretic.plugin import Context, load_plugin
-from heretic.utils import Prompt
+from heathen.plugin import Context, load_plugin
+from heathen.utils import Prompt
 
 
 def make_context() -> tuple[Context, Model]:
@@ -180,7 +180,7 @@ class LEACEModelTests(SeededTestCase):
             patch.object(
                 self.model, "get_residuals_batched", side_effect=[self.good, self.bad]
             ),
-            patch("heretic.modifiers.leace.print"),
+            patch("heathen.modifiers.leace.print"),
         ):
             leace.init(self.ctx)
         return leace
@@ -274,7 +274,7 @@ class LEACEModelTests(SeededTestCase):
             leace.modify_model(self.ctx, self.parameters())
 
     def test_plugin_contract_and_parameters(self) -> None:
-        cls = load_plugin("heretic.modifiers.leace.LEACE", Modifier)
+        cls = load_plugin("heathen.modifiers.leace.LEACE", Modifier)
         self.assertIs(cls, LEACE)
         cls.validate_contract()
         self.assertIs(cls.get_settings_model(), Settings)

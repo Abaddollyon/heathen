@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import unittest
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from heretic.modifiers.ara_math import row_scale
-from heretic.nullspace import (
+from heathen.modifiers.ara_math import row_scale
+from heathen.nullspace import (
     CapabilityBasis,
     collect_capability_basis,
     effective_delta_nullspace_penalty,

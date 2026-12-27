@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 """Tests for staged KL gating, deterministic resume seeding, Sobol/TPE sampling, and Pareto sorting."""
 
@@ -21,10 +21,10 @@ from optuna.storages.journal import JournalFileBackend
 from optuna.study import StudyDirection
 from optuna.trial import TrialState, create_trial
 
-from heretic.config import ScorerConfig, Settings
-from heretic.evaluator import Evaluator, ScorerEntry
-from heretic.plugin import Context
-from heretic.pruning import (
+from heathen.config import ScorerConfig, Settings
+from heathen.evaluator import Evaluator, ScorerEntry
+from heathen.plugin import Context
+from heathen.pruning import (
     HybridQmcTpeSampler,
     build_kl_gate,
     can_early_prune_kl,
@@ -33,19 +33,19 @@ from heretic.pruning import (
     resolve_kl_gate_target,
     sort_pareto_trials,
 )
-from heretic.scorer import Score, Scorer
+from heathen.scorer import Score, Scorer
 
 
 def _make_settings(**overrides: Any) -> Settings:
-    """Construct Settings isolated from config.toml, CLI argv, and HERETIC_* env vars."""
+    """Construct Settings isolated from config.toml, CLI argv, and HEATHEN_* env vars."""
     with tempfile.TemporaryDirectory() as directory:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERETIC_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HEATHEN_")}
         prev_cwd = os.getcwd()
         os.chdir(directory)
         try:
             with (
                 patch.dict(os.environ, env, clear=True),
-                patch.object(sys, "argv", ["heretic"]),
+                patch.object(sys, "argv", ["heathen"]),
             ):
                 return Settings(model="dummy-model", **overrides)
         finally:
@@ -57,14 +57,14 @@ class _CountingScorer(Scorer):
 
     def __init__(
         self,
-        heretic_settings: Settings,
+        heathen_settings: Settings,
         *,
         name: str,
         tier: int,
         value_fn: Any,
         call_log: list[str],
     ) -> None:
-        super().__init__(heretic_settings=heretic_settings, settings=None)
+        super().__init__(heathen_settings=heathen_settings, settings=None)
         self._name = name
         self._tier = tier
         self._value_fn = value_fn

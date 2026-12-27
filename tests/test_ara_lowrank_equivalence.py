@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import unittest
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from heretic.modifiers.ara_math import (
+from heathen.modifiers.ara_math import (
     ARANumericalError,
     adapter_output,
     lowrank_squared_row_norms,

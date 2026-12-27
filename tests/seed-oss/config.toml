@@ -11,8 +11,8 @@ batch_size = 2
 max_response_length = 10
 
 scorers = [
-    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
-    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "maximize" },
+    { plugin = "heathen.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heathen.scorers.kl_divergence.KLDivergence", optimization = "maximize" },
 ]
 
 n_trials = 2

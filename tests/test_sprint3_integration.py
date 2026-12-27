@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 """End-to-end Sprint 3 integration tests across Lanes 3A, 3B, 3C, and 3D."""
 
@@ -17,46 +17,46 @@ import torch
 from torch import Tensor
 from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM
 
-from heretic.config import QuantizationMethod, Settings
-from heretic.contracts import EditPlan, QuantSurvivalReport, TargetEdit
-from heretic.harvest import (
+from heathen.config import QuantizationMethod, Settings
+from heathen.contracts import EditPlan, QuantSurvivalReport, TargetEdit
+from heathen.harvest import (
     ConversationPrompt,
     ConversationTurn,
     detect_refusal_onset,
     format_conversation_messages,
     harvest_at_token_indices,
 )
-from heretic.model import Model
-from heretic.modifiers.cascaded_ara import CascadedARA
-from heretic.modifiers.cascaded_ara import Parameters as CascadedARAParameters
-from heretic.modifiers.cascaded_ara import Settings as CascadedARASettings
-from heretic.nullspace import (
+from heathen.model import Model
+from heathen.modifiers.cascaded_ara import CascadedARA
+from heathen.modifiers.cascaded_ara import Parameters as CascadedARAParameters
+from heathen.modifiers.cascaded_ara import Settings as CascadedARASettings
+from heathen.nullspace import (
     collect_capability_basis,
     effective_delta_nullspace_penalty,
 )
-from heretic.plugin import Context
-from heretic.quant_check import check_quantization_survival
-from heretic.report import generate_html_report
-from heretic.soup import compute_effective_delta, scale_edit_plan, soup_edit_plans
-from heretic.tomography import (
+from heathen.plugin import Context
+from heathen.quant_check import check_quantization_survival
+from heathen.report import generate_html_report
+from heathen.soup import compute_effective_delta, scale_edit_plan, soup_edit_plans
+from heathen.tomography import (
     apply_head_selective_edit,
     apply_head_selective_to_lora_module,
     build_head_input_mask,
     compute_layer_tomography,
     estimate_intrinsic_rank,
 )
-from heretic.utils import Prompt
+from heathen.utils import Prompt
 
 
 def _make_settings(**overrides: Any) -> Settings:
     with tempfile.TemporaryDirectory() as directory:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERETIC_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HEATHEN_")}
         prev_cwd = os.getcwd()
         os.chdir(directory)
         try:
             with (
                 patch.dict(os.environ, env, clear=True),
-                patch.object(sys, "argv", ["heretic"]),
+                patch.object(sys, "argv", ["heathen"]),
             ):
                 return Settings(model="tiny-llama-s3", **overrides)
         finally:
@@ -308,7 +308,7 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
             return bad_prompts if "harmful" in str(ds) else good_prompts
 
         cascaded = CascadedARA(
-            heretic_settings=adapter.settings,
+            heathen_settings=adapter.settings,
             settings=CascadedARASettings(
                 lora_rank=4,
                 block_size=1,

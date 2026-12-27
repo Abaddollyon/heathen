@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 """End-to-end Sprint 1 composed integration tests across Lanes 1A, 1B, 1C, and 1D."""
 
@@ -22,24 +22,24 @@ from torch import Tensor
 from torch.nn import Module, ModuleList
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.config import QuantizationMethod, ScorerConfig, Settings
-from heretic.contracts import CompletionRecord, EditPlan, TargetEdit
-from heretic.evaluator import Evaluator, ScorerEntry
-from heretic.export import (
+from heathen.config import QuantizationMethod, ScorerConfig, Settings
+from heathen.contracts import CompletionRecord, EditPlan, TargetEdit
+from heathen.evaluator import Evaluator, ScorerEntry
+from heathen.export import (
     export_dora_adapter,
     merge_safetensors_streaming,
     read_gguf_cvector,
     write_gguf_cvector,
 )
-from heretic.model import Model
-from heretic.modifiers.ara import ARA
-from heretic.modifiers.ara import Parameters as ARAParameters
-from heretic.modifiers.ara import Settings as ARASettings
-from heretic.pruning import build_kl_gate, make_study_sampler, sort_pareto_trials
-from heretic.scorer import Score, Scorer
-from heretic.scorers.kl_divergence import KLDivergence
-from heretic.scorers.sequence_kl import SequenceKLDivergence
-from heretic.utils import Prompt
+from heathen.model import Model
+from heathen.modifiers.ara import ARA
+from heathen.modifiers.ara import Parameters as ARAParameters
+from heathen.modifiers.ara import Settings as ARASettings
+from heathen.pruning import build_kl_gate, make_study_sampler, sort_pareto_trials
+from heathen.scorer import Score, Scorer
+from heathen.scorers.kl_divergence import KLDivergence
+from heathen.scorers.sequence_kl import SequenceKLDivergence
+from heathen.utils import Prompt
 
 
 class _TinyLlamaModelAdapter:
@@ -227,7 +227,7 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
             adapter.apply_lora(lora_rank=3)
 
             ara = ARA(
-                heretic_settings=adapter.settings,
+                heathen_settings=adapter.settings,
                 settings=ARASettings(
                     preserve_row_magnitudes=True,
                     lora_rank=3,
@@ -337,7 +337,7 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
             prune_kl_instance=None,
         )
         kl = KLDivergence(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=KLDivergence.validate_settings({}),
         )
         kl.prompts = [Prompt(system="s", user="u")]
@@ -353,7 +353,7 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
 
         # SequenceKLDivergence also preserves NaN rather than clamping to 0.0.
         seq_kl = SequenceKLDivergence(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=SequenceKLDivergence.validate_settings({}),
         )
         seq_kl._records = [
@@ -477,8 +477,8 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
             prune_kl_max=0.25,
             prune_kl_instance=None,
         )
-        slow_scorer = _CountingSlowScorer(heretic_settings=settings)
-        kl_scorer = _CountingKL(heretic_settings=settings)
+        slow_scorer = _CountingSlowScorer(heathen_settings=settings)
+        kl_scorer = _CountingKL(heathen_settings=settings)
 
         evaluator = Evaluator.__new__(Evaluator)
         evaluator.settings = settings

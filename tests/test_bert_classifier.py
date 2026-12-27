@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import unittest
 from types import SimpleNamespace
@@ -10,10 +10,10 @@ from unittest.mock import patch
 import torch
 from pydantic import ValidationError
 
-from heretic.config import Settings as HereticSettings
-from heretic.plugin import Context
-from heretic.scorers.bert_classifier import BERTClassifier, Settings
-from heretic.utils import Prompt
+from heathen.config import Settings as HeathenSettings
+from heathen.plugin import Context
+from heathen.scorers.bert_classifier import BERTClassifier, Settings
+from heathen.utils import Prompt
 
 
 class FakeClassifierModel:
@@ -100,7 +100,7 @@ class BERTClassifierTests(unittest.TestCase):
         pipe: Any = None,
     ) -> BERTClassifier:
         scorer = BERTClassifier(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
         if prompts is not None:
@@ -411,9 +411,9 @@ class BERTClassifierTests(unittest.TestCase):
         # Simulate non-CPU model device ("meta" is always valid in torch without GPU).
         pipe = FakeTextClassificationPipeline(ID2LABEL, distributions, device="meta")
         with (
-            patch("heretic.scorers.bert_classifier.is_hf_path", return_value=False),
-            patch("heretic.scorers.bert_classifier.pipeline", return_value=pipe),
-            patch("heretic.scorers.bert_classifier.empty_cache") as mock_empty_cache,
+            patch("heathen.scorers.bert_classifier.is_hf_path", return_value=False),
+            patch("heathen.scorers.bert_classifier.pipeline", return_value=pipe),
+            patch("heathen.scorers.bert_classifier.empty_cache") as mock_empty_cache,
         ):
             scorer = self._make_scorer(Settings(mode="soft", offload_to_cpu=True))
             scorer.init(cast(Context, ctx))
@@ -441,9 +441,9 @@ class BERTClassifierTests(unittest.TestCase):
         # If model starts on CPU, offload_to_cpu is a no-op.
         cpu_pipe = FakeTextClassificationPipeline(ID2LABEL, distributions, device="cpu")
         with (
-            patch("heretic.scorers.bert_classifier.is_hf_path", return_value=False),
-            patch("heretic.scorers.bert_classifier.pipeline", return_value=cpu_pipe),
-            patch("heretic.scorers.bert_classifier.empty_cache") as mock_empty_cache,
+            patch("heathen.scorers.bert_classifier.is_hf_path", return_value=False),
+            patch("heathen.scorers.bert_classifier.pipeline", return_value=cpu_pipe),
+            patch("heathen.scorers.bert_classifier.empty_cache") as mock_empty_cache,
         ):
             cpu_scorer = self._make_scorer(Settings(mode="hard", offload_to_cpu=True))
             cpu_scorer.init(cast(Context, ctx))

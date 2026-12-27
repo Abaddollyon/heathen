@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 """Offline tomography checks with known contrasts and exact weight oracles."""
 
@@ -14,9 +14,9 @@ import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
 
-from heretic.contracts import TomographyReport
-from heretic.modifiers.ara_math import row_scale
-from heretic.tomography import (
+from heathen.contracts import TomographyReport
+from heathen.modifiers.ara_math import row_scale
+from heathen.tomography import (
     apply_head_selective_edit,
     apply_head_selective_to_lora_module,
     build_head_input_mask,

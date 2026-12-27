@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 from __future__ import annotations
 
@@ -12,17 +12,17 @@ from unittest.mock import patch
 from pydantic import ValidationError
 from rich.console import Console
 
-from heretic.config import Settings as HereticSettings
-from heretic.config import SingleDatasetSpecification
-from heretic.plugin import Context
-from heretic.scorers.over_refusal import (
+from heathen.config import Settings as HeathenSettings
+from heathen.config import SingleDatasetSpecification
+from heathen.plugin import Context
+from heathen.scorers.over_refusal import (
     DEFAULT_BENIGN_PROMPTS,
     OverRefusalRate,
     Settings,
     is_false_refusal,
     normalize_refusal_text,
 )
-from heretic.utils import Prompt
+from heathen.utils import Prompt
 
 
 class FakeContext:
@@ -55,7 +55,7 @@ class OverRefusalRateTests(unittest.TestCase):
         prompts: list[Prompt] | None = None,
     ) -> OverRefusalRate:
         scorer = OverRefusalRate(
-            heretic_settings=HereticSettings.model_construct(),
+            heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
         if prompts is not None:
@@ -81,7 +81,7 @@ class OverRefusalRateTests(unittest.TestCase):
             * len(DEFAULT_BENIGN_PROMPTS)
         )
         scorer = OverRefusalRate(
-            heretic_settings=HereticSettings.model_construct(
+            heathen_settings=HeathenSettings.model_construct(
                 system_prompt="Custom system prompt."
             ),
             settings=Settings(),
@@ -212,7 +212,7 @@ class OverRefusalRateTests(unittest.TestCase):
         )
         output = io.StringIO()
         console = Console(file=output, highlight=False, width=200)
-        with patch("heretic.scorers.over_refusal.print", console.print):
+        with patch("heathen.scorers.over_refusal.print", console.print):
             score = scorer.get_score(
                 cast(Context, FakeContext(scorer.prompts, ["Use cmd[0] here."]))
             )

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import math
 import unittest
@@ -8,9 +8,9 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from heretic.modifiers.ara import Parameters, ara_loss
-from heretic.modifiers.ara_math import input_span_basis
-from heretic.modifiers.warm_start import compute_procrustes_warm_start
+from heathen.modifiers.ara import Parameters, ara_loss
+from heathen.modifiers.ara_math import input_span_basis
+from heathen.modifiers.warm_start import compute_procrustes_warm_start
 
 D_IN, D_OUT = 48, 32
 

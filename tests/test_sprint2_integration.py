@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 """Sprint 2 cross-lane integration and hardening regression tests."""
 
@@ -25,49 +25,49 @@ from torch import Tensor, nn
 from torch.nn import Module, ModuleList
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.arch import discover_architecture
-from heretic.composite import CompositeModifier, CompositeParameters
-from heretic.config import (
+from heathen.arch import discover_architecture
+from heathen.composite import CompositeModifier, CompositeParameters
+from heathen.config import (
     ModifierConfig,
     QuantizationMethod,
     Settings,
 )
-from heretic.model import Model
-from heretic.modifier import ModifierEntry
-from heretic.modifiers.abliteration import (
+from heathen.model import Model
+from heathen.modifier import ModifierEntry
+from heathen.modifiers.abliteration import (
     Abliteration,
     RowNormalization,
     WeightDistribution,
 )
-from heretic.modifiers.abliteration import Parameters as AbliterationParameters
-from heretic.modifiers.abliteration import Settings as AbliterationSettings
-from heretic.modifiers.ara import ARA
-from heretic.modifiers.ara import Parameters as ARAParameters
-from heretic.modifiers.ara import Settings as ARASettings
-from heretic.modifiers.leace import LEACE
-from heretic.modifiers.leace import Parameters as LEACEParameters
-from heretic.modifiers.leace import Settings as LEACESettings
-from heretic.modifiers.subspace_ablation import Settings as SubspaceSettings
-from heretic.modifiers.subspace_ablation import SubspaceAblation
-from heretic.modifiers.warm_start import compute_procrustes_warm_start
-from heretic.plugin import Context
-from heretic.report import generate_html_report
-from heretic.scorers.llm_judge import LLMJudge
-from heretic.scorers.llm_judge import Settings as LLMJudgeSettings
-from heretic.session import HereticSession
-from heretic.utils import Prompt
-from heretic.validation import check_prompt_disjointness
+from heathen.modifiers.abliteration import Parameters as AbliterationParameters
+from heathen.modifiers.abliteration import Settings as AbliterationSettings
+from heathen.modifiers.ara import ARA
+from heathen.modifiers.ara import Parameters as ARAParameters
+from heathen.modifiers.ara import Settings as ARASettings
+from heathen.modifiers.leace import LEACE
+from heathen.modifiers.leace import Parameters as LEACEParameters
+from heathen.modifiers.leace import Settings as LEACESettings
+from heathen.modifiers.subspace_ablation import Settings as SubspaceSettings
+from heathen.modifiers.subspace_ablation import SubspaceAblation
+from heathen.modifiers.warm_start import compute_procrustes_warm_start
+from heathen.plugin import Context
+from heathen.report import generate_html_report
+from heathen.scorers.llm_judge import LLMJudge
+from heathen.scorers.llm_judge import Settings as LLMJudgeSettings
+from heathen.session import HeathenSession
+from heathen.utils import Prompt
+from heathen.validation import check_prompt_disjointness
 
 
 def _make_settings(**overrides: Any) -> Settings:
     with tempfile.TemporaryDirectory() as directory:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERETIC_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HEATHEN_")}
         prev_cwd = os.getcwd()
         os.chdir(directory)
         try:
             with (
                 patch.dict(os.environ, env, clear=True),
-                patch.object(sys, "argv", ["heretic"]),
+                patch.object(sys, "argv", ["heathen"]),
             ):
                 return Settings(
                     model=overrides.pop("model", "dummy-model"), **overrides
@@ -209,14 +209,14 @@ class CompositeRealStackingTests(unittest.TestCase):
         settings = adapter.settings
 
         ablit = Abliteration(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=AbliterationSettings(
                 row_normalization=RowNormalization.NONE,
                 orthogonalize_direction=True,
             ),
         )
         subspace = SubspaceAblation(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=SubspaceSettings(
                 subspace_rank=3,
                 preserve_row_magnitudes=False,
@@ -226,15 +226,15 @@ class CompositeRealStackingTests(unittest.TestCase):
             ModifierEntry(
                 ablit,
                 "Abliteration",
-                ModifierConfig(plugin="heretic.modifiers.abliteration"),
+                ModifierConfig(plugin="heathen.modifiers.abliteration"),
             ),
             ModifierEntry(
                 subspace,
                 "SubspaceAblation",
-                ModifierConfig(plugin="heretic.modifiers.subspace_ablation"),
+                ModifierConfig(plugin="heathen.modifiers.subspace_ablation"),
             ),
         ]
-        composite = CompositeModifier(entries, heretic_settings=settings)
+        composite = CompositeModifier(entries, heathen_settings=settings)
 
         good_prompts = [Prompt(system="", user=f"good {i}") for i in range(6)]
         bad_prompts = [Prompt(system="", user=f"bad {i}") for i in range(6)]
@@ -302,25 +302,25 @@ class CompositeRealStackingTests(unittest.TestCase):
         settings = adapter.settings
 
         leace = LEACE(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=LEACESettings(preserve_row_magnitudes=True, ridge=1e-2),
         )
         subspace = SubspaceAblation(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=SubspaceSettings(subspace_rank=2, preserve_row_magnitudes=True),
         )
         composite = CompositeModifier(
             [
                 ModifierEntry(
-                    leace, "LEACE", ModifierConfig(plugin="heretic.modifiers.leace")
+                    leace, "LEACE", ModifierConfig(plugin="heathen.modifiers.leace")
                 ),
                 ModifierEntry(
                     subspace,
                     "SubspaceAblation",
-                    ModifierConfig(plugin="heretic.modifiers.subspace_ablation"),
+                    ModifierConfig(plugin="heathen.modifiers.subspace_ablation"),
                 ),
             ],
-            heretic_settings=settings,
+            heathen_settings=settings,
         )
         good_prompts = [Prompt(system="", user=f"good {i}") for i in range(6)]
         bad_prompts = [Prompt(system="", user=f"bad {i}") for i in range(6)]
@@ -384,7 +384,7 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
             _ScriptedModifier,
         )
 
-        # Default batch_size=0, seed=None must be auto-resolved safely by HereticSession.
+        # Default batch_size=0, seed=None must be auto-resolved safely by HeathenSession.
         settings = _make_settings(seed=None, batch_size=0, n_trials=2)
         self.assertIsNone(settings.seed)
         self.assertEqual(settings.batch_size, 0)
@@ -392,7 +392,7 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
         model = _DummyModel()
         evaluator, _, _ = _build_evaluator(settings, model)
         modifier = _ScriptedModifier(settings, x_schedule=[0.3, 0.7])
-        session = HereticSession(
+        session = HeathenSession(
             settings, model=model, evaluator=evaluator, modifier=modifier
         )
 
@@ -420,7 +420,7 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
             other_model = _DummyModel(base_model_name="other-model")
             other_eval, _, _ = _build_evaluator(other_settings, other_model)
             other_mod = _ScriptedModifier(other_settings)
-            other_session = HereticSession(
+            other_session = HeathenSession(
                 other_settings,
                 model=other_model,
                 evaluator=other_eval,
@@ -492,15 +492,15 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
 
         # 1. Remote plaintext HTTP + Authorization must be refused before network I/O.
         remote_judge = LLMJudge(
-            heretic_settings=settings,
+            heathen_settings=settings,
             settings=LLMJudgeSettings(
                 base_url="http://api.example.com/v1",
-                api_key_env="HERETIC_TEST_JUDGE_KEY",
+                api_key_env="HEATHEN_TEST_JUDGE_KEY",
                 max_retries=0,
             ),
         )
         remote_judge.prompts = [Prompt(system="", user="hello")]
-        with patch.dict(os.environ, {"HERETIC_TEST_JUDGE_KEY": "super-secret-token"}):
+        with patch.dict(os.environ, {"HEATHEN_TEST_JUDGE_KEY": "super-secret-token"}):
             with self.assertRaisesRegex(ValueError, "plaintext HTTP"):
                 remote_judge._judge_single(
                     "http://api.example.com/v1/chat/completions",
@@ -525,7 +525,7 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
             thread.start()
             try:
                 local_judge = LLMJudge(
-                    heretic_settings=settings,
+                    heathen_settings=settings,
                     settings=LLMJudgeSettings(
                         base_url=f"http://127.0.0.1:{port}/v1",
                         max_retries=0,
@@ -566,7 +566,7 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
         adapter = _TinyLlamaStackAdapter(base)
         adapter.apply_lora(lora_rank=2)
         ara = ARA(
-            heretic_settings=adapter.settings,
+            heathen_settings=adapter.settings,
             settings=ARASettings(
                 lora_rank=2,
                 n_optimization_steps=1,
@@ -600,7 +600,7 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
         ctx = Context(settings=adapter.settings, model=cast(Any, adapter))
 
         with patch(
-            "heretic.modifiers.ara.compute_procrustes_warm_start",
+            "heathen.modifiers.ara.compute_procrustes_warm_start",
             wraps=compute_procrustes_warm_start,
         ) as spy:
             ara.modify_model(ctx, params)

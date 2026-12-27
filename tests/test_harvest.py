@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 """Unit and real-Llama integration tests for mid-CoT harvesting and multi-turn prompts."""
 
@@ -16,9 +16,9 @@ from tokenizers.models import BPE, WordLevel
 from tokenizers.pre_tokenizers import ByteLevel, WhitespaceSplit
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-from heretic.config import InitOnlySettings
-from heretic.contracts import CompletionRecord, HarvestResult, OnsetSpan
-from heretic.harvest import (
+from heathen.config import InitOnlySettings
+from heathen.contracts import CompletionRecord, HarvestResult, OnsetSpan
+from heathen.harvest import (
     DEFAULT_COT_BLOCKS,
     ConversationPrompt,
     ConversationTurn,
@@ -28,8 +28,8 @@ from heretic.harvest import (
     harvest_at_token_indices,
     harvest_onset_activations,
 )
-from heretic.model import Model
-from heretic.utils import Prompt
+from heathen.model import Model
+from heathen.utils import Prompt
 
 SYSTEM_TEMPLATE = (
     "{% for message in messages %}"
@@ -735,7 +735,7 @@ class HarvestAtTokenIndicesTests(unittest.TestCase):
         sequences = [[3, 5, 7, 9], [4, 6], [8, 10, 12, 14, 16]]
         target_indices = [2, 1, 0]
 
-        # 1) Direct raw LlamaForCausalLM without Heretic Model wrapper.
+        # 1) Direct raw LlamaForCausalLM without Heathen Model wrapper.
         ref_residuals, ref_io = _unbatched_reference(
             self.llama,
             sequences,
@@ -820,7 +820,7 @@ class HarvestAtTokenIndicesTests(unittest.TestCase):
             torch.testing.assert_close(gy, ry, atol=1e-5, rtol=1e-5)
             self.assertEqual(len(flat_wrapper.inner._forward_hooks), 0)
 
-        # 3) PEFT LoRA-wrapped Heretic Model preserves hook cleanup and training mode.
+        # 3) PEFT LoRA-wrapped Heathen Model preserves hook cleanup and training mode.
         peft_wrapper = _wrap_heretic_model(
             _make_tiny_llama(vocab_size=len(self.tokenizer), seed=31),
             self.tokenizer,

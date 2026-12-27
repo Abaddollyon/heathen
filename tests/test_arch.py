@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 """Offline CPU checks for decoder discovery, PEFT injection and fused edits."""
 
@@ -29,14 +29,14 @@ from transformers import (
     Qwen3MoeForCausalLM,
 )
 
-from heretic.arch import (
+from heathen.arch import (
     apply_expert_delta,
     build_peft_lora_config,
     discover_architecture,
     extract_expert_weight,
     format_arch_coverage_summary,
 )
-from heretic.contracts import ArchReport, ResidualTarget
+from heathen.contracts import ArchReport, ResidualTarget
 
 
 def _qwen() -> Qwen3MoeForCausalLM:

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 from __future__ import annotations
 
 import math
 import unittest
 
-from heretic.contracts import ConfidenceInterval, FinalistAudit
-from heretic.utils import Prompt
-from heretic.validation import (
+from heathen.contracts import ConfidenceInterval, FinalistAudit
+from heathen.utils import Prompt
+from heathen.validation import (
     FinalistCandidate,
     HoldoutValidator,
     check_prompt_disjointness,

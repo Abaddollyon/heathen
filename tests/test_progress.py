@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 """Tests for thread-safe singleton Rich progress coordinator and TqdmShim."""
 
@@ -15,8 +15,8 @@ import tqdm
 import tqdm.auto
 from rich.progress import Progress, TaskID
 
-import heretic.progress as progress_module
-from heretic.progress import (
+import heathen.progress as progress_module
+from heathen.progress import (
     ProgressCoordinator,
     TqdmShim,
     get_progress_coordinator,

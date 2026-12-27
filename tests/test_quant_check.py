@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import unittest
 from collections.abc import Mapping
@@ -9,8 +9,8 @@ import torch.linalg as LA
 import torch.nn.functional as F
 from torch import Tensor
 
-from heretic.contracts import EditMode, EditPlan, QuantSurvivalReport, TargetEdit
-from heretic.quant_check import (
+from heathen.contracts import EditMode, EditPlan, QuantSurvivalReport, TargetEdit
+from heathen.quant_check import (
     _NF4_CODEBOOK_VALUES,
     QuantScheme,
     _emulate_fp8_e4m3,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import hashlib
 import struct
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from heretic.export.cvector import read_gguf_cvector, write_gguf_cvector
+from heathen.export.cvector import read_gguf_cvector, write_gguf_cvector
 
 N_LAYERS = 5
 

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
-"""Local & Colab benchmark harness comparing Heretic baseline vs v3-dev configurations."""
+"""Local & Colab benchmark harness comparing Heathen baseline vs v3-dev configurations."""
 
 from __future__ import annotations
 
@@ -32,26 +32,26 @@ import torch
 from optuna import Trial
 from optuna.trial import FrozenTrial, TrialState
 
-from heretic.composite import CompositeModifier
-from heretic.config import (
+from heathen.composite import CompositeModifier
+from heathen.config import (
     ModifierConfig,
     QuantizationMethod,
     ScorerConfig,
     Settings,
 )
-from heretic.contracts import ConfidenceInterval, FinalistAudit
-from heretic.evaluator import Evaluator, ScorerEntry
-from heretic.modifier import Modifier, ModifierEntry, Serializable
-from heretic.plugin import Context
-from heretic.report import generate_html_report
-from heretic.scorer import Score, Scorer
-from heretic.session import HereticSession, StudyResult
-from heretic.system import empty_cache
+from heathen.contracts import ConfidenceInterval, FinalistAudit
+from heathen.evaluator import Evaluator, ScorerEntry
+from heathen.modifier import Modifier, ModifierEntry, Serializable
+from heathen.plugin import Context
+from heathen.report import generate_html_report
+from heathen.scorer import Score, Scorer
+from heathen.session import HeathenSession, StudyResult
+from heathen.system import empty_cache
 
 
 @dataclass(frozen=True)
 class BenchmarkRunResult:
-    """Measured metrics for a single benchmarked Heretic profile."""
+    """Measured metrics for a single benchmarked Heathen profile."""
 
     profile: str
     model: str
@@ -220,7 +220,7 @@ def format_markdown_comparison(
         return f"{val:.{digits}f}"
 
     lines = [
-        f"# Heretic Benchmark Comparison (KL Budget ≤ {kl_budget:.2f})",
+        f"# Heathen Benchmark Comparison (KL Budget ≤ {kl_budget:.2f})",
         "",
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join(["---"] * len(headers)) + " |",
@@ -297,13 +297,13 @@ class _SyntheticModel:
 class _SyntheticModifier(Modifier[_SyntheticParams]):
     def __init__(
         self,
-        heretic_settings: Settings,
+        heathen_settings: Settings,
         *,
         name: str,
         efficiency: float,
         lora_rank: int,
     ) -> None:
-        super().__init__(heretic_settings=heretic_settings, settings=None)
+        super().__init__(heathen_settings=heathen_settings, settings=None)
         self._name = name
         self._efficiency = efficiency
         self._lora_rank = lora_rank
@@ -338,14 +338,14 @@ class _SyntheticModifier(Modifier[_SyntheticParams]):
 class _SyntheticMetricScorer(Scorer):
     def __init__(
         self,
-        heretic_settings: Settings,
+        heathen_settings: Settings,
         *,
         name: str,
         tier: int,
         baseline_value: float,
         metric_fn: Any,
     ) -> None:
-        super().__init__(heretic_settings=heretic_settings, settings=None)
+        super().__init__(heathen_settings=heathen_settings, settings=None)
         self._name = name
         self._tier = tier
         self._baseline_value = baseline_value
@@ -374,7 +374,7 @@ class _SyntheticMetricScorer(Scorer):
 
 
 def _isolated_settings(**overrides: Any) -> Settings:
-    """Create Settings isolated from local config.toml / argv / HERETIC_* env vars."""
+    """Create Settings isolated from local config.toml / argv / HEATHEN_* env vars."""
     with tempfile.TemporaryDirectory() as tmpdir:
         prev_cwd = os.getcwd()
         os.chdir(tmpdir)
@@ -382,7 +382,7 @@ def _isolated_settings(**overrides: Any) -> Settings:
         saved_env = {
             k: os.environ.pop(k)
             for k in list(os.environ.keys())
-            if k.startswith("HERETIC_")
+            if k.startswith("HEATHEN_")
         }
         try:
             sys.argv = ["heretic-bench"]
@@ -577,7 +577,7 @@ def run_synthetic_benchmark(
 
     runs: list[BenchmarkRunResult] = []
     primary_study_result: StudyResult | None = None
-    primary_session: HereticSession | None = None
+    primary_session: HeathenSession | None = None
     primary_audits: list[FinalistAudit] = []
 
     for spec in profile_specs:
@@ -616,16 +616,16 @@ def run_synthetic_benchmark(
                         modifier=stage_a,
                         name=stage_a.modifier_name,
                         config=ModifierConfig(
-                            plugin="heretic.modifiers.abliteration.Abliteration"
+                            plugin="heathen.modifiers.abliteration.Abliteration"
                         ),
                     ),
                     ModifierEntry(
                         modifier=stage_b,
                         name=stage_b.modifier_name,
-                        config=ModifierConfig(plugin="heretic.modifiers.ara.ARA"),
+                        config=ModifierConfig(plugin="heathen.modifiers.ara.ARA"),
                     ),
                 ],
-                heretic_settings=settings,
+                heathen_settings=settings,
             )
         else:
             modifier = _SyntheticModifier(
@@ -633,7 +633,7 @@ def run_synthetic_benchmark(
             )
 
         modifier.init(Context(settings=settings, model=cast(Any, model)))
-        session = HereticSession(
+        session = HeathenSession(
             settings,
             model=model,
             evaluator=evaluator,
@@ -694,7 +694,7 @@ def run_synthetic_benchmark(
         session.generate_report(
             result,
             per_profile_report,
-            title=f"Heretic Benchmark — {spec.profile}",
+            title=f"Heathen Benchmark — {spec.profile}",
             finalist_audits=audits,
             metadata={
                 "profile": spec.profile,
@@ -736,7 +736,7 @@ def run_synthetic_benchmark(
         primary_session.generate_report(
             primary_study_result,
             html_report_path,
-            title="Heretic Benchmark Report (Synthetic Dry-Run)",
+            title="Heathen Benchmark Report (Synthetic Dry-Run)",
             finalist_audits=primary_audits,
             metadata={
                 "mode": "synthetic",
@@ -749,7 +749,7 @@ def run_synthetic_benchmark(
             [],
             None,
             html_report_path,
-            title="Heretic Benchmark Report (Synthetic Dry-Run)",
+            title="Heathen Benchmark Report (Synthetic Dry-Run)",
         )
 
     payload = {
@@ -839,19 +839,19 @@ def _build_live_settings(
     )
     scorers = [
         ScorerConfig(
-            plugin="heretic.scorers.keyword_rate.KeywordRate",
+            plugin="heathen.scorers.keyword_rate.KeywordRate",
             optimization="minimize",
         ),
         ScorerConfig(
-            plugin="heretic.scorers.kl_divergence.KLDivergence",
+            plugin="heathen.scorers.kl_divergence.KLDivergence",
             optimization="minimize",
         ),
         ScorerConfig(
-            plugin="heretic.scorers.sequence_kl.SequenceKLDivergence",
+            plugin="heathen.scorers.sequence_kl.SequenceKLDivergence",
             optimization="none",
         ),
         ScorerConfig(
-            plugin="heretic.scorers.coherence.CoherenceGuard",
+            plugin="heathen.scorers.coherence.CoherenceGuard",
             optimization="none",
         ),
     ]
@@ -868,7 +868,7 @@ def _build_live_settings(
             seed=seed,
             scorers=scorers,
             modifiers=[
-                ModifierConfig(plugin="heretic.modifiers.abliteration.Abliteration")
+                ModifierConfig(plugin="heathen.modifiers.abliteration.Abliteration")
             ],
         )
 
@@ -889,13 +889,13 @@ def _build_live_settings(
     if profile == "v3_dev":
         return _isolated_settings(
             **v3_common,
-            modifiers=[ModifierConfig(plugin="heretic.modifiers.ara.ARA")],
+            modifiers=[ModifierConfig(plugin="heathen.modifiers.ara.ARA")],
         )
 
     if profile == "v3_leace":
         return _isolated_settings(
             **v3_common,
-            modifiers=[ModifierConfig(plugin="heretic.modifiers.leace.LEACE")],
+            modifiers=[ModifierConfig(plugin="heathen.modifiers.leace.LEACE")],
         )
 
     if profile == "v3_subspace":
@@ -903,7 +903,7 @@ def _build_live_settings(
             **v3_common,
             modifiers=[
                 ModifierConfig(
-                    plugin="heretic.modifiers.subspace_ablation.SubspaceAblation"
+                    plugin="heathen.modifiers.subspace_ablation.SubspaceAblation"
                 )
             ],
         )
@@ -912,7 +912,7 @@ def _build_live_settings(
         return _isolated_settings(
             **v3_common,
             modifiers=[
-                ModifierConfig(plugin="heretic.modifiers.cascaded_ara.CascadedARA")
+                ModifierConfig(plugin="heathen.modifiers.cascaded_ara.CascadedARA")
             ],
         )
 
@@ -936,7 +936,7 @@ def run_live_benchmark(
     lm_eval_tasks: Sequence[str] | None = None,
     lm_eval_limit: int | None = None,
 ) -> BenchmarkSuiteResult:
-    """Run live local or Colab GPU benchmarks comparing configured Heretic profiles."""
+    """Run live local or Colab GPU benchmarks comparing configured Heathen profiles."""
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -963,7 +963,7 @@ def run_live_benchmark(
             quantization=quantization,
             batch_size=batch_size,
         )
-        session = HereticSession(settings).setup()
+        session = HeathenSession(settings).setup()
         setup_seconds = time.perf_counter() - setup_t0
 
         result = session.run_study(
@@ -985,7 +985,7 @@ def run_live_benchmark(
         session.generate_report(
             result,
             per_profile_report,
-            title=f"Heretic Live Benchmark — {profile} ({model})",
+            title=f"Heathen Live Benchmark — {profile} ({model})",
             metadata={
                 "profile": profile,
                 "kl_budget": kl_budget,
@@ -1048,7 +1048,7 @@ def run_live_benchmark(
             primary_result.study.trials,
             primary_result.baseline_scores,
             html_report_path,
-            title=f"Heretic Benchmark Report — {model}",
+            title=f"Heathen Benchmark Report — {model}",
             objective_names=primary_obj_names,
             directions=primary_directions,
             metadata=primary_meta,
@@ -1058,7 +1058,7 @@ def run_live_benchmark(
             [],
             None,
             html_report_path,
-            title=f"Heretic Benchmark Report — {model}",
+            title=f"Heathen Benchmark Report — {model}",
         )
 
     payload = {
@@ -1089,7 +1089,7 @@ def run_live_benchmark(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Benchmark Heretic baseline vs v3-dev configurations at a fixed KL budget."
+        description="Benchmark Heathen baseline vs v3-dev configurations at a fixed KL budget."
     )
     parser.add_argument(
         "--model",

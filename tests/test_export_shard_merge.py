@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import json
 import tempfile
@@ -14,8 +14,8 @@ import torch.linalg as LA
 from safetensors.torch import load_file, save_file
 from torch import Tensor
 
-from heretic.contracts import EditMode, EditPlan, TargetEdit
-from heretic.export.shard_merge import (
+from heathen.contracts import EditMode, EditPlan, TargetEdit
+from heathen.export.shard_merge import (
     INDEX_FILE_NAME,
     SINGLE_FILE_NAME,
     merge_safetensors_streaming,

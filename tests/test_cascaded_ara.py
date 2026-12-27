@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import unittest
 from collections import UserDict
@@ -12,22 +12,22 @@ from peft.tuners.lora.layer import Linear
 from torch import Tensor, nn
 from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM
 
-from heretic.config import InitOnlySettings
-from heretic.model import Model
-from heretic.modifier import Modifier
-from heretic.modifiers import cascaded_ara
-from heretic.modifiers.ara import ARA
-from heretic.modifiers.ara import Parameters as ARAParameters
-from heretic.modifiers.ara import Settings as ARASettings
-from heretic.modifiers.ara_math import ARANumericalError, mean_distances_to_knn
-from heretic.modifiers.cascaded_ara import (
+from heathen.config import InitOnlySettings
+from heathen.model import Model
+from heathen.modifier import Modifier
+from heathen.modifiers import cascaded_ara
+from heathen.modifiers.ara import ARA
+from heathen.modifiers.ara import Parameters as ARAParameters
+from heathen.modifiers.ara import Settings as ARASettings
+from heathen.modifiers.ara_math import ARANumericalError, mean_distances_to_knn
+from heathen.modifiers.cascaded_ara import (
     CascadedARA,
     NotStreamableError,
     Parameters,
     Settings,
 )
-from heretic.plugin import Context, load_plugin
-from heretic.utils import Prompt
+from heathen.plugin import Context, load_plugin
+from heathen.utils import Prompt
 
 LAYERS = 3
 HIDDEN = 32
@@ -37,7 +37,7 @@ DOWN_PROJ = "model.layers.{}.mlp.down_proj"
 
 
 class _Tokenizer:
-    """Turns "3 1 4" into the tokens 3, 1, 4, and pads on the left like Heretic does."""
+    """Turns "3 1 4" into the tokens 3, 1, 4, and pads on the left like Heathen does."""
 
     pad_token_id = 0
     eos_token_id = None
@@ -185,7 +185,7 @@ def hook_count(model: Model) -> int:
 
 class ContractTests(unittest.TestCase):
     def test_plugin_contract_and_parameters(self) -> None:
-        plugin = load_plugin("heretic.modifiers.cascaded_ara.CascadedARA", Modifier)
+        plugin = load_plugin("heathen.modifiers.cascaded_ara.CascadedARA", Modifier)
         self.assertIs(plugin, CascadedARA)
         plugin.validate_contract()
         self.assertIs(plugin.get_settings_model(), Settings)

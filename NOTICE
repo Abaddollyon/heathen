@@ -1,0 +1,57 @@
+Heathen (heathen-llm)
+=====================
+
+License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later).
+See LICENSE for the full license text.
+
+Upstream Attribution
+--------------------
+Heathen is derived from Heretic (https://github.com/p-e-w/heretic), originally
+created and maintained by Philipp Emanuel Weidmann <pew@worldwidemann.com> and
+contributors:
+
+    Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
+
+Upstream Heretic v2.2.0.dev0 (archived commit cd315cb) is preserved verbatim on
+the `archived-upstream` branch of this repository.
+
+Prominent Notice of Modifications (AGPL-3.0 Section 5(a))
+---------------------------------------------------------
+Modifications Copyright (C) 2026  Heathen contributors.
+
+Summary of major changes introduced in Heathen v3.0 (2026-12):
+- Sprint 1 (Core Correctness, Deployment Parity, Fast Search & Streaming Exports):
+  - Algebraic low-rank row-norm preservation with FP64 cancellation fallback,
+    live row-scale deployment hooks, and merge/export parity in ARA.
+  - Standalone streaming safetensors merger, fixed-magnitude PEFT DoRA and
+    SVD-refit LoRA exporters, and pure-Python GGUF v3 control-vector I/O.
+  - Teacher-forced FP32/FP64 Sequence KL divergence, CoherenceGuard, soft-prob
+    BERT refusal classifier mode, Optuna 5 multi-objective KL pruning gate,
+    Sobol-TPE hybrid startup sampler, and length-sorted batching with OOM retry.
+- Sprint 2 (Modern Architectures, Fast Closed-Form Modifiers & Honest Evaluation):
+  - Dynamic residual-writer discovery and fused 3D MoE expert surgery
+    (Qwen3MoE and transposed GPT-OSS layouts with PEFT `target_parameters`).
+  - Closed-form Woodbury LEACE, multi-rank Concept Cone Subspace Ablation, and
+    Procrustes reduced-rank regression warm start.
+  - Stdlib OpenAI-compatible LLMJudge, offline OverRefusalRate, HoldoutValidator
+    with paired bootstrap 95% confidence intervals, headless HeathenSession API,
+    multi-stage CompositeModifier stacking, static HTML reporting, and benchmark
+    harness.
+- Sprint 3 (Circuit Surgery & Reliability Leapfrogs):
+  - Cross-validated circuit tomography, unbiased intrinsic rank estimation,
+    head-selective `o_proj` editing with byte-identical non-target head columns,
+    and dark-mode SVG circuit heatmaps.
+  - Cascaded feedback-aware streaming ARA (`CascadedARA`) with automatic
+    side-output / shared-cache detection and anchored good-target correction.
+  - Multi-turn conversation prompts, mid-CoT refusal onset detection (including
+    chat-template prefilled thinking blocks), and arbitrary-index activation &
+    module-I/O harvesting.
+  - Dense-free AlphaSteer capability null-space projection & regularizer,
+    basis-invariant effective-delta Pareto LoRA souping (linear, SLERP, TIES)
+    with exact closed-form fixed-magnitude scaling, and low-bit quantization
+    survival verification (NF4, INT4, INT8, FP8).
+- Package & CLI Rename (2026-12):
+  - Renamed distribution, package, CLI, and env prefix from `heretic-llm` /
+    `heretic` / `HERETIC_*` to `heathen-llm` / `heathen` / `HEATHEN_*`, with
+    read-only compatibility aliases for legacy `heretic.*` plugin paths,
+    `HERETIC_CONFIG_FILE`, and Heretic v4 `reproduce.json` files.

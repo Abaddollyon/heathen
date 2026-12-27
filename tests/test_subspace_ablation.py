@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026  Next-Gen Heretic contributors
+# Copyright (C) 2026  Heathen contributors
 
 import json
 import unittest
@@ -12,18 +12,18 @@ from peft.tuners.lora.layer import Linear
 from torch import Tensor, nn
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.config import InitOnlySettings
-from heretic.model import Model
-from heretic.modifier import Modifier
-from heretic.modifiers.abliteration import Parameters, WeightDistribution
-from heretic.modifiers.subspace_ablation import (
+from heathen.config import InitOnlySettings
+from heathen.model import Model
+from heathen.modifier import Modifier
+from heathen.modifiers.abliteration import Parameters, WeightDistribution
+from heathen.modifiers.subspace_ablation import (
     Settings,
     SubspaceAblation,
     compute_contrast_subspace,
     interpolate_subspaces,
 )
-from heretic.plugin import Context, load_plugin
-from heretic.utils import Prompt
+from heathen.plugin import Context, load_plugin
+from heathen.utils import Prompt
 
 D = 32
 
@@ -185,8 +185,8 @@ class SubspaceAblationModelTests(SeededTestCase):
             patch.object(
                 self.model, "get_residuals_batched", side_effect=[self.good, self.bad]
             ) as residuals,
-            patch("heretic.modifiers.leace.print"),
-            patch("heretic.modifiers.subspace_ablation.print"),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.subspace_ablation.print"),
         ):
             modifier.init(self.ctx)
         for call in residuals.call_args_list:
@@ -297,7 +297,7 @@ class SubspaceAblationModelTests(SeededTestCase):
 
     def test_plugin_contract_and_parameters(self) -> None:
         cls = load_plugin(
-            "heretic.modifiers.subspace_ablation.SubspaceAblation", Modifier
+            "heathen.modifiers.subspace_ablation.SubspaceAblation", Modifier
         )
         self.assertIs(cls, SubspaceAblation)
         cls.validate_contract()

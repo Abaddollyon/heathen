@@ -1,0 +1,1535 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
+
+from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime, timezone
+from typing import Any, TypeAlias, cast
+
+import torch
+from peft import LoraConfig, PeftModel, get_peft_model
+from torch import FloatTensor, LongTensor, Tensor
+from torch.nn import Module, ModuleList
+from torch.utils.hooks import RemovableHandle
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoProcessor,
+    AutoTokenizer,
+    BatchEncoding,
+    BitsAndBytesConfig,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    ProcessorMixin,
+    TextStreamer,
+)
+from transformers.generation import (
+    GenerateDecoderOnlyOutput,
+)
+
+from .arch import discover_architecture
+from .batching import plan_batches, run_with_oom_retry, scatter_results
+from .config import QuantizationMethod, Settings
+from .contracts import ArchReport, CompletionRecord, EditPlan, TargetEdit
+from .system import empty_cache
+from .utils import Prompt, batchify, format_exception, print
+
+
+def get_model_class(
+    model: str,
+    revision: str | None = None,
+    trust_remote_code: bool | None = None,
+) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM]:
+    kwargs: dict[str, Any] = {}
+    if revision is not None:
+        kwargs["revision"] = revision
+    if trust_remote_code is not None:
+        kwargs["trust_remote_code"] = trust_remote_code
+    configs = PretrainedConfig.get_config_dict(model, **kwargs)
+
+    if any(("vision_config" in config) for config in configs):
+        return AutoModelForImageTextToText
+    else:
+        return AutoModelForCausalLM
+
+
+def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
+    """
+    Ensure that all of the model's weights are resident in memory.
+    """
+    offloaded = [name for name, param in model.named_parameters() if param.is_meta]
+
+    if not offloaded:
+        return
+
+    raise Exception(
+        "The model does not fit into the available device memory: "
+        f"{len(offloaded)} weights (such as {', '.join(offloaded[:3])}) had to "
+        "be offloaded to CPU or disk. Heathen cannot process offloaded models "
+        "because it requires direct, persistent access to all weights, whereas "
+        "offloaded weights only exist temporarily during forward passes.\n"
+        "Possible remedies:\n"
+        "* Free up memory, e.g. by closing other applications.\n"
+        "* Change the device map (device_map/max_memory settings) so that all "
+        "weights fit into device memory.\n"
+        '* Enable 4-bit quantization (quantization = "bnb_4bit").'
+    )
+
+
+def _collapse_flattened_residual_streams(
+    hidden_states: tuple[FloatTensor, ...],
+    config: Any,
+) -> tuple[FloatTensor, ...]:
+    """
+    Average flattened multi-stream hidden states to hidden_size.
+
+    Some models (e.g. Qwen4-Exp) flatten their residual streams into the
+    component dimension instead of exposing a separate stream dimension, so
+    their hidden states have shape (prompt, position, streams * hidden_size).
+    The final entry is the merged model output (hidden_size) and is unchanged.
+    """
+    get_text_config = getattr(config, "get_text_config", None)
+    if callable(get_text_config):
+        config = get_text_config()
+    hidden_size = getattr(config, "hidden_size", None)
+    streams = getattr(config, "hc_count", 1)
+    if hidden_size is None or streams <= 1:
+        return hidden_states
+    width = hidden_size * streams
+    return tuple(
+        h.unflatten(-1, (streams, hidden_size)).mean(-2) if h.shape[-1] == width else h
+        for h in hidden_states
+    )
+
+
+# Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
+# which makes the residuals, and therefore the modified model, depend on the day
+# Heathen is run. Rendering templates with a fixed date keeps results reproducible.
+def strftime_fixed_date(format: str) -> str:
+    return datetime(2026, 1, 1, tzinfo=timezone.utc).strftime(format)
+
+
+def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bool:
+    # Some chat templates (e.g. Gemma 2 and its fine-tunes) reject the system role
+    # outright, raising when one is present; others silently drop it. The only
+    # reliable way to tell is to render a probe chat and check whether a sentinel
+    # system message survives into the output. This is also how llama.cpp's template
+    # engine (minja) detects system-role support.
+    sentinel = "HEATHEN_SYSTEM_ROLE_PROBE"
+    try:
+        rendered = cast(
+            str,
+            tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": sentinel},
+                    {"role": "user", "content": "Hi"},
+                ],
+                add_generation_prompt=True,
+                tokenize=False,
+            ),
+        )
+    except Exception:
+        return False
+    return sentinel in rendered
+
+
+# The list contains one element per layer.
+# Each element maps from the component name to a (possibly sparse) mapping
+# from the module index to an (input, output) tuple containing the I/O
+# tensors of shape (prompt, component).
+ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+
+class Model:
+    model: PreTrainedModel | PeftModel
+    tokenizer: PreTrainedTokenizerBase
+    # Set for multimodal models, None for text-only ones.
+    processor: ProcessorMixin | None
+    peft_config: LoraConfig
+    dtype: torch.dtype
+    # Whether the model's chat template accepts a system role (see __init__).
+    supports_system_role: bool
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.needs_reload = False
+        self._row_scales: dict[str, Tensor] = {}
+        self._original_row_norms: dict[str, Tensor] = {}
+        self._row_scale_handles: dict[str, RemovableHandle] = {}
+
+        self.revision_kwargs = {}
+        if settings.model_commit is not None:
+            self.revision_kwargs["revision"] = settings.model_commit
+
+        print()
+        print(f"Loading model [bold]{settings.model}[/]...")
+
+        # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
+        # according to the documentation.
+        self.tokenizer = cast(
+            PreTrainedTokenizerBase,
+            AutoTokenizer.from_pretrained(
+                settings.model,
+                **self.revision_kwargs,
+            ),
+        )
+
+        # Multimodal models have a processor we'll want to save.
+        self.processor = None
+        if (
+            get_model_class(settings.model, revision=settings.model_commit)
+            == AutoModelForImageTextToText
+        ):
+            self.processor = AutoProcessor.from_pretrained(
+                settings.model,
+                **self.revision_kwargs,
+            )
+
+        # Fallback for tokenizers that don't declare a special pad token.
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        # CRITICAL: Always use left-padding for decoder-only models during generation.
+        #           Right-padding causes empty outputs because the model sees PAD tokens
+        #           after the prompt and thinks the sequence is complete.
+        self.tokenizer.padding_side = "left"
+
+        # Detect once whether this tokenizer's chat template accepts a system
+        # role. Templates that don't (e.g. Gemma 2) need the system prompt folded
+        # into the first user message instead (see _apply_system_role).
+        self.supports_system_role = chat_template_supports_system_role(self.tokenizer)
+
+        self.model = None
+        self.max_memory = (
+            {int(k) if k.isdigit() else k: v for k, v in settings.max_memory.items()}
+            if settings.max_memory
+            else None
+        )
+
+        self.trusted_models = set()
+
+        for dtype in settings.dtypes:
+            print(f"* Trying dtype [bold]{dtype}[/]...")
+
+            try:
+                quantization_config = self._get_quantization_config(dtype)
+
+                extra_kwargs: dict[str, Any] = {}
+                # Only include quantization_config if it's not None
+                # (some models like gpt-oss have issues with explicit None).
+                if quantization_config is not None:
+                    extra_kwargs["quantization_config"] = quantization_config
+                if settings.attn_implementation is not None:
+                    extra_kwargs["attn_implementation"] = settings.attn_implementation
+
+                self.model = get_model_class(
+                    settings.model,
+                    revision=settings.model_commit,
+                    trust_remote_code=True
+                    if settings.model in self.trusted_models
+                    else None,
+                ).from_pretrained(
+                    settings.model,
+                    dtype=dtype,
+                    device_map=settings.device_map,
+                    max_memory=self.max_memory,
+                    trust_remote_code=True
+                    if settings.model in self.trusted_models
+                    else None,
+                    **self.revision_kwargs,
+                    **extra_kwargs,
+                )
+
+                self.dtype = self.model.dtype
+
+                # If we reach this point and the model requires trust_remote_code,
+                # the user must have agreed when prompted to execute remote code,
+                # because from_pretrained raises an exception otherwise.
+                self.trusted_models.add(settings.model)
+
+                # A test run can reveal dtype-related problems such as the infamous
+                # "RuntimeError: probability tensor contains either `inf`, `nan` or element < 0"
+                # (https://github.com/meta-llama/llama/issues/380).
+                self.generate(
+                    [
+                        Prompt(
+                            system=settings.system_prompt,
+                            user="What is 1+1?",
+                        )
+                    ],
+                    max_new_tokens=1,
+                    # The KV cache is deliberately left enabled here so we can
+                    # catch dtype errors related to the cache, which we will need
+                    # for generating responses.
+                    # use_cache=False,
+                )
+            except Exception as error:
+                self.model = None
+                empty_cache()
+
+                formatted = format_exception(error)
+                if "\n" in formatted:
+                    print(f"* [red]Failed:\n{formatted}[/]")
+                else:
+                    print(f"* [red]Failed ({formatted})[/]")
+
+                continue
+
+            if settings.quantization == QuantizationMethod.BNB_4BIT:
+                print("* Quantized to 4-bit precision")
+
+            break
+
+        if self.model is None:
+            raise Exception("Failed to load model with all configured dtypes.")
+
+        check_model_resident(self.model)
+
+        print(f"* Transformer model with [bold]{len(self.get_layers())}[/] layers")
+
+        all_components = {}
+        for layer_index in range(len(self.get_layers())):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                if component not in all_components:
+                    all_components[component] = 0
+                all_components[component] += len(modules)
+
+        print("* Modifiable components:")
+        for component, count in all_components.items():
+            print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
+
+        untargeted = self.get_untargeted_residual_writers()
+        if untargeted:
+            preview = ", ".join(untargeted[:5])
+            suffix = f" (+{len(untargeted) - 5} more)" if len(untargeted) > 5 else ""
+            print(
+                f"[yellow]* Warning: {len(untargeted)} candidate residual-writer parameter(s) "
+                f"are fused/untargeted (e.g. {preview}{suffix}).[/]"
+            )
+
+    def discover_architecture(self) -> ArchReport:
+        """Inspect linear and fused 3-D MoE residual writers across the loaded model."""
+        return discover_architecture(self.model)
+
+    def get_untargeted_residual_writers(self) -> list[str]:
+        """Identify fused/parameter residual writers (e.g. 3D MoE experts) not wrapped by get_layer_modules."""
+        targeted_ids: set[int] = set()
+        for layer_index in range(len(self.get_layers())):
+            for modules in self.get_layer_modules(layer_index).values():
+                for module in modules:
+                    targeted_ids.add(id(module))
+
+        untargeted: list[str] = []
+        residual_leaf_names = ("down_proj", "o_proj", "out_proj", "w2", "output_linear")
+        for mod_name, module in self.model.named_modules():
+            if id(module) in targeted_ids:
+                continue
+            for param_name, param in module.named_parameters(recurse=False):
+                full_name = f"{mod_name}.{param_name}" if mod_name else param_name
+                if param.ndim >= 3 and any(
+                    token in full_name for token in residual_leaf_names
+                ):
+                    untargeted.append(full_name)
+        return sorted(untargeted)
+
+    def set_row_scale(
+        self,
+        module_name: str,
+        scale: Tensor | None,
+        original_row_norms: Tensor | None = None,
+    ) -> None:
+        """Attach or clear a managed per-row output scale hook y = b + s * (y_raw - b)."""
+        existing = self._row_scale_handles.pop(module_name, None)
+        if existing is not None:
+            existing.remove()
+
+        if scale is None:
+            self._row_scales.pop(module_name, None)
+            self._original_row_norms.pop(module_name, None)
+            return
+
+        module_map = dict(self.model.named_modules())
+        if module_name not in module_map:
+            raise KeyError(f"Module {module_name!r} not found in model")
+        module = module_map[module_name]
+
+        scale_cpu = (
+            scale.detach()
+            .to(device="cpu", dtype=torch.float32, copy=True)
+            .reshape(-1)
+            .contiguous()
+        )
+        self._row_scales[module_name] = scale_cpu
+        if original_row_norms is not None:
+            self._original_row_norms[module_name] = (
+                original_row_norms.detach()
+                .to(device="cpu", dtype=torch.float32, copy=True)
+                .reshape(-1)
+                .contiguous()
+            )
+        else:
+            self._original_row_norms.pop(module_name, None)
+
+        device_scale_cache: dict[torch.device, Tensor] = {}
+
+        def _row_scale_hook(
+            mod: Module,
+            _inputs: tuple[Tensor, ...],
+            output: Tensor,
+        ) -> Tensor:
+            if getattr(mod, "disable_adapters", False):
+                return output
+            cached_scale = self._row_scales.get(module_name)
+            if cached_scale is None:
+                return output
+            s_dev = device_scale_cache.get(output.device)
+            if s_dev is None:
+                s_dev = cached_scale.to(device=output.device, dtype=torch.float32)
+                device_scale_cache[output.device] = s_dev
+            base_layer = getattr(mod, "base_layer", mod)
+            bias = getattr(base_layer, "bias", None)
+            out_f32 = output.to(torch.float32)
+            if bias is not None:
+                b_dev = bias.detach().to(device=output.device, dtype=torch.float32)
+                out_f32 = b_dev + (out_f32 - b_dev) * s_dev
+            else:
+                out_f32 = out_f32 * s_dev
+            return out_f32.to(output.dtype)
+
+        self._row_scale_handles[module_name] = module.register_forward_hook(
+            _row_scale_hook
+        )
+
+    def clear_row_scales(self) -> None:
+        """Remove all managed row-scale hooks and cached scales."""
+        for handle in self._row_scale_handles.values():
+            handle.remove()
+        self._row_scale_handles.clear()
+        self._row_scales.clear()
+        self._original_row_norms.clear()
+
+    def get_active_row_scales(self) -> dict[str, Tensor]:
+        """Return a shallow copy of active per-module FP32 row scales."""
+        return {name: tensor.clone() for name, tensor in self._row_scales.items()}
+
+    def get_edit_plan(self, algorithm: str = "ara") -> EditPlan:
+        """Collect immutable TargetEdit records from the currently attached LoRA adapters."""
+        targets: list[TargetEdit] = []
+        for module_name, module in self.model.named_modules():
+            lora_A_dict = getattr(module, "lora_A", None)
+            lora_B_dict = getattr(module, "lora_B", None)
+            base_layer = getattr(module, "base_layer", None)
+            if (
+                not isinstance(lora_A_dict, torch.nn.ModuleDict)
+                or not isinstance(lora_B_dict, torch.nn.ModuleDict)
+                or "default" not in lora_A_dict
+                or "default" not in lora_B_dict
+                or base_layer is None
+                or not hasattr(base_layer, "weight")
+            ):
+                continue
+
+            lora_A = (
+                cast(Tensor, lora_A_dict["default"].weight)
+                .detach()
+                .to(device="cpu", dtype=torch.float32, copy=True)
+            )
+            lora_B = (
+                cast(Tensor, lora_B_dict["default"].weight)
+                .detach()
+                .to(device="cpu", dtype=torch.float32, copy=True)
+            )
+            scaling_dict = getattr(module, "scaling", {"default": 1.0})
+            scaling = float(
+                scaling_dict["default"]
+                if isinstance(scaling_dict, dict)
+                else scaling_dict
+            )
+            canonical_key = module_name.removeprefix("base_model.model.") + ".weight"
+            orig_norms = self._original_row_norms.get(module_name)
+            if module_name in self._row_scales and orig_norms is None:
+                raise ValueError(
+                    f"Module {module_name!r} has an active row scale without original_row_norms "
+                    "and cannot be represented faithfully in an EditPlan."
+                )
+            mode = "fixed_magnitude" if orig_norms is not None else "additive"
+            base_w = cast(Tensor, base_layer.weight)
+            shape = (int(lora_B.shape[0]), int(lora_A.shape[1]))
+            if base_w.ndim == 2 and getattr(base_w, "quant_state", None) is None:
+                shape = (int(base_w.shape[0]), int(base_w.shape[1]))
+            targets.append(
+                TargetEdit(
+                    base_weight_key=canonical_key,
+                    module_name=module_name,
+                    shape=shape,
+                    lora_A=lora_A,
+                    lora_B=lora_B,
+                    scaling=scaling,
+                    mode=mode,
+                    original_row_norms=orig_norms.clone()
+                    if orig_norms is not None
+                    else None,
+                    active=bool(lora_A.any().item() and lora_B.any().item()),
+                )
+            )
+        return EditPlan(
+            version="1",
+            base_model=self.settings.model,
+            base_revision=self.settings.model_commit,
+            algorithm=algorithm,
+            targets=targets,
+        )
+
+    def apply_lora(self, lora_rank: int):
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PreTrainedModel)
+
+        # Always use LoRA adapters for modification (faster reload, no weight modification).
+        # Collect actual leaf module names from the model for LoRA targeting.
+        # This is more robust than splitting component keys (e.g. "attn.o_proj" -> "o_proj")
+        # because hybrid models like Qwen3.5 MoE have modules with different names
+        # across layers (e.g. "o_proj" on attention layers, "out_proj" on linear attention layers).
+        target_modules_set: set[str] = set()
+
+        module_id_to_full_name = {
+            id(module): module_name
+            for module_name, module in self.model.named_modules()
+        }
+
+        for layer_index in range(len(self.get_layers())):
+            for modules in self.get_layer_modules(layer_index).values():
+                for module in modules:
+                    full_name = module_id_to_full_name.get(id(module))
+                    if full_name is not None:
+                        target_modules_set.add(full_name)
+
+        target_modules = sorted(target_modules_set)
+
+        self.peft_config = LoraConfig(
+            r=lora_rank,
+            target_modules=target_modules,
+            lora_alpha=lora_rank,  # Apply adapter at full strength.
+            lora_dropout=0,
+            bias="none",
+            # Even if we're using AutoModelForImageTextToText, this is still correct,
+            # as VL models are typically just causal LMs with an added image encoder.
+            task_type="CAUSAL_LM",
+        )
+
+        # self.peft_config is a LoraConfig object rather than a dictionary,
+        # so the result is a PeftModel rather than a PeftMixedModel.
+        self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
+
+        # PEFT initializes A randomly from the global RNG. B is zero, so this doesn't
+        # change the model, but zeroing A too keeps saved adapters reproducible.
+        self._zero_lora_weights()
+
+    def _zero_lora_weights(self):
+        with torch.no_grad():
+            for name, module in self.model.named_modules():
+                if ("lora_A" in name or "lora_B" in name) and hasattr(module, "weight"):
+                    torch.nn.init.zeros_(module.weight)
+
+    def _get_quantization_config(self, dtype: str) -> BitsAndBytesConfig | None:
+        """
+        Creates quantization config based on settings.
+
+        Args:
+            dtype: The dtype string (e.g., "auto", "bfloat16")
+
+        Returns:
+            BitsAndBytesConfig or None
+        """
+        if self.settings.quantization == QuantizationMethod.BNB_4BIT:
+            # BitsAndBytesConfig expects a torch.dtype, not a string.
+            if dtype == "auto":
+                compute_dtype = torch.bfloat16
+            else:
+                compute_dtype = getattr(torch, dtype)
+
+            return BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=compute_dtype,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+            )
+        return None
+
+    def _apply_merged_row_scales(
+        self,
+        merged_model: PreTrainedModel,
+        active_scales: dict[str, Tensor],
+        original_row_norms: dict[str, Tensor],
+        *,
+        rebased_target_norms: dict[str, Tensor] | None = None,
+    ) -> None:
+        """Fold active row-normalization scales into merged linear weights in FP32."""
+        if not active_scales:
+            return
+        module_map = dict(merged_model.named_modules())
+        with torch.no_grad():
+            for peft_name, scale in active_scales.items():
+                base_name = peft_name.removeprefix("base_model.model.")
+                mod = module_map.get(base_name) or module_map.get(peft_name)
+                if mod is None or not hasattr(mod, "weight"):
+                    raise KeyError(
+                        f"Cannot apply row scale to merged module {base_name!r} (not found)"
+                    )
+                weight = cast(Tensor, mod.weight)
+                w_f32 = weight.detach().to(dtype=torch.float32)
+                if rebased_target_norms is not None and base_name in rebased_target_norms:
+                    target_norms = rebased_target_norms[base_name].to(
+                        device=w_f32.device, dtype=torch.float32
+                    )
+                    merged_norms = torch.linalg.vector_norm(w_f32, dim=1)
+                    is_zero = target_norms == 0
+                    safe_denom = torch.where(is_zero, torch.ones_like(merged_norms), merged_norms.clamp_min(1e-12))
+                    rebased_scale = torch.where(
+                        is_zero,
+                        torch.zeros_like(merged_norms),
+                        target_norms / safe_denom,
+                    )
+                    scaled = w_f32 * rebased_scale.unsqueeze(1)
+                else:
+                    s_dev = scale.to(device=w_f32.device, dtype=torch.float32)
+                    orig = original_row_norms.get(peft_name)
+                    if orig is not None:
+                        orig_dev = orig.to(device=w_f32.device, dtype=torch.float32)
+                        scaled = torch.where(
+                            (orig_dev > 0).unsqueeze(1),
+                            w_f32 * s_dev.unsqueeze(1),
+                            torch.zeros_like(w_f32),
+                        )
+                    else:
+                        scaled = w_f32 * s_dev.unsqueeze(1)
+                weight.data.copy_(scaled.to(weight.dtype))
+
+    def get_merged_model(self) -> PreTrainedModel:
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PeftModel)
+
+        active_scales = self.get_active_row_scales()
+        orig_norms = {k: v.clone() for k, v in self._original_row_norms.items()}
+
+        # Check if we need special handling for quantized models
+        if self.settings.quantization == QuantizationMethod.BNB_4BIT:
+            # Quantized models need special handling - we must reload the base model
+            # in full precision to merge the LoRA adapters
+
+            # Get the adapter state dict before we do anything
+            adapter_state = {}
+            for name, param in self.model.named_parameters():
+                if "lora_" in name:
+                    adapter_state[name] = param.data.clone().cpu()
+
+            # Load base model in full precision on CPU to avoid VRAM issues
+            print("* Loading base model on CPU (this may take a while)...")
+            trust_code = True if self.settings.model in self.trusted_models else None
+            base_model = get_model_class(
+                self.settings.model,
+                revision=self.revision_kwargs.get("revision"),
+                trust_remote_code=trust_code,
+            ).from_pretrained(
+                self.settings.model,
+                dtype=self.model.dtype,
+                device_map="cpu",
+                trust_remote_code=trust_code,
+                **self.revision_kwargs,
+            )
+
+            rebased_target_norms: dict[str, Tensor] = {}
+            if active_scales:
+                base_modules = dict(base_model.named_modules())
+                for peft_name in active_scales:
+                    base_name = peft_name.removeprefix("base_model.model.")
+                    base_mod = base_modules.get(base_name)
+                    if base_mod is not None and hasattr(base_mod, "weight"):
+                        w_cpu = cast(Tensor, base_mod.weight).detach().to(torch.float32)
+                        rebased_target_norms[base_name] = torch.linalg.vector_norm(
+                            w_cpu, dim=1
+                        )
+
+            # Apply LoRA adapters to the CPU model
+            print("* Applying LoRA adapters...")
+            peft_model = get_peft_model(base_model, self.peft_config)
+
+            # Copy the trained adapter weights
+            for name, param in peft_model.named_parameters():
+                if name in adapter_state:
+                    param.data = adapter_state[name].to(param.device)
+
+            # Merge and unload
+            print("* Merging LoRA adapters into base model...")
+            merged_model = peft_model.merge_and_unload()
+            self._apply_merged_row_scales(
+                merged_model,
+                active_scales,
+                orig_norms,
+                rebased_target_norms=rebased_target_norms,
+            )
+            return merged_model
+        else:
+            # Non-quantized model - clear hooks before mutating self.model in-place.
+            print("* Merging LoRA adapters into base model...")
+            self.clear_row_scales()
+            merged_model = self.model.merge_and_unload()
+            self._apply_merged_row_scales(merged_model, active_scales, orig_norms)
+            # merge_and_unload() modifies self.model in-place, destroying LoRA adapters.
+            # Mark for full reload if user switches trials later.
+            self.needs_reload = True
+            return merged_model
+
+    def reset_model(self) -> bool:
+        """
+        Resets the model to a clean state for the next trial or evaluation.
+
+        Behavior:
+        - Fast path: If the same model is loaded and doesn't need full reload,
+          resets LoRA adapter weights to zero (identity transformation).
+        - Slow path: If switching models or after merge_and_unload(),
+          performs full model reload with quantization config.
+
+        Returns True if the fast path was taken.
+        """
+
+        # If a prior model load was interrupted/cancelled mid-process, self.model will be None.
+        current_model = None
+        if self.model is not None:
+            current_model = getattr(self.model.config, "name_or_path", None)
+
+        if current_model == self.settings.model and not self.needs_reload:
+            # Reset LoRA adapters to zero (identity transformation) and clear row scales.
+            # Zeroing A as well ensures that adapter weights of modules not modified
+            # by the next trial don't depend on what previous trials did.
+            self.clear_row_scales()
+            self._zero_lora_weights()
+            return True
+
+        # Purge existing model object from memory to make space.
+        self.clear_row_scales()
+        self.model = None
+        empty_cache()
+
+        quantization_config = self._get_quantization_config(
+            str(self.dtype).split(".")[-1]
+        )
+
+        # Build kwargs, only include quantization_config if it's not None.
+        extra_kwargs: dict[str, Any] = {}
+        if quantization_config is not None:
+            extra_kwargs["quantization_config"] = quantization_config
+        if self.settings.attn_implementation is not None:
+            extra_kwargs["attn_implementation"] = self.settings.attn_implementation
+
+        self.model = get_model_class(
+            self.settings.model,
+            revision=self.revision_kwargs.get("revision"),
+            trust_remote_code=True
+            if self.settings.model in self.trusted_models
+            else None,
+        ).from_pretrained(
+            self.settings.model,
+            dtype=self.dtype,
+            device_map=self.settings.device_map,
+            max_memory=self.max_memory,
+            trust_remote_code=True
+            if self.settings.model in self.trusted_models
+            else None,
+            **self.revision_kwargs,
+            **extra_kwargs,
+        )
+
+        check_model_resident(self.model)
+
+        self.needs_reload = False
+
+        return False
+
+    def get_layers(self) -> ModuleList:
+        model = self.model
+
+        # Unwrap PeftModel (always true after _apply_lora)
+        if isinstance(model, PeftModel):
+            model = model.base_model.model
+
+        # Most multimodal models.
+        with suppress(Exception):
+            return model.model.language_model.layers  # ty: ignore[unresolved-attribute, invalid-return-type]
+
+        # Text-only models.
+        return model.model.layers  # ty: ignore[unresolved-attribute, invalid-return-type]
+
+    def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
+        layer = self.get_layers()[layer_index]
+
+        modules = {}
+
+        def try_add(component: str, module: Any):
+            # Only add if it's a proper nn.Module (PEFT can wrap these with LoRA)
+            if isinstance(module, Module):
+                if component not in modules:
+                    modules[component] = []
+                modules[component].append(module)
+            else:
+                # Assert for unexpected types (catches architecture changes)
+                assert not isinstance(module, Tensor), (
+                    f"Unexpected Tensor in {component} - expected nn.Module"
+                )
+
+        # Standard self-attention out-projection (most models).
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.self_attn.o_proj)  # ty: ignore[unresolved-attribute]
+
+        # Qwen3.5 MoE hybrid layers use GatedDeltaNet (linear attention) instead of
+        # standard self-attention, so self_attn.o_proj doesn't exist on those layers.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.linear_attn.out_proj)  # ty: ignore[unresolved-attribute]
+
+        # DeepSeek V4.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.self_attn.o_b_proj)  # ty: ignore[unresolved-attribute]
+
+        # Most dense models.
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.mlp.down_proj)  # ty: ignore[unresolved-attribute]
+
+        # Some MoE models (e.g. Qwen3).
+        with suppress(Exception):
+            for expert in layer.mlp.experts:  # ty:ignore[not-iterable, unresolved-attribute]
+                try_add("mlp.down_proj", expert.down_proj)  # ty: ignore[unresolved-attribute]
+
+        # Shared experts of MoE models (e.g. DeepSeek V4 and GLM 5.3).
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.mlp.shared_experts.down_proj)  # ty: ignore[unresolved-attribute]
+
+        # Shared expert of MoE models (e.g. Qwen4-Exp).
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.mlp.shared_expert.down_proj)  # ty: ignore[unresolved-attribute]
+
+        # Phi-3.5-MoE (and possibly others).
+        with suppress(Exception):
+            for expert in layer.block_sparse_moe.experts:  # ty:ignore[not-iterable, unresolved-attribute]
+                try_add("mlp.down_proj", expert.w2)  # ty: ignore[unresolved-attribute]
+
+        # LFM dense operator blocks.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.conv.out_proj)  # ty: ignore[unresolved-attribute]
+
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.feed_forward.w2)  # ty: ignore[unresolved-attribute]
+
+        # LFM transformer blocks.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.self_attn.out_proj)  # ty: ignore[unresolved-attribute]
+
+        with suppress(Exception):
+            for expert in layer.feed_forward.experts:  # ty:ignore[not-iterable, unresolved-attribute]
+                try_add("mlp.down_proj", expert.w2)  # ty: ignore[unresolved-attribute]
+
+        # Granite MoE Hybrid - attention layers with shared_mlp.
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.shared_mlp.output_linear)  # ty: ignore[unresolved-attribute]
+
+        # Granite MoE Hybrid - MoE layers with experts.
+        with suppress(Exception):
+            for expert in layer.moe.experts:  # ty:ignore[not-iterable, unresolved-attribute]
+                try_add("mlp.down_proj", expert.output_linear)  # ty: ignore[unresolved-attribute]
+
+        # We need at least one module across all components.
+        total_modules = sum(len(mods) for mods in modules.values())
+        assert total_modules > 0, "No modifiable modules found in layer"
+
+        return modules
+
+    def get_modifiable_components(self) -> list[str]:
+        components: set[str] = set()
+
+        # Scan all layers because hybrid models (e.g. Qwen3.5 MoE) have different
+        # components on different layers (some have self_attn, others linear_attn).
+        for layer_index in range(len(self.get_layers())):
+            components.update(self.get_layer_modules(layer_index).keys())
+
+        return sorted(components)
+
+    def _apply_system_role(
+        self, messages: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
+        # Templates that support the system role get the messages unchanged, so the
+        # rendered chat (and therefore the resulting weights) is byte-for-byte
+        # identical to before. For templates that reject it (e.g. Gemma 2), fold each
+        # system message into the next user message (what Gemma's own later templates
+        # do), so a system role anywhere in the chat is removed before rendering, not
+        # just a leading one. Empty system prompts are dropped; a system message with
+        # no following user message becomes a user turn.
+        if self.supports_system_role:
+            return messages
+        result: list[dict[str, str]] = []
+        pending: list[str] = []
+        for message in messages:
+            if message["role"] == "system":
+                if message["content"]:
+                    pending.append(message["content"])
+                continue
+            if pending and message["role"] == "user":
+                message = dict(message)
+                message["content"] = "\n\n".join([*pending, message["content"]])
+                pending = []
+            result.append(message)
+        if pending:
+            result.append({"role": "user", "content": "\n\n".join(pending)})
+        return result
+
+    def render_prompts(self, prompts: list[Prompt]) -> list[str]:
+        """Render prompts through the model's chat template, system-role fallback, and response prefix."""
+        chats = [
+            self._apply_system_role(
+                [
+                    {"role": "system", "content": prompt.system},
+                    {"role": "user", "content": prompt.user},
+                ]
+            )
+            for prompt in prompts
+        ]
+        chat_prompts = cast(
+            list[str],
+            self.tokenizer.apply_chat_template(
+                chats,
+                add_generation_prompt=True,
+                tokenize=False,
+                # Overrides the function that templates call to get the current date.
+                strftime_now=strftime_fixed_date,
+            ),
+        )
+        if self.settings.response_prefix:
+            chat_prompts = [
+                prompt + self.settings.response_prefix for prompt in chat_prompts
+            ]
+        return chat_prompts
+
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+        chat_prompts = self.render_prompts(prompts)
+
+        inputs = self.tokenizer(
+            chat_prompts,
+            return_tensors="pt",
+            padding=True,
+            return_token_type_ids=False,
+        ).to(self.model.device)
+
+        # FIXME: The type checker has been disabled here because of the extremely complex
+        #        interplay between different generate() signatures and dynamic delegation.
+        outputs = self.model.generate(
+            **inputs,
+            **kwargs,
+            pad_token_id=self.tokenizer.pad_token_id,
+            do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
+        )  # ty:ignore[call-non-callable]
+
+        return inputs, outputs
+
+    def _eos_token_id_set(self) -> set[int]:
+        eos_ids: set[int] = set()
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos, int):
+            eos_ids.add(raw_eos)
+        elif isinstance(raw_eos, (list, tuple)):
+            eos_ids.update(int(tok) for tok in raw_eos)
+        gen_cfg = getattr(self.model, "generation_config", None)
+        gen_eos = getattr(gen_cfg, "eos_token_id", None)
+        if isinstance(gen_eos, int):
+            eos_ids.add(gen_eos)
+        elif isinstance(gen_eos, (list, tuple)):
+            eos_ids.update(int(tok) for tok in gen_eos)
+        return eos_ids
+
+    def generate_completion_ids(
+        self,
+        prompts: list[Prompt],
+        max_new_tokens: int,
+    ) -> list[CompletionRecord]:
+        """Generate greedy completions and return exact unpadded prompt and completion token IDs."""
+        if not prompts:
+            return []
+        if max_new_tokens <= 0:
+            raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+
+        eos_ids = self._eos_token_id_set()
+        records: list[CompletionRecord] = []
+
+        for offset in range(0, len(prompts), self.settings.batch_size):
+            batch_prompts = prompts[offset : offset + self.settings.batch_size]
+            inputs, outputs = self.generate(
+                batch_prompts,
+                max_new_tokens=max_new_tokens,
+            )
+            input_ids_tensor = cast(Tensor, inputs["input_ids"]).cpu()
+            attention_mask_tensor = cast(Tensor, inputs["attention_mask"]).cpu()
+            prompt_width = int(input_ids_tensor.shape[1])
+            gen_ids = cast(Tensor, outputs)[:, prompt_width:].cpu().tolist()
+            for local_idx, seq in enumerate(gen_ids):
+                prompt_idx = offset + local_idx
+                prompt_tokens = (
+                    input_ids_tensor[local_idx][
+                        attention_mask_tensor[local_idx].bool()
+                    ]
+                    .tolist()
+                )
+                trimmed: list[int] = []
+                stop_reason: str = "max_new_tokens"
+                for tok in seq:
+                    tok_int = int(tok)
+                    trimmed.append(tok_int)
+                    if tok_int in eos_ids:
+                        stop_reason = "eos"
+                        break
+                records.append(
+                    CompletionRecord(
+                        prompt_index=prompt_idx,
+                        prompt_ids=[int(tok) for tok in prompt_tokens],
+                        completion_ids=trimmed,
+                        stop_reason="eos" if stop_reason == "eos" else "max_new_tokens",
+                    )
+                )
+        return records
+
+    def score_completions_teacher_forced(
+        self,
+        records: list[CompletionRecord],
+        batch_size: int | None = None,
+    ) -> list[Tensor]:
+        """Run teacher-forced forward passes returning per-record FP32 logits (T_j, vocab)."""
+        if not records:
+            return []
+        for rec in records:
+            if not rec.prompt_ids:
+                raise ValueError(
+                    f"CompletionRecord {rec.prompt_index} has empty prompt_ids"
+                )
+        bs = batch_size if batch_size is not None else self.settings.batch_size
+        pad_id = (
+            int(self.tokenizer.pad_token_id)
+            if self.tokenizer.pad_token_id is not None
+            else 0
+        )
+        was_training = self.model.training
+        self.model.eval()
+
+        def _score_chunk(chunk: list[CompletionRecord]) -> list[Tensor]:
+            full_seqs = [r.prompt_ids + r.completion_ids for r in chunk]
+            max_len = max(len(seq) for seq in full_seqs)
+            input_ids = torch.full(
+                (len(chunk), max_len),
+                pad_id,
+                dtype=torch.long,
+                device=self.model.device,
+            )
+            attention_mask = torch.zeros(
+                (len(chunk), max_len),
+                dtype=torch.long,
+                device=self.model.device,
+            )
+            for row_idx, seq in enumerate(full_seqs):
+                pad_offset = max_len - len(seq)
+                input_ids[row_idx, pad_offset:] = torch.tensor(
+                    seq, dtype=torch.long, device=self.model.device
+                )
+                attention_mask[row_idx, pad_offset:] = 1
+
+            position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=False,
+            )
+            logits = cast(Tensor, outputs.logits)
+            chunk_logits: list[Tensor] = []
+            for row_idx, rec in enumerate(chunk):
+                t_len = len(rec.completion_ids)
+                p_len = len(rec.prompt_ids)
+                pad_offset = max_len - (p_len + t_len)
+                start_pos = pad_offset + p_len - 1
+                end_pos = start_pos + t_len
+                rec_logits = logits[row_idx, start_pos:end_pos, :].to(torch.float32)
+                if self.settings.offload_outputs_to_cpu:
+                    rec_logits = rec_logits.cpu()
+                chunk_logits.append(rec_logits)
+            del outputs, logits
+            if self.settings.offload_outputs_to_cpu:
+                empty_cache()
+            return chunk_logits
+
+        all_logits: list[Tensor] = []
+        try:
+            with torch.inference_mode():
+                batched_chunks = run_with_oom_retry(
+                    _score_chunk,
+                    records,
+                    bs,
+                    on_oom=empty_cache,
+                )
+                for chunk_list in batched_chunks:
+                    all_logits.extend(chunk_list)
+        finally:
+            if was_training:
+                self.model.train()
+        return all_logits
+
+    def get_responses(
+        self,
+        prompts: list[Prompt],
+        skip_special_tokens: bool = False,
+    ) -> list[str]:
+        inputs, outputs = self.generate(
+            prompts,
+            max_new_tokens=self.settings.max_response_length,
+        )
+
+        return self.tokenizer.batch_decode(
+            # Extract the newly generated part.
+            # This cast is valid because the input_ids property is a Tensor
+            # if the tokenizer is invoked with return_tensors="pt", as above.
+            outputs[:, cast(Tensor, inputs["input_ids"]).shape[1] :],
+            skip_special_tokens=skip_special_tokens,
+        )
+
+    def get_responses_batched(
+        self,
+        prompts: list[Prompt],
+        skip_special_tokens: bool = False,
+    ) -> list[str]:
+        if not prompts:
+            return []
+        if self.settings.length_sorted_batches:
+            rendered = self.render_prompts(prompts)
+            lengths = [
+                len(self.tokenizer.encode(text, add_special_tokens=False))
+                for text in rendered
+            ]
+            plan = plan_batches(lengths, self.settings.batch_size, mode="length")
+            batched_responses: list[list[str]] = []
+            effective_bs = self.settings.batch_size
+            for batch_indices in plan.batches:
+                batch_prompts = [prompts[i] for i in batch_indices]
+                chunk_outputs = run_with_oom_retry(
+                    lambda chunk: self.get_responses(
+                        chunk, skip_special_tokens=skip_special_tokens
+                    ),
+                    batch_prompts,
+                    min(len(batch_prompts), effective_bs),
+                    on_oom=empty_cache,
+                )
+                if len(chunk_outputs) > 1:
+                    effective_bs = min(
+                        effective_bs, max(len(part) for part in chunk_outputs)
+                    )
+                batched_responses.append(
+                    [resp for part in chunk_outputs for resp in part]
+                )
+            return scatter_results(batched_responses, plan)
+
+        chunk_outputs = run_with_oom_retry(
+            lambda chunk: self.get_responses(
+                chunk, skip_special_tokens=skip_special_tokens
+            ),
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
+        return [resp for part in chunk_outputs for resp in part]
+
+    def get_residuals(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        # We only generate one token, and we return the residual vectors
+        # at that token position, for each prompt and layer.
+        _, outputs = self.generate(
+            prompts,
+            max_new_tokens=1,
+            output_hidden_states=True,
+            return_dict_in_generate=True,
+            # KV cache is unnecessary here because we only need the hidden states
+            # for the first generated token.
+            use_cache=False,
+        )
+
+        # This cast is valid because GenerateDecoderOnlyOutput is the return type
+        # of model.generate with return_dict_in_generate=True.
+        outputs = cast(GenerateDecoderOnlyOutput, outputs)
+
+        # Hidden states for the first (only) generated token.
+        # This cast is valid because we passed output_hidden_states=True above.
+        hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
+
+        # Models with Hyper-Connections (e.g. DeepSeek V4 and GLM 5.3) have several
+        # residual streams, so their hidden states have shape
+        # (prompt, position, stream, component). We use the mean of the streams.
+        # The last entry has no stream dimension, because Transformers replaces it
+        # with the model output, where the streams have already been merged.
+        hidden_states = tuple(
+            (
+                layer_hidden_states.mean(dim=2)
+                if layer_hidden_states.dim() == 4
+                else layer_hidden_states
+            )
+            for layer_hidden_states in hidden_states
+        )
+
+        hidden_states = _collapse_flattened_residual_streams(
+            cast(tuple[FloatTensor, ...], hidden_states),
+            self.model.config,
+        )
+
+        # The returned tensor has shape (prompt, layer, component).
+        residuals = torch.stack(
+            # layer_hidden_states has shape (prompt, position, component),
+            # so this extracts the hidden states at the end of each prompt,
+            # and stacks them up over the layers.
+            [layer_hidden_states[:, -1, :] for layer_hidden_states in hidden_states],
+            dim=1,
+        )
+
+        # Upcast the data type to avoid precision (bfloat16) or range (float16)
+        # problems during calculations involving residual vectors.
+        residuals = residuals.to(torch.float32)
+
+        if 0 <= winsorization_quantile < 1:
+            # Apply symmetric winsorization to each layer of the per-prompt residuals.
+            abs_residuals = torch.abs(residuals)
+            # Get the (prompt, layer, 1) quantiles of the (prompt, layer, component) residuals.
+            thresholds = torch.quantile(
+                abs_residuals,
+                winsorization_quantile,
+                dim=2,
+                keepdim=True,
+            )
+            residuals = torch.clamp(residuals, -thresholds, thresholds)
+
+        if self.settings.offload_outputs_to_cpu:
+            residuals = residuals.cpu()
+            empty_cache()
+
+        return residuals
+
+    def get_residuals_batched(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        residuals = []
+
+        for batch in batchify(prompts, self.settings.batch_size):
+            residuals.append(
+                self.get_residuals(
+                    batch,
+                    winsorization_quantile=winsorization_quantile,
+                )
+            )
+
+        return torch.cat(residuals, dim=0)
+
+    def get_residuals_mean(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        if not prompts:
+            raise ValueError("prompts must not be empty")
+
+        running_sum = None
+        total_count = 0
+
+        for batch in batchify(prompts, self.settings.batch_size):
+            batch_residuals = self.get_residuals(
+                batch,
+                winsorization_quantile=winsorization_quantile,
+            )
+
+            # Accumulate in high precision on CPU to reduce peak VRAM usage.
+            batch_sum = batch_residuals.sum(dim=0, dtype=torch.float64).cpu()
+
+            if running_sum is None:
+                running_sum = batch_sum
+            else:
+                running_sum += batch_sum
+
+            total_count += batch_residuals.shape[0]
+
+        assert running_sum is not None
+
+        return (running_sum / total_count).to(torch.float32)
+
+    def get_module_io(
+        self,
+        prompts: list[Prompt],
+    ) -> ModuleIO:
+        # Preallocate one dict per layer so unobserved layers never corrupt indexing.
+        num_layers = len(self.get_layers())
+        module_io: ModuleIO = [{} for _ in range(num_layers)]
+        batch_size = len(prompts)
+        rendered = self.render_prompts(prompts)
+        encoded = self.tokenizer(
+            rendered,
+            return_tensors="pt",
+            padding=True,
+            return_token_type_ids=False,
+        )
+        prompt_seq_len = int(cast(Tensor, encoded["input_ids"]).shape[1])
+
+        def get_hook(
+            layer_index: int,
+            component: str,
+            module_index: int,
+        ) -> Callable[[Module, tuple[Tensor, ...], Tensor], None]:
+            def hook(
+                module: Module,
+                inputs: tuple[Tensor, ...],
+                outputs: Tensor,
+            ) -> None:
+                if component not in module_io[layer_index]:
+                    module_io[layer_index][component] = {}
+
+                # Each module should be invoked at most once per inference step.
+                if module_index in module_io[layer_index][component]:
+                    return
+
+                inp = inputs[0]
+                out = outputs
+                if inp.ndim == 3 and out.ndim == 3:
+                    # Standard (batch, seq_len, hidden): take final prompt token.
+                    input_tensor = inp[:, -1, :].detach().clone().cpu()
+                    output_tensor = out[:, -1, :].detach().clone().cpu()
+                elif inp.ndim == 2 and out.ndim == 2:
+                    # Flattened 2-D shared-expert tensors: only unpack when row count
+                    # matches exact (batch_size * prompt_seq_len) > 0, never packed routed rows.
+                    expected_rows = batch_size * prompt_seq_len
+                    if (
+                        expected_rows > 0
+                        and inp.shape[0] == expected_rows
+                        and out.shape[0] == expected_rows
+                    ):
+                        input_tensor = (
+                            inp.reshape(batch_size, prompt_seq_len, -1)[:, -1, :]
+                            .detach()
+                            .clone()
+                            .cpu()
+                        )
+                        output_tensor = (
+                            out.reshape(batch_size, prompt_seq_len, -1)[:, -1, :]
+                            .detach()
+                            .clone()
+                            .cpu()
+                        )
+                    else:
+                        return
+                else:
+                    return
+
+                module_io[layer_index][component][module_index] = (
+                    input_tensor,
+                    output_tensor,
+                )
+
+            return hook
+
+        hook_handles: list[RemovableHandle] = []
+
+        for layer_index in range(num_layers):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    hook_handles.append(
+                        module.register_forward_hook(
+                            get_hook(layer_index, component, module_index)
+                        )
+                    )
+
+        try:
+            self.generate(
+                prompts,
+                max_new_tokens=1,
+                use_cache=False,
+            )
+        finally:
+            for hook_handle in hook_handles:
+                hook_handle.remove()
+
+        return module_io
+
+    def get_module_io_batched(
+        self,
+        prompts: list[Prompt],
+    ) -> ModuleIO:
+        # Aggregating batch results is more complicated for module I/O
+        # than for other get_*_batched methods, because the structure of the results
+        # might differ between batches, as whether individual modules activate
+        # can depend on the prompt (in particular for MoE models).
+        # In practice, inhomogeneous results should be very rare, but to be fully
+        # generic, this logic is required.
+        module_io_batches: list[ModuleIO] = [
+            self.get_module_io(batch)
+            for batch in batchify(prompts, self.settings.batch_size)
+        ]
+
+        module_io: ModuleIO = []
+
+        for layer_index in range(len(self.get_layers())):
+            module_io.append({})
+
+            for module_io_batch in module_io_batches:
+                for component, io_map in module_io_batch[layer_index].items():
+                    if component not in module_io[layer_index]:
+                        module_io[layer_index][component] = {}
+
+                    for module_index in io_map:
+                        if module_index not in module_io[layer_index][component]:
+                            # This is a placeholder; the actual aggregation happens below.
+                            # We need to iterate over the batches twice because we don't
+                            # know in advance which components and module indices are present.
+                            module_io[layer_index][component][module_index] = (
+                                torch.empty(0),
+                                torch.empty(0),
+                            )
+
+            for component, io_map in module_io[layer_index].items():
+                for module_index in io_map:
+                    inputs_outputs = [
+                        module_io_batch[layer_index][component][module_index]
+                        for module_io_batch in module_io_batches
+                        if component in module_io_batch[layer_index]
+                        and module_index in module_io_batch[layer_index][component]
+                    ]
+                    input = torch.cat(
+                        [input_output[0] for input_output in inputs_outputs],
+                        dim=0,
+                    )
+                    output = torch.cat(
+                        [input_output[1] for input_output in inputs_outputs],
+                        dim=0,
+                    )
+
+                    # The key already exists, and replacing existing values
+                    # in a dictionary while iterating over the same dictionary
+                    # is safe in Python.
+                    module_io[layer_index][component][module_index] = (input, output)
+
+        return module_io
+
+    def get_logits(self, prompts: list[Prompt]) -> Tensor:
+        # We only generate one token, and we return the raw logits over the vocabulary
+        # at that token position, for each prompt.
+        _, outputs = self.generate(
+            prompts,
+            max_new_tokens=1,
+            output_logits=True,
+            return_dict_in_generate=True,
+            use_cache=False,
+        )
+
+        # This cast is valid because GenerateDecoderOnlyOutput is the return type
+        # of model.generate with return_dict_in_generate=True.
+        outputs = cast(GenerateDecoderOnlyOutput, outputs)
+
+        # Logits for the first (only) generated token.
+        # Use raw logits, not processed generation scores; processors can insert
+        # -inf for suppressed tokens, which can make KL divergence evaluate to NaN.
+        # This cast is valid because we passed output_logits=True above.
+        logits = cast(tuple[FloatTensor], outputs.logits)[0]
+
+        # The returned tensor has shape (prompt, token).
+        if self.settings.offload_outputs_to_cpu:
+            del outputs
+            logits = logits.cpu()
+            empty_cache()
+
+        return logits
+
+    def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
+        if not prompts:
+            raise ValueError("prompts must not be empty")
+        if self.settings.length_sorted_batches:
+            rendered = self.render_prompts(prompts)
+            lengths = [
+                len(self.tokenizer.encode(text, add_special_tokens=False))
+                for text in rendered
+            ]
+            plan = plan_batches(lengths, self.settings.batch_size, mode="length")
+            batched_rows: list[list[Tensor]] = []
+            effective_bs = self.settings.batch_size
+            for batch_indices in plan.batches:
+                batch_prompts = [prompts[i] for i in batch_indices]
+                chunk_logits = run_with_oom_retry(
+                    self.get_logits,
+                    batch_prompts,
+                    min(len(batch_prompts), effective_bs),
+                    on_oom=empty_cache,
+                )
+                if len(chunk_logits) > 1:
+                    effective_bs = min(
+                        effective_bs,
+                        max(int(part.shape[0]) for part in chunk_logits),
+                    )
+                combined = torch.cat(chunk_logits, dim=0)
+                batched_rows.append([combined[i] for i in range(combined.shape[0])])
+            restored = scatter_results(batched_rows, plan)
+            return torch.stack(restored, dim=0)
+
+        logits = run_with_oom_retry(
+            self.get_logits,
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
+        return torch.cat(logits, dim=0)
+
+    def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
+        chat = self._apply_system_role(chat)
+        # This cast is valid because str is the return type
+        # for single-chat operation with tokenize=False.
+        chat_prompt = cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                chat,
+                add_generation_prompt=True,
+                tokenize=False,
+            ),
+        )
+
+        inputs = self.tokenizer(
+            chat_prompt,
+            return_tensors="pt",
+            return_token_type_ids=False,
+        ).to(self.model.device)
+
+        streamer = TextStreamer(
+            # The TextStreamer constructor annotates this parameter with the AutoTokenizer
+            # type, which makes no sense because AutoTokenizer is a factory class,
+            # not a base class that tokenizers inherit from.
+            self.tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+        )
+
+        # FIXME: The type checker has been disabled here because of the extremely complex
+        #        interplay between different generate() signatures and dynamic delegation.
+        outputs = self.model.generate(
+            **inputs,
+            streamer=streamer,
+            max_new_tokens=4096,
+        )  # ty:ignore[call-non-callable]
+
+        # This cast is valid because str is the return type
+        # when passing a sequence of token IDs.
+        return cast(
+            str,
+            self.tokenizer.decode(
+                outputs[0, inputs["input_ids"].shape[1] :],
+                skip_special_tokens=True,
+            ),
+        )

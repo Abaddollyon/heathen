@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
-# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
+# Modifications Copyright (C) 2026  Heathen contributors
 
 import json
 import tempfile
@@ -16,8 +16,8 @@ from safetensors.torch import load_file
 from torch import Tensor
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedModel
 
-from heretic.contracts import EditMode, EditPlan, TargetEdit
-from heretic.export.dora_export import export_dora_adapter, export_svd_refit_lora
+from heathen.contracts import EditMode, EditPlan, TargetEdit
+from heathen.export.dora_export import export_dora_adapter, export_svd_refit_lora
 
 HIDDEN_SIZE = 16
 O_PROJ = "model.layers.0.self_attn.o_proj.weight"
