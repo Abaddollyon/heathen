@@ -7,14 +7,15 @@ body:
     attributes:
       value: |
         Please fill out the environment and reproduction details below.
-        Remove any API keys, tokens, or private filesystem paths before submitting.
+        Remove any API keys, tokens, or private local filesystem paths before submitting.
+        For security vulnerabilities, use a private Security Advisory instead (see SECURITY.md).
 
   - type: input
     id: heathen_version
     attributes:
       label: Heathen version / commit
-      description: Output of `python -c "import importlib.metadata as m; print(m.version('heathen-llm'))"` or `git rev-parse --short HEAD`.
-      placeholder: "3.0.0.dev0 (commit 2562d5e)"
+      description: Output of `uv run python -c "import heathen; print(heathen.__version__)"` or `git rev-parse --short HEAD`.
+      placeholder: "3.0.0.dev0 (commit f3c938f)"
     validations:
       required: true
 
@@ -48,9 +49,14 @@ body:
       description: Select the attention implementation configured for the run.
       options:
         - "default (unset)"
+        - "auto"
         - "sdpa"
         - "flash_attention_2"
+        - "flash_attention_3"
+        - "flash_attention_4"
+        - "flex_attention"
         - "eager"
+        - "paged|* or Hub kernel (specify below)"
     validations:
       required: true
 
@@ -66,8 +72,8 @@ body:
   - type: textarea
     id: config_snippet
     attributes:
-      label: Configuration snippet and CLI flags
-      description: Paste the relevant `config.toml` section and command invoked. Do not include secrets or API keys.
+      label: Configuration snippet and CLI command
+      description: Paste the relevant `config.toml` section, modifier/scorer plugins, export strategy, and `heathen` command invoked. Do not include secrets or API keys.
       render: toml
     validations:
       required: false
@@ -84,7 +90,7 @@ body:
     id: traceback
     attributes:
       label: Full traceback / log output
-      description: Paste the complete traceback or error output (re-run with `print_debug_information = true` if helpful).
+      description: Paste the complete traceback or error output (re-run with `--print-debug-information` if helpful).
       render: shell
     validations:
       required: true

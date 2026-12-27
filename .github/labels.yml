@@ -1,0 +1,38 @@
+# Declarative GitHub label catalog for Abaddollyon/heathen.
+# Can be synced cleanly with `gh label create --force` or a label-sync tool.
+- name: bug
+  color: "d73a4a"
+  description: Something isn't working as expected
+- name: enhancement
+  color: "a2eeef"
+  description: New feature, algorithm, or improvement request
+- name: model-support
+  color: "1d76db"
+  description: New model architecture, decoder discovery, or fused MoE support
+- name: attention-backend
+  color: "5319e7"
+  description: Attention backend selection, Flash/SDPA/Flex, or Hub kernels
+- name: modifier
+  color: "0e8a16"
+  description: Weight modifier plugins, ARA, LEACE, subspace ablation, or circuit surgery
+- name: export
+  color: "fbca04"
+  description: Model merging, streaming safetensors, DoRA/LoRA adapters, or GGUF control vectors
+- name: benchmark
+  color: "f9d0c4"
+  description: Evaluation scorers, lm-eval harnesses, or GPU throughput and quality benchmarks
+- name: documentation
+  color: "0075ca"
+  description: Improvements or additions to docs, guides, config presets, or examples
+- name: ci
+  color: "bfdadc"
+  description: GitHub Actions workflows, dependency updates, packaging, and repo automation
+- name: good first issue
+  color: "7057ff"
+  description: Well-scoped issue suitable for first-time contributors
+- name: help wanted
+  color: "008672"
+  description: Extra attention or community contribution is welcome
+- name: security
+  color: "b60205"
+  description: Security hardening, credential handling, or trust-boundary improvements

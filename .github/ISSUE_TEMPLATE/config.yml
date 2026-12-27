@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/Abaddollyon/heathen/security/advisories/new
+    about: Report security vulnerabilities privately instead of opening a public issue.
+  - name: Security Policy & Trust Boundaries
+    url: https://github.com/Abaddollyon/heathen/blob/main/SECURITY.md
+    about: Review Heathen's disclosure process and safeguards for enable_shell, LLMJudge credentials, streaming merges, and trust_remote_code.
+  - name: Questions & General Discussion
+    url: https://github.com/Abaddollyon/heathen/discussions
+    about: Ask usage questions, share configs or recipes, and discuss ideas with the community.
+  - name: Documentation, Migration Guide & Roadmap
+    url: https://github.com/Abaddollyon/heathen/blob/main/docs/ROADMAP.md
+    about: Check the public roadmap and v2-to-v3 migration guide before opening an issue.

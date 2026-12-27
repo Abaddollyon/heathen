@@ -1,0 +1,176 @@
+name: PR Hygiene
+
+on:
+  pull_request:
+    branches: [master, main, v3-dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: PR hygiene checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Verify uv.lock consistency with pyproject.toml
+        run: uv lock --check
+
+      - name: Check SPDX headers, private paths, and accidental secrets
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          MERGE_BASE="$(git merge-base "$BASE_SHA" HEAD)"
+          MERGE_BASE="$MERGE_BASE" python3 -B - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          merge_base = os.environ["MERGE_BASE"]
+          spdx_header = "# SPDX-License-Identifier: AGPL-3.0-or-later"
+          skip_scan = {".github/workflows/pr-hygiene.yml", "uv.lock"}
+
+          private_path_re = re.compile(
+              r"(?<![A-Za-z0-9._-])/(?:home|Users)/|[A-Za-z]:[/\\]Users[/\\]"
+          )
+          secret_patterns: list[tuple[str, re.Pattern[str]]] = [
+              (
+                  "OpenAI/Anthropic-style API key",
+                  re.compile(
+                      r"\bsk-(?:proj-|ant-api\d+-|live-|test-)?[A-Za-z0-9]{20,}\b"
+                  ),
+              ),
+              (
+                  "GitHub token",
+                  re.compile(
+                      r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"
+                      r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+                  ),
+              ),
+              (
+                  "Hugging Face token",
+                  re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+              ),
+              (
+                  "AWS access key ID",
+                  re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+              ),
+              (
+                  "Google API key",
+                  re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+              ),
+              (
+                  "Private key block",
+                  re.compile(
+                      r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"
+                  ),
+              ),
+              (
+                  "Placeholder credential",
+                  re.compile(
+                      r"\b(?:sk-(?:your|replace|placeholder|insert|example|changeme)[-_A-Za-z0-9]*"
+                      r"|hf_(?:your|replace|placeholder|insert|example|changeme|x{6,})[_A-Za-z0-9]*"
+                      r"|ghp_(?:your|replace|placeholder|insert|example|changeme|x{6,})[_A-Za-z0-9]*"
+                      r"|(?:YOUR|INSERT|REPLACE)_(?:OPENAI|HF|HUGGINGFACE|GITHUB|API)_(?:KEY|TOKEN))\b",
+                      re.IGNORECASE,
+                  ),
+              ),
+              (
+                  "Hardcoded Bearer token",
+                  re.compile(
+                      r"Bearer\s+(?:sk-|hf_|ghp_|gho_|github_pat_)[A-Za-z0-9_.-]{8,}"
+                  ),
+              ),
+          ]
+
+          def git_diff_paths(diff_filter: str) -> list[str]:
+              out = subprocess.check_output(
+                  [
+                      "git",
+                      "diff",
+                      "--no-renames",
+                      "--name-only",
+                      f"--diff-filter={diff_filter}",
+                      "-z",
+                      merge_base,
+                      "HEAD",
+                  ]
+              )
+              return [
+                  p.decode("utf-8", errors="surrogateescape")
+                  for p in out.split(b"\0")
+                  if p
+              ]
+
+          def is_binary(raw: bytes) -> bool:
+              return b"\x00" in raw[:8192]
+
+          errors: list[str] = []
+
+          # 1. Verify newly added Python files under src/ or tests/ start with the AGPL-3.0 SPDX header.
+          added_files = git_diff_paths("A")
+          for rel in added_files:
+              if (rel.startswith("src/") or rel.startswith("tests/")) and rel.endswith(".py"):
+                  path = pathlib.Path(rel)
+                  if not path.is_file():
+                      continue
+                  lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                  first_line = lines[0].strip() if lines else ""
+                  if first_line != spdx_header:
+                      errors.append(
+                          f"{rel}:1: newly added Python file must start with '{spdx_header}'"
+                      )
+
+          # 2. Scan changed and added files for private filesystem paths or accidental secrets.
+          changed_files = git_diff_paths("ACMR")
+          for rel in changed_files:
+              if rel in skip_scan:
+                  continue
+              path = pathlib.Path(rel)
+              if not path.is_file() or path.is_symlink():
+                  continue
+              raw = path.read_bytes()
+              if is_binary(raw):
+                  continue
+              text = raw.decode("utf-8", errors="replace")
+              for lineno, line in enumerate(text.splitlines(), start=1):
+                  if private_path_re.search(line):
+                      errors.append(
+                          f"{rel}:{lineno}: accidental private filesystem path detected"
+                      )
+                  for label, pattern in secret_patterns:
+                      if pattern.search(line):
+                          errors.append(
+                              f"{rel}:{lineno}: potential {label} detected"
+                          )
+
+          if errors:
+              print("PR hygiene check failed:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"PR hygiene checks passed ({len(added_files)} added, {len(changed_files)} changed files checked)."
+          )
+          PY

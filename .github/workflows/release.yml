@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v3.0.0). Leave empty for a dry-run build and artifact verification without creating a GitHub Release."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Verify, build, and checksum distributions
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify uv.lock consistency
+        run: uv lock --check
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras --dev
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Lint and check import sorting
+        run: uv run ruff check --output-format=github --extend-select I .
+
+      - name: Check typing
+        run: uv run ty check --output-format=github --error-on-warning .
+
+      - name: Smoke-check CLI
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: uv run heathen --help > /dev/null
+
+      - name: Run unit and integration tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUNBUFFERED: "1"
+        run: uv run python -B -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Build wheel and sdist
+        run: |
+          rm -rf dist
+          uv build
+
+      - name: Verify installed wheel in isolated venv
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          wheel_venv="$(mktemp -d)"
+          trap 'rm -rf "$wheel_venv"' EXIT
+          shopt -s nullglob
+          wheels=(dist/heathen_llm-*.whl)
+          sdists=(dist/heathen_llm-*.tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "Expected 1 wheel and 1 sdist in dist/, found ${#wheels[@]} wheels and ${#sdists[@]} sdists."
+            exit 1
+          fi
+          wheel_path="$(realpath "${wheels[0]}")"
+
+          uv venv "$wheel_venv" --python 3.12
+          uv pip install --python "$wheel_venv/bin/python" --no-deps "$wheel_path"
+          (
+            cd "$wheel_venv"
+            WHEEL_VENV="$wheel_venv" "$wheel_venv/bin/python" -B -c '
+          import importlib.metadata as meta
+          import os
+          import pathlib
+          import heathen
+
+          venv_root = pathlib.Path(os.environ["WHEEL_VENV"]).resolve()
+          pkg_path = pathlib.Path(heathen.__file__).resolve()
+          assert pkg_path.is_relative_to(venv_root), (
+              f"Expected wheel import inside {venv_root}, got {pkg_path}"
+          )
+          dist_version = meta.version("heathen-llm")
+          assert heathen.__version__ == dist_version, (
+              f"Version mismatch: {heathen.__version__!r} != {dist_version!r}"
+          )
+          print(f"Verified release wheel: heathen=={heathen.__version__}")
+          '
+          )
+
+          uv pip install --python "$wheel_venv/bin/python" "pydantic-settings~=2.15"
+          (
+            cd "$wheel_venv"
+            "$wheel_venv/bin/heathen" --help > /dev/null
+          )
+
+      - name: Generate and verify SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum -b heathen_llm-*.whl heathen_llm-*.tar.gz > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload release distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/heathen_llm-*.whl
+            dist/heathen_llm-*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    name: Create draft GitHub Release
+    needs: build-and-verify
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify SHA-256 checksums before publishing draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Create draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="$INPUT_TAG"
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid release tag '$RELEASE_TAG': expected format starting with 'v' followed by a version number."
+            exit 1
+          fi
+
+          shopt -s nullglob
+          assets=(dist/heathen_llm-*.whl dist/heathen_llm-*.tar.gz dist/SHA256SUMS.txt)
+          if [ "${#assets[@]}" -ne 3 ]; then
+            echo "Expected 3 release assets (wheel, sdist, SHA256SUMS.txt), found ${#assets[@]}."
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release '$RELEASE_TAG' already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          args=(
+            release create "$RELEASE_TAG"
+            "${assets[@]}"
+            --repo "$REPO"
+            --draft
+            --generate-notes
+            --title "$RELEASE_TAG"
+          )
+          if [ "$EVENT_NAME" != "push" ]; then
+            args+=(--target "$TARGET_SHA")
+          fi
+          gh "${args[@]}"
