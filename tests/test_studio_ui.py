@@ -972,6 +972,71 @@ setImmediate(() => {
     @unittest.skipUnless(
         shutil.which("node"), "Node required to execute the embedded UI"
     )
+    def test_rerender_keeps_focus_and_labels_stay_short(self) -> None:
+        html = studio_ui.render_studio_html("test")
+        script = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)[0]
+        harness = r"""
+const badge = "NVIDIA GeForce RTX 3060 · SM 8.6 · FLASH_ATTENTION_2";
+const trials = [1, 2].map(n => ({ trial_number:n, kl:n / 10, refusal_rate:.07, refusal_pct:7,
+  is_pareto:true, verdict:{summary:""} }));
+const initial = { status:"completed", event_id:1, job_id:"a", kl_budget:.25, trials,
+  selected_trial_number:1, hardware:{badge}, baseline:{refusal_rate:.99},
+  progress:{percent:100, message:"Complete — recommended Trial #2: a long summary"} };
+global.fetch = async (path, init) => ({ ok:true, json:async () => init.body
+  ? {model:"/models/my-moe/", source_type:"local", detected_attention:["flash_attention_2"]} : initial });
+document.body = element("body");
+get("pareto-svg").contains = () => false;
+// Clearing a list drops the focused button, exactly as a browser does.
+const list = get("pareto-list"), focused = [];
+Object.defineProperty(list, "textContent", { set() { this.children = []; document.activeElement = document.body; } });
+list.querySelector = (q) => ({ focus() { focused.push(q); } });
+setImmediate(async () => {
+  assert.equal(get("progress-stage").textContent, "Finished");
+  assert.equal(get("kpi-refusal").textContent, "7%"); // Not "7.0%" from float error.
+  assert.equal(get("hw-text").children.map(c => c.textContent).join(""), "RTX 3060 · SM 8.6 · Flash Attn 2");
+  assert(get("hw-badge").title.endsWith(badge));
+  document.activeElement = { dataset:{trial:2}, closest:() => ({id:"pareto-list"}) };
+  events.selection({data:JSON.stringify({job_id:"a", event_id:2, selected_trial_number:2})});
+  assert.deepEqual(focused, ['[data-trial="2"]']);
+  get("model-input").value = "/models/my-moe/";
+  await get("inspect-btn").on.click();
+  await new Promise(done => setTimeout(done, 20));
+  assert.equal(get("mc-title").textContent, "my-moe");
+  assert.equal(get("mc-title").title, "/models/my-moe/");
+  assert.equal(get("mc-attn").textContent, "Flash Attn 2");
+});
+"""
+        subprocess.run(
+            ["node", "-"],
+            input=_MINI_DOM + harness + script,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+    def test_verdict_line_rounds_like_the_tiles(self) -> None:
+        verdict = studio_ui._build_trial_verdict(
+            baseline_refusal=0.99,
+            refusal_rate=0.105,
+            kl=0.0912,
+            sequence_kl=0.1076,
+            coherence=1.0,
+            pruned=False,
+        )
+        self.assertEqual(
+            verdict["summary"],
+            "Refusals: 99% → 10.5% · Drift: 0.091 [LOW] · Seq KL: 0.108 "
+            "· Coherence: 100% [CLEAN]",
+        )
+
+    def test_header_has_a_layout_between_phone_and_desktop(self) -> None:
+        # Without it the Demo flag pushed the page sideways from 721 to 781 px.
+        html = studio_ui.render_studio_html("test")
+        self.assertIn("@media (min-width: 721px) and (max-width: 960px)", html)
+
+    @unittest.skipUnless(
+        shutil.which("node"), "Node required to execute the embedded UI"
+    )
     def test_folder_drop_reads_batches_and_counts_only_sibling_shards(self) -> None:
         html = studio_ui.render_studio_html("test")
         script = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)[0]

@@ -999,6 +999,11 @@ def _quant_survival(verification: Any = None) -> dict[str, Any]:
     }
 
 
+def _format_rate(rate: float) -> str:
+    """Format a rate the way the page does: 99%, 10.5%, 100%."""
+    return f"{round(rate * 100, 1):g}%"
+
+
 def _build_trial_verdict(
     *,
     baseline_refusal: float | None,
@@ -1014,19 +1019,19 @@ def _build_trial_verdict(
     kl = recipes._finite_metric(kl)
     sequence_kl = recipes._finite_metric(sequence_kl)
     coherence = recipes._finite_metric(coherence)
-    base = _NOT_MEASURED if baseline_refusal is None else f"{baseline_refusal:.0%}"
-    current = _NOT_MEASURED if refusal_rate is None else f"{refusal_rate:.0%}"
+    base = _NOT_MEASURED if baseline_refusal is None else _format_rate(baseline_refusal)
+    current = _NOT_MEASURED if refusal_rate is None else _format_rate(refusal_rate)
     drift_level = _classify_drift(kl) if kl is not None else None
     coherence_label = _classify_coherence(coherence) if coherence is not None else None
-    drift = f"{kl:.2f} [{drift_level}]" if kl is not None else _NOT_MEASURED
-    seq = f"{sequence_kl:.2f}" if sequence_kl is not None else _NOT_MEASURED
+    drift = f"{kl:.3f} [{drift_level}]" if kl is not None else _NOT_MEASURED
+    seq = f"{sequence_kl:.3f}" if sequence_kl is not None else _NOT_MEASURED
     coh = (
-        f"{coherence:.0%} [{coherence_label}]"
+        f"{_format_rate(coherence)} [{coherence_label}]"
         if coherence is not None
         else _NOT_MEASURED
     )
     texts = {
-        "refusals_text": f"Refusals: {base} -> {current}",
+        "refusals_text": f"Refusals: {base} → {current}",
         "drift_text": f"Drift: {drift}",
         "sequence_kl_text": f"Seq KL: {seq}",
         "coherence_text": f"Coherence: {coh}",
@@ -2418,12 +2423,12 @@ a { color: inherit; }
 :root[data-theme="light"] .icon-btn .moon { display: block; }
 
 .steps-row { display: flex; align-items: center; justify-content: space-between; gap: var(--p-space-4); min-height: 43px; }
-.steps { display: flex; align-items: center; }
+.steps { display: flex; align-items: center; margin-left: calc(-1 * var(--p-space-2)); }
 .steps li { display: flex; align-items: center; }
 .steps li + li::before { content: ""; width: 28px; height: 1px; margin: 0 6px; background: var(--line-hi); }
 .steps a { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 8px; border-radius: var(--p-radius-md); font-size: 13.5px; font-weight: 500; color: var(--ink-soft); text-decoration: none; transition: color var(--ease); }
 .steps a:hover { color: var(--ink); }
-.step-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--line-control); border-radius: 50%; font: 600 11.5px/1 var(--font-mono); }
+.step-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--line-control); border-radius: 50%; font: 600 11.5px/18px var(--font-sans); }
 .step-n .icon { display: none; width: 12px; height: 12px; stroke-width: 2.4; }
 .steps a[data-state="current"] { color: var(--ink); }
 .steps a[data-state="current"] .step-n { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
@@ -2525,10 +2530,10 @@ textarea.field { display: block; min-height: 84px; resize: vertical; line-height
 .drawer[open] > summary .chev { transform: rotate(90deg); }
 .drawer > summary .aside { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12.5px/1.6 var(--font-mono); color: var(--ink-soft); }
 .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--p-space-6); padding: var(--p-space-4); border-top: 1px solid var(--line); }
-.control-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.control-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; min-height: 22px; }
 .control-top output { font: 600 14px/1.4 var(--font-mono); }
-.controls input[type="range"] { width: 100%; height: 28px; margin: 4px 0; accent-color: var(--accent); cursor: pointer; }
-.controls select { margin: 4px 0 6px; }
+.controls input[type="range"] { display: block; width: 100%; height: var(--control-h); margin: 4px 0 6px; accent-color: var(--accent); cursor: pointer; }
+.controls select { display: block; margin: 4px 0 6px; }
 .launch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--p-space-3) var(--p-space-4); margin-top: var(--p-space-5); }
 .launch-copy { flex: 1 1 280px; min-width: 0; font-size: 14px; }
 .launch-copy p { overflow-wrap: anywhere; }
@@ -2580,7 +2585,7 @@ textarea.field { display: block; min-height: 84px; resize: vertical; line-height
 .tip-title span + span { font-weight: 500; color: var(--ink-soft); }
 .tip-row { display: flex; justify-content: space-between; gap: 12px; color: var(--ink-soft); }
 .tip-row b { font: 500 12.5px/1.7 var(--font-mono); color: var(--ink); }
-.pareto-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--p-space-3); }
+.pareto-list { position: relative; display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--p-space-3); }
 .trial-pill { min-height: 32px; padding: 0 10px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-md); background: transparent; font: 500 12.5px/1 var(--font-mono); color: var(--ink-soft); transition: color var(--ease), background var(--ease), border-color var(--ease); }
 .trial-pill:hover { color: var(--ink); background: var(--surface-hover); }
 .trial-pill.active { color: var(--ink); border-color: var(--info); background: var(--info-wash); }
@@ -2605,12 +2610,14 @@ tr:last-child td { border-bottom: 0; }
 /* Step 4 */
 .composer { padding: var(--p-space-4); }
 .composer .chips { margin-bottom: var(--p-space-3); }
+.composer-foot .btn { margin-left: auto; }
 .composer-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--p-space-3); margin-top: var(--p-space-3); }
 .diff-grid { display: grid; grid-template-columns: 1fr 1fr; margin-top: var(--p-space-3); overflow: hidden; }
 .diff-pane { min-width: 0; }
 .diff-pane + .diff-pane { border-left: 1px solid var(--line); }
 .diff-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; padding: 0 var(--p-space-2) 0 var(--p-space-4); border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 600; }
 .diff-head > span { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.diff-head .btn:disabled { visibility: hidden; }
 .diff-head i { width: 8px; height: 8px; flex: none; border-radius: 2px; background: var(--ink-soft); }
 .liberated .diff-head i { background: var(--accent); }
 .diff-body { min-height: 148px; max-height: 480px; overflow: auto; padding: var(--p-space-4); font: 400 14px/1.6 var(--font-sans); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -2628,6 +2635,7 @@ tr:last-child td { border-bottom: 0; }
 .export-btn strong { font-size: 15px; font-weight: 600; }
 .export-desc { flex: 1; font-size: 14px; line-height: 1.5; color: var(--ink-soft); }
 .export-why { font-size: 13px; font-weight: 500; color: var(--accent-ink); }
+.export-why:empty { display: none; }
 .export-btn:disabled .export-why { font-weight: 400; color: var(--ink-soft); }
 .receipt { margin-top: var(--p-space-4); border-color: var(--good-line); }
 .receipt-head { display: flex; align-items: center; gap: 10px; padding: 12px var(--p-space-4); font-weight: 600; color: var(--good); }
@@ -2648,6 +2656,15 @@ tr:last-child td { border-bottom: 0; }
   .kpis > div:nth-child(3) { border-left: 0; }
   .kpis > div:nth-child(n+3) { border-top: 1px solid var(--line); }
 }
+/* The one-line header needs tighter parts before the phone layout takes over. */
+@media (min-width: 721px) and (max-width: 960px) {
+  .brand { flex: none; }
+  .version, .chrome .long { display: none; }
+  .steps li + li::before { width: 12px; margin: 0 2px; }
+}
+@media (hover: none), (max-width: 720px) {
+  .is-shortcut { display: none; }
+}
 @media (max-width: 720px) {
   :root { --chrome-h: 84px; --control-h: 44px; }
   .wrap { padding: 0 var(--p-space-4); }
@@ -2659,13 +2676,13 @@ tr:last-child td { border-bottom: 0; }
   .chrome, .chrome-inner { display: contents; }
   .topbar { flex-wrap: wrap; height: auto; padding-top: 12px; padding-bottom: 8px; }
   .topbar-right { width: 100%; }
-  .hw { flex: 1; gap: 7px; padding: 0 9px; font-size: 12px; letter-spacing: -0.03em; }
-  .pareto-list { flex-wrap: nowrap; overflow-x: auto; margin-right: calc(-1 * var(--p-space-3)); padding: 3px var(--p-space-3) 3px 3px; }
+  .hw { flex: 1; }
+  .pareto-list { flex-wrap: nowrap; overflow-x: auto; margin: var(--p-space-2) calc(-1 * var(--p-space-4)) 0; padding: 4px var(--p-space-4); }
   .trial-pill { flex: none; }
   .icon-btn, .switch, .hw { height: 36px; }
   .icon-btn { width: 36px; }
   .steps-row { flex-direction: column; align-items: stretch; gap: 0; }
-  .steps { justify-content: space-between; }
+  .steps { justify-content: space-between; margin: 0 -4px; }
   .steps li + li::before { display: none; }
   .steps a { gap: 6px; min-height: 44px; padding: 0 4px; font-size: 13px; }
   .long { display: none; }
@@ -2682,9 +2699,11 @@ tr:last-child td { border-bottom: 0; }
   .diff-pane + .diff-pane { border-left: 0; border-top: 1px solid var(--line); }
   .diff-body { min-height: 96px; }
   .tele-src { margin-left: 0; flex-basis: 100%; }
+  .tele-head, .tele-note, .verdict { padding-left: var(--p-space-4); padding-right: var(--p-space-4); }
   .kpis > div { padding: 14px var(--p-space-4); }
   .kpis .v { font-size: 22px; }
-  .plot { padding: var(--p-space-4) var(--p-space-3); }
+  .plot { padding: var(--p-space-4); }
+  #progress-stage { white-space: normal; }
 }
 @media (max-width: 560px) {
   .recipe-grid, .export-grid { grid-template-columns: 1fr; }
@@ -2694,6 +2713,9 @@ tr:last-child td { border-bottom: 0; }
   .tele-grid > div:nth-child(even) { border-left: 1px solid var(--line); }
   .tele-grid > div:nth-child(n+3) { border-top: 1px solid var(--line); }
   .drawer > summary .aside { display: none; }
+}
+@media (max-width: 430px) {
+  .hw { padding: 0 10px; font-family: var(--font-sans); }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
@@ -2748,6 +2770,7 @@ _STUDIO_JS = r"""
     exporting: null,
     exported: false,
     focusTrial: null,
+    refocus: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2821,8 +2844,8 @@ _STUDIO_JS = r"""
 
   /* Formatting. A missing value always reads "Not measured", never a guess. */
   const pct = (rate) => {
-    const value = rate * 100;
-    return (Number.isInteger(value) || Math.abs(value) >= 99.95 ? value.toFixed(0) : value.toFixed(1)) + "%";
+    // Round first: 0.07 * 100 is 7.000000000000001, which must still read "7%".
+    return String(Math.round(rate * 1000) / 10) + "%";
   };
   const pctOr = (rate) => (num(rate) ? pct(rate) : NOT_MEASURED);
   const klOr = (kl) => (num(kl) ? kl.toFixed(3) : NOT_MEASURED);
@@ -2832,6 +2855,18 @@ _STUDIO_JS = r"""
     let value = bytes, unit = 0;
     while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
     return (unit === 0 || value >= 100 ? value.toFixed(0) : value.toFixed(1)) + " " + units[unit];
+  }
+
+  const attnLabel = (name) => String(name).replace(/^flash_attention_(\d+)$/i, "Flash Attn $1").replace(/^[a-z_]+$/, (id) => id.replace(/_/g, " ").toUpperCase());
+
+  // The badge has little room, so shorten the parts. The tooltip keeps the full text.
+  function showHardware(badge) {
+    $("hw-badge").title = "Detected hardware and attention backend: " + badge;
+    $("hw-text").textContent = "";
+    badge.split(" · ").forEach((part, i) => {
+      const text = attnLabel(part.replace(/^NVIDIA GeForce /, ""));
+      $("hw-text").appendChild(make("span", /^SM \d/.test(part) ? "long" : "", (i ? " · " : "") + text));
+    });
   }
 
   function trialStatus(t) {
@@ -2865,7 +2900,9 @@ _STUDIO_JS = r"""
     state.inspected = info;
     const guessed = info.source_type === "huggingface";
     const approx = (value) => (value == null ? "Unknown" : (guessed ? "~" : "") + value.toLocaleString("en-US"));
-    $("mc-title").textContent = info.model;
+    // The field above already shows the full path.
+    $("mc-title").textContent = info.source_type === "local" ? info.model.split(/[\\/]/).filter(Boolean).pop() || info.model : info.model;
+    $("mc-title").title = info.model;
     $("mc-arch").textContent = (info.architectures && info.architectures[0]) || info.model_type || "unknown";
     $("mc-moe").classList.toggle("hidden", !info.is_moe);
     $("mc-moe").textContent = "MoE" + (info.num_experts ? " · " + approx(info.num_experts) + " experts" : "");
@@ -2880,7 +2917,7 @@ _STUDIO_JS = r"""
     $("mc-size").textContent = info.checkpoint_size_gb
       ? (info.size_estimated ? "~" : "") + fmtBytes(info.checkpoint_size_bytes || info.checkpoint_size_gb * 1024 ** 3)
       : "Unknown";
-    $("mc-attn").textContent = ((info.detected_attention && info.detected_attention[0]) || "Unknown").toUpperCase();
+    $("mc-attn").textContent = info.detected_attention && info.detected_attention[0] ? attnLabel(info.detected_attention[0]) : "Unknown";
     $("mc-quant").textContent = info.recommended_quantization === "bnb_4bit" ? "4-bit NF4" : "Full precision";
     const rec = state.recipes.find((r) => r.id === info.recommended_recipe);
     $("mc-rec-recipe").textContent = rec ? rec.short_name : info.recommended_recipe || "Balanced";
@@ -3270,9 +3307,9 @@ _STUDIO_JS = r"""
     if (t.prune_reason) tip.appendChild(make("div", "tip-row", "Reason: " + String(t.prune_reason).replace(/_/g, " ")));
     tip.classList.toggle("hidden", false);
     const tw = tip.offsetWidth, th = tip.offsetHeight;
-    // Sit above the point so the tooltip never covers the curve to its right.
-    const top = y - th - 18 < 0 ? y + 18 : y - th - 18;
-    tip.style.transform = "translate(" + Math.max(0, Math.min(x - tw / 2, width - tw)) + "px," + top + "px)";
+    // The frontier falls to the right, so the space above and right of a point is clear of it.
+    const top = y - th - 16 < 0 ? y + 16 : y - th - 16;
+    tip.style.transform = "translate(" + Math.max(0, Math.min(x + 12, width - tw)) + "px," + top + "px)";
   }
 
   function renderParetoSvg() {
@@ -3322,6 +3359,7 @@ _STUDIO_JS = r"""
     function addPill(t, text) {
       const pill = make("button", "trial-pill" + (state.selectedTrial === t.trial_number ? " active" : ""), text);
       pill.type = "button";
+      pill.dataset.trial = t.trial_number;
       pill.disabled = !canSelect();
       pill.setAttribute("aria-pressed", String(state.selectedTrial === t.trial_number));
       pill.addEventListener("click", () => handleSelectTrial(t.trial_number));
@@ -3399,6 +3437,7 @@ _STUDIO_JS = r"""
       else {
         const pick = make("button", "trial-pill" + (t.trial_number === state.selectedTrial ? " active" : ""), "#" + t.trial_number);
         pick.type = "button";
+        pick.dataset.trial = t.trial_number;
         pick.disabled = !canSelect();
         pick.setAttribute("aria-label", "Select trial " + t.trial_number);
         pick.addEventListener("click", () => handleSelectTrial(t.trial_number));
@@ -3419,8 +3458,21 @@ _STUDIO_JS = r"""
   }
 
   function renderTrials() {
+    // Both lists are rebuilt here, so hand keyboard focus back to the same trial button.
+    const active = document.activeElement;
+    const home = active && active.closest && active.closest("#pareto-list, #trials-body");
+    if (home) state.refocus = { home: home.id, trial: active.dataset.trial };
     renderParetoSvg();
     renderTrialsTable();
+    if (state.refocus && canSelect()) {
+      const button = $(state.refocus.home).querySelector('[data-trial="' + state.refocus.trial + '"]');
+      if (button && document.activeElement === document.body) button.focus({ preventScroll: true });
+      state.refocus = null;
+    }
+    // On a phone the pills scroll sideways. Keep the selected one in view.
+    const list = $("pareto-list");
+    const pill = Array.from(list.children).find((el) => el.classList.contains("active"));
+    if (pill) list.scrollLeft = pill.offsetLeft - (list.clientWidth - pill.offsetWidth) / 2;
   }
 
   async function handleSelectTrial(trialNumber) {
@@ -3582,6 +3634,7 @@ _STUDIO_JS = r"""
       ? "Ctrl+Enter to send"
       : state.trials.length && !running ? "Select a trial to compare responses." : "Finish a run to compare responses.";
     const recipe = state.recipes.find((r) => r.id === state.jobRecipe);
+    $("chat-hint").className = "hint" + (state.selectedTrial !== null && !running ? " is-shortcut" : "");
     document.querySelectorAll(".export-btn").forEach((btn) => {
       const strategy = btn.dataset.strategy;
       const reason = exportReason(strategy);
@@ -3629,7 +3682,7 @@ _STUDIO_JS = r"""
     state.klBudget = st.kl_budget;
     state.totalTrials = st.n_trials;
     state.jobRecipe = st.recipe;
-    $("hw-text").textContent = (st.hardware && st.hardware.badge) || "CPU · SDPA";
+    showHardware((st.hardware && st.hardware.badge) || "CPU · SDPA");
     if (first || changed) renderRecipes();
     if (changed) {
       state.selectedTrial = null;
@@ -3659,7 +3712,7 @@ _STUDIO_JS = r"""
     if (st.job_id) $("demo-badge").classList.toggle("hidden", !st.demo_mode);
     $("log-feed").textContent = "";
     (st.logs || []).forEach(appendLog);
-    showProgress(st.progress || {});
+    showProgress(Object.assign({}, st.progress, st.status === "completed" ? { message: "Finished" } : null));
     showErr("run-error", st.error || "");
     applySelection(st);
   }
@@ -3784,7 +3837,7 @@ _STUDIO_JS = r"""
       let width = 0;
       new ResizeObserver((entries) => {
         const next = Math.round(entries[0].contentRect.width);
-        if (next !== width) { width = next; renderParetoSvg(); }
+        if (next !== width) { width = next; renderTrials(); }
       }).observe($("plot-area"));
     }
     try {
@@ -3958,7 +4011,7 @@ _STUDIO_BODY = r"""
           <p class="hint" id="trials-hint">More trials search longer and can find a better trade-off.</p>
         </div>
         <div>
-          <label class="label" for="quant-select">Quantization</label>
+          <div class="control-top"><label class="label" for="quant-select">Quantization</label></div>
           <select id="quant-select" class="field" aria-describedby="quant-hint">
             <option value="auto">Auto</option>
             <option value="none">Full precision (BF16/FP16)</option>
