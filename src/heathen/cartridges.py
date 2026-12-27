@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -15,7 +16,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import torch
 import torch.linalg as LA
@@ -31,16 +32,21 @@ __all__ = [
     "CartridgeLayer",
     "TraitCartridge",
     "apply_cartridge_to_model",
+    "clear_cartridge_row_scales",
     "compose_cartridges",
     "extract_cartridge_from_model",
     "measure_crosstalk",
     "orthogonalize_cartridges",
 ]
 
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
 CARTRIDGE_FORMAT_VERSION = "1"
 _MANIFEST_NAME = "cartridge.json"
 _WEIGHTS_NAME = "cartridge.safetensors"
 _PREFIX_RE = re.compile(r"^l[0-9]+$")
+_SINGULAR_ROW_SCALE_EPS = 1e-6
 
 
 @dataclass(frozen=True)
@@ -109,10 +115,92 @@ def _validate_layer(layer: CartridgeLayer) -> None:
             raise ValueError(
                 f"row_scale must be finite floating-point for {layer.module_name!r}"
             )
-        if bool((rs < 0).any().item()):
+
+
+def _canonical_module_name(name: str) -> str:
+    """Strip PEFT ``base_model.model.`` wrapper prefixes to a canonical module name."""
+    while name.startswith("base_model.model."):
+        name = name.removeprefix("base_model.model.")
+    return name
+
+
+def _normalize_module_mapping(
+    mapping: Mapping[str, _T] | None,
+    *,
+    kind: str,
+    allow_weight_suffix: bool = False,
+) -> dict[str, _T]:
+    if mapping is None:
+        return {}
+    normalized: dict[str, _T] = {}
+    sources: dict[str, str] = {}
+    for raw_key, value in mapping.items():
+        canon = _canonical_module_name(raw_key)
+        if allow_weight_suffix and canon.endswith(".weight"):
+            canon = canon.removesuffix(".weight")
+        if canon in normalized and sources[canon] != raw_key:
             raise ValueError(
-                f"row_scale must be non-negative for {layer.module_name!r}"
+                f"Ambiguous {kind} keys {sources[canon]!r} and {raw_key!r} both "
+                f"map to canonical module {canon!r}"
             )
+        normalized[canon] = value
+        sources[canon] = raw_key
+    return normalized
+
+
+def _canonical_cartridge_layers(
+    cartridge: TraitCartridge,
+) -> dict[str, tuple[str, CartridgeLayer]]:
+    """Map canonical module names to ``(original_layer_key, layer)`` for ``cartridge``."""
+    out: dict[str, tuple[str, CartridgeLayer]] = {}
+    for orig_name, layer in cartridge.layers.items():
+        _validate_layer(layer)
+        canon = _canonical_module_name(orig_name)
+        if canon in out:
+            raise ValueError(
+                f"Cartridge {cartridge.name!r} has duplicate layers for canonical "
+                f"module {canon!r}: {out[canon][0]!r} and {orig_name!r}"
+            )
+        out[canon] = (orig_name, layer)
+    return out
+
+
+def _has_non_unit_row_scale(layer: CartridgeLayer) -> bool:
+    if layer.row_scale is None:
+        return False
+    rs = layer.row_scale.detach().to(device="cpu", dtype=torch.float64)
+    return not bool(torch.allclose(rs, torch.ones_like(rs), rtol=0.0, atol=1e-7))
+
+
+def _validate_base_weight_f64(
+    base_weight: Tensor,
+    expected_shape: tuple[int, int],
+    module_name: str,
+) -> Tensor:
+    if tuple(base_weight.shape) != expected_shape:
+        raise ValueError(
+            f"base_weight shape {tuple(base_weight.shape)} does not match "
+            f"layer shape {expected_shape} for {module_name!r}"
+        )
+    if not base_weight.is_floating_point() or not torch.isfinite(base_weight).all():
+        raise ValueError(
+            f"base_weight for {module_name!r} must be finite floating-point"
+        )
+    return base_weight.detach().to(device="cpu", dtype=torch.float64)
+
+
+def _layer_effective_delta_cpu_f64(
+    layer: CartridgeLayer,
+    W_f64: Tensor,
+) -> Tensor:
+    _validate_layer(layer)
+    A = layer.lora_A.detach().to(device="cpu", dtype=torch.float64)
+    B = layer.lora_B.detach().to(device="cpu", dtype=torch.float64)
+    raw_delta = float(layer.scaling) * (B @ A)
+    if layer.row_scale is None:
+        return raw_delta
+    rs = layer.row_scale.detach().to(device="cpu", dtype=torch.float64)
+    return (rs.unsqueeze(1) - 1.0) * W_f64 + rs.unsqueeze(1) * raw_delta
 
 
 def _validate_safe_directory(path: Path) -> None:
@@ -167,6 +255,66 @@ def _dense_free_inner_product(
     return float((G_B * G_A).sum().item())
 
 
+def _balance_svd_factors_f64(
+    U_k: Tensor,
+    S_k: Tensor,
+    Vh_k: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Convert FP64 ``(U_k, S_k, Vh_k)`` into canonically signed FP64 ``(A_out, B_out)``."""
+    signs = torch.sign(U_k.gather(0, U_k.abs().argmax(dim=0, keepdim=True)))
+    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+    root = S_k.clamp_min(0.0).sqrt()
+    B_out = (U_k * signs * root).contiguous()
+    A_out = ((signs * root).T * Vh_k).contiguous()
+    return A_out, B_out
+
+
+def _balance_svd_factors_f32(
+    U_k: Tensor,
+    S_k: Tensor,
+    Vh_k: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Convert FP64 ``(U_k, S_k, Vh_k)`` into canonically signed FP32 ``(A_out, B_out)``."""
+    A_f64, B_f64 = _balance_svd_factors_f64(U_k, S_k, Vh_k)
+    return A_f64.to(torch.float32).contiguous(), B_f64.to(torch.float32).contiguous()
+
+
+def _qr_svd_core_f64(
+    B: Tensor,
+    A: Tensor,
+    *,
+    rel_tol: float = 1e-12,
+) -> tuple[Tensor, Tensor, Tensor, int] | None:
+    """Compute dense-free FP64 thin-QR SVD ``(U_full, S, Vh_full, num_rank)`` of ``B @ A``."""
+    rank_in = int(B.shape[1])
+    if (
+        rank_in == 0
+        or float(B.abs().max().item()) == 0.0
+        or float(A.abs().max().item()) == 0.0
+    ):
+        return None
+
+    B_f64 = B.detach().to(device="cpu", dtype=torch.float64)
+    A_f64 = A.detach().to(device="cpu", dtype=torch.float64)
+
+    Q_B, R_B = LA.qr(B_f64, mode="reduced")
+    Q_A, R_A = LA.qr(A_f64.T, mode="reduced")
+    core = R_B @ R_A.T
+
+    U_m, S, Vh_m = LA.svd(core, full_matrices=False)
+    if S.numel() == 0 or float(S[0].item()) <= 0.0:
+        return None
+
+    tol = rel_tol * float(S[0].item())
+    num_rank = int((S > tol).sum().item())
+    if num_rank == 0:
+        return None
+
+    U_full = Q_B @ U_m[:, :num_rank]
+    Vh_full = Vh_m[:num_rank, :] @ Q_A.T
+    return U_full, S[:num_rank], Vh_full, num_rank
+
+
 def _qr_svd_factorize(
     B: Tensor,
     A: Tensor,
@@ -180,54 +328,82 @@ def _qr_svd_factorize(
     ``min(d_out, R) x min(d_in, R)``, never materializing a dense ``[d_out, d_in]``
     matrix when ``R < min(d_out, d_in)``.
     """
-    d_out, rank_in = B.shape
-    d_in = A.shape[1]
-    if (
-        rank_in == 0
-        or float(B.abs().max().item()) == 0.0
-        or float(A.abs().max().item()) == 0.0
-    ):
+    d_out = int(B.shape[0])
+    d_in = int(A.shape[1])
+    core_svd = _qr_svd_core_f64(B, A, rel_tol=rel_tol)
+    if core_svd is None:
         return (
             torch.zeros((1, d_in), dtype=torch.float32),
             torch.zeros((d_out, 1), dtype=torch.float32),
         )
-
-    B_f64 = B.detach().to(device="cpu", dtype=torch.float64)
-    A_f64 = A.detach().to(device="cpu", dtype=torch.float64)
-
-    Q_B, R_B = LA.qr(B_f64, mode="reduced")
-    Q_A, R_A = LA.qr(A_f64.T, mode="reduced")
-    core = R_B @ R_A.T
-
-    U_m, S, Vh_m = LA.svd(core, full_matrices=False)
-    if S.numel() == 0 or float(S[0].item()) <= 0.0:
-        return (
-            torch.zeros((1, d_in), dtype=torch.float32),
-            torch.zeros((d_out, 1), dtype=torch.float32),
-        )
-
-    tol = rel_tol * float(S[0].item())
-    num_rank = int((S > tol).sum().item())
-    if num_rank == 0:
-        return (
-            torch.zeros((1, d_in), dtype=torch.float32),
-            torch.zeros((d_out, 1), dtype=torch.float32),
-        )
-
+    U_full, S, Vh_full, num_rank = core_svd
     k = min(num_rank, max_rank) if max_rank is not None else num_rank
     k = max(1, k)
+    return _balance_svd_factors_f32(U_full[:, :k], S[:k], Vh_full[:k, :])
 
-    U_full = Q_B @ U_m[:, :k]
-    Vh_full = Vh_m[:k, :] @ Q_A.T
-    S_k = S[:k].clamp_min(0.0)
 
-    signs = torch.sign(U_full.gather(0, U_full.abs().argmax(dim=0, keepdim=True)))
-    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-    root = S_k.sqrt()
+def _qr_svd_factorize_with_error(
+    B: Tensor,
+    A: Tensor,
+    *,
+    max_rank: int,
+    rel_tol: float = 1e-12,
+) -> tuple[Tensor, Tensor, float]:
+    """Dense-free QR-SVD factorization returning ``(A_out, B_out, rel_frobenius_error)``."""
+    d_out = int(B.shape[0])
+    d_in = int(A.shape[1])
+    core_svd = _qr_svd_core_f64(B, A, rel_tol=rel_tol)
+    if core_svd is None:
+        return (
+            torch.zeros((1, d_in), dtype=torch.float32),
+            torch.zeros((d_out, 1), dtype=torch.float32),
+            0.0,
+        )
+    U_full, S, Vh_full, num_rank = core_svd
+    k = max(1, min(num_rank, max_rank))
+    total_sq = float(S.square().sum().item())
+    dropped_sq = float(S[k:].square().sum().item()) if k < num_rank else 0.0
+    rel_err = math.sqrt(dropped_sq / total_sq) if total_sq > 0.0 else 0.0
+    A_out, B_out = _balance_svd_factors_f32(U_full[:, :k], S[:k], Vh_full[:k, :])
+    return A_out, B_out, rel_err
 
-    B_out = (U_full * signs * root).to(torch.float32).contiguous()
-    A_out = ((signs * root).T * Vh_full).to(torch.float32).contiguous()
-    return A_out, B_out
+
+def _reorthogonalize_factor_rows_f64(
+    A_k: Tensor,
+    prior_constraints: Sequence[Tensor],
+    *,
+    eps: float,
+) -> tuple[Tensor, bool]:
+    """Project ``A_k`` ([k, d_in]) orthogonal to ``prior_constraints`` in R^(k * d_in).
+
+    Given orthonormal ``U_k`` ([d_out, k]) and ``C_q = U_k^T @ D_q`` ([k, d_in]),
+    ``<U_k @ A_orth, D_q>_F = <A_orth, C_q>_F = 0`` while preserving ``rank <= k``
+    and any shared capability null-space ``D_q @ Q_cap = 0``.
+    """
+    orig_norm_sq = float((A_k * A_k).sum().item())
+    if orig_norm_sq <= 0.0:
+        return torch.zeros_like(A_k), False
+    basis: list[Tensor] = []
+    for C_q in prior_constraints:
+        c_vec = C_q.reshape(-1).clone()
+        c_orig = float(torch.dot(c_vec, c_vec).item())
+        if c_orig <= 1e-30:
+            continue
+        for _pass in range(2):
+            for b in basis:
+                c_vec = c_vec - float(torch.dot(c_vec, b).item()) * b
+        c_norm_sq = float(torch.dot(c_vec, c_vec).item())
+        if c_norm_sq > 1e-24 * c_orig and c_norm_sq > 1e-30:
+            basis.append(c_vec / math.sqrt(c_norm_sq))
+
+    a_vec = A_k.reshape(-1).clone()
+    for _pass in range(2):
+        for b in basis:
+            a_vec = a_vec - float(torch.dot(a_vec, b).item()) * b
+    new_norm_sq = float(torch.dot(a_vec, a_vec).item())
+    if new_norm_sq <= (eps * eps) * orig_norm_sq or new_norm_sq <= 1e-30:
+        return torch.zeros_like(A_k), False
+    return a_vec.reshape_as(A_k), True
 
 
 def _orthonormal_capability_columns(
@@ -303,11 +479,20 @@ class TraitCartridge:
         ``allow_factor_only=True``) and returns
         ``(row_scale[:, None] - 1) * W + row_scale[:, None] * (scaling * (B @ A))``.
         """
-        if module_name not in self.layers:
-            raise KeyError(
-                f"Module {module_name!r} not found in cartridge {self.name!r}"
-            )
-        layer = self.layers[module_name]
+        layer = self.layers.get(module_name)
+        if layer is None:
+            canon = _canonical_module_name(module_name)
+            matches = [
+                candidate
+                for key, candidate in self.layers.items()
+                if _canonical_module_name(key) == canon
+            ]
+            if len(matches) == 1:
+                layer = matches[0]
+            else:
+                raise KeyError(
+                    f"Module {module_name!r} not found in cartridge {self.name!r}"
+                )
         _validate_layer(layer)
 
         out_device = (
@@ -369,10 +554,16 @@ class TraitCartridge:
                 )
             prefix = f"l{idx}"
             tensors[f"{prefix}.lora_A"] = (
-                layer.lora_A.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                layer.lora_A.detach()
+                .to(device="cpu", dtype=torch.float32)
+                .contiguous()
+                .clone()
             )
             tensors[f"{prefix}.lora_B"] = (
-                layer.lora_B.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                layer.lora_B.detach()
+                .to(device="cpu", dtype=torch.float32)
+                .contiguous()
+                .clone()
             )
             has_row_scale = layer.row_scale is not None
             if layer.row_scale is not None:
@@ -380,6 +571,7 @@ class TraitCartridge:
                     layer.row_scale.detach()
                     .to(device="cpu", dtype=torch.float32)
                     .contiguous()
+                    .clone()
                 )
             layer_entries.append(
                 {
@@ -565,11 +757,21 @@ class TraitCartridge:
 
 
 @torch.no_grad()
-def measure_crosstalk(cartridges: Sequence[TraitCartridge]) -> dict[str, Any]:
+def measure_crosstalk(
+    cartridges: Sequence[TraitCartridge],
+    *,
+    base_weights: Mapping[str, Tensor] | None = None,
+    allow_factor_only: bool = False,
+) -> dict[str, Any]:
     """Measure pairwise normalized Frobenius cosine similarity ``|<Delta_i, Delta_j>| / (||Delta_i|| ||Delta_j||)``.
 
     Computed strictly dense-free via ``Tr((B_i^T B_j)(A_j A_i^T))`` in ``O(r^2 d)``
-    per layer and aggregated across shared modules without sign cancellation.
+    per layer when all layers are additive (or unit ``row_scale``), and aggregated
+    across shared canonical modules without sign cancellation.
+
+    If any layer has a non-unit fixed-magnitude ``row_scale``, ``base_weights``
+    is required so crosstalk is measured in true effective-delta space
+    ``(s - 1) W + s * scaling * (B @ A)`` (unless ``allow_factor_only=True``).
     """
     n = len(cartridges)
     names = [c.name for c in cartridges]
@@ -584,14 +786,19 @@ def measure_crosstalk(cartridges: Sequence[TraitCartridge]) -> dict[str, Any]:
             "max_layer_off_diagonal": 0.0,
         }
 
+    norm_base_weights = _normalize_module_mapping(
+        base_weights, kind="base_weights", allow_weight_suffix=True
+    )
+    canon_layers_per_cart = [_canonical_cartridge_layers(cart) for cart in cartridges]
+
     ordered_modules: list[str] = []
     module_counts: dict[str, int] = {}
-    for cart in cartridges:
-        for mod_name in cart.layers:
-            if mod_name not in module_counts:
-                ordered_modules.append(mod_name)
-                module_counts[mod_name] = 0
-            module_counts[mod_name] += 1
+    for cmap in canon_layers_per_cart:
+        for canon_name in cmap:
+            if canon_name not in module_counts:
+                ordered_modules.append(canon_name)
+                module_counts[canon_name] = 0
+            module_counts[canon_name] += 1
 
     per_layer: dict[str, Tensor] = {}
     # For each pair (i, j), accumulate unsigned inner product and per-pair shared
@@ -601,57 +808,112 @@ def measure_crosstalk(cartridges: Sequence[TraitCartridge]) -> dict[str, Any]:
     pair_norm_sq_j = torch.zeros((n, n), dtype=torch.float64)
     max_layer_off_diag = 0.0
 
-    for mod_name in ordered_modules:
-        present: list[tuple[int, Tensor, Tensor]] = []
+    for canon_name in ordered_modules:
+        present_layers: list[tuple[int, CartridgeLayer]] = []
         ref_shape: tuple[int, int] | None = None
-        for idx, cart in enumerate(cartridges):
-            layer = cart.layers.get(mod_name)
-            if layer is None:
+        any_non_unit_rs = False
+        for idx, cmap in enumerate(canon_layers_per_cart):
+            entry = cmap.get(canon_name)
+            if entry is None:
                 continue
-            B_eff, A_eff = _row_scaled_factors_f64(layer)
-            shape = (int(B_eff.shape[0]), int(A_eff.shape[1]))
+            _, layer = entry
             if ref_shape is None:
-                ref_shape = shape
-            elif shape != ref_shape:
+                ref_shape = layer.shape
+            elif layer.shape != ref_shape:
                 raise ValueError(
-                    f"Shape mismatch across cartridges for module {mod_name!r}: "
-                    f"{shape} vs {ref_shape}"
+                    f"Shape mismatch across cartridges for module {canon_name!r}: "
+                    f"{layer.shape} vs {ref_shape}"
                 )
-            present.append((idx, B_eff, A_eff))
+            if _has_non_unit_row_scale(layer):
+                any_non_unit_rs = True
+            present_layers.append((idx, layer))
 
+        assert ref_shape is not None
         layer_mat = torch.zeros((n, n), dtype=torch.float64)
         norms_sq: dict[int, float] = {}
-        for idx, B_eff, A_eff in present:
-            n_sq = max(_dense_free_inner_product(B_eff, A_eff, B_eff, A_eff), 0.0)
-            norms_sq[idx] = n_sq
-            if n_sq > 0.0:
-                layer_mat[idx, idx] = 1.0
-            pair_abs_inner[idx, idx] += n_sq
-            pair_norm_sq_i[idx, idx] += n_sq
-            pair_norm_sq_j[idx, idx] += n_sq
 
-        for a_pos in range(len(present)):
-            i, B_i, A_i = present[a_pos]
-            ni_sq = norms_sq[i]
-            for b_pos in range(a_pos + 1, len(present)):
-                j, B_j, A_j = present[b_pos]
-                nj_sq = norms_sq[j]
-                abs_inner = abs(_dense_free_inner_product(B_i, A_i, B_j, A_j))
+        use_dense_effective = False
+        W_f64: Tensor | None = None
+        if any_non_unit_rs:
+            raw_w = norm_base_weights.get(canon_name)
+            if raw_w is not None:
+                W_f64 = _validate_base_weight_f64(raw_w, ref_shape, canon_name)
+                use_dense_effective = True
+            elif not allow_factor_only:
+                raise ValueError(
+                    f"base_weights[{canon_name!r}] is required to measure exact crosstalk "
+                    "for layers with non-unit row_scale (or pass allow_factor_only=True)"
+                )
 
-                pair_abs_inner[i, j] += abs_inner
-                pair_abs_inner[j, i] += abs_inner
-                pair_norm_sq_i[i, j] += ni_sq
-                pair_norm_sq_j[i, j] += nj_sq
-                pair_norm_sq_i[j, i] += nj_sq
-                pair_norm_sq_j[j, i] += ni_sq
+        if use_dense_effective:
+            assert W_f64 is not None
+            present_dense: list[tuple[int, Tensor]] = []
+            for idx, layer in present_layers:
+                delta = _layer_effective_delta_cpu_f64(layer, W_f64)
+                n_sq = max(float((delta * delta).sum().item()), 0.0)
+                norms_sq[idx] = n_sq
+                if n_sq > 0.0:
+                    layer_mat[idx, idx] = 1.0
+                pair_abs_inner[idx, idx] += n_sq
+                pair_norm_sq_i[idx, idx] += n_sq
+                pair_norm_sq_j[idx, idx] += n_sq
+                present_dense.append((idx, delta))
 
-                denom = math.sqrt(ni_sq * nj_sq)
-                sim = min(abs_inner / denom, 1.0) if denom > 0.0 else 0.0
-                layer_mat[i, j] = sim
-                layer_mat[j, i] = sim
-                max_layer_off_diag = max(max_layer_off_diag, sim)
+            for a_pos in range(len(present_dense)):
+                i, d_i = present_dense[a_pos]
+                ni_sq = norms_sq[i]
+                for b_pos in range(a_pos + 1, len(present_dense)):
+                    j, d_j = present_dense[b_pos]
+                    nj_sq = norms_sq[j]
+                    abs_inner = abs(float((d_i * d_j).sum().item()))
 
-        per_layer[mod_name] = layer_mat.to(torch.float32)
+                    pair_abs_inner[i, j] += abs_inner
+                    pair_abs_inner[j, i] += abs_inner
+                    pair_norm_sq_i[i, j] += ni_sq
+                    pair_norm_sq_j[i, j] += nj_sq
+                    pair_norm_sq_i[j, i] += nj_sq
+                    pair_norm_sq_j[j, i] += ni_sq
+
+                    denom = math.sqrt(ni_sq * nj_sq)
+                    sim = min(abs_inner / denom, 1.0) if denom > 0.0 else 0.0
+                    layer_mat[i, j] = sim
+                    layer_mat[j, i] = sim
+                    max_layer_off_diag = max(max_layer_off_diag, sim)
+        else:
+            present_factors: list[tuple[int, Tensor, Tensor]] = []
+            for idx, layer in present_layers:
+                B_eff, A_eff = _row_scaled_factors_f64(layer)
+                n_sq = max(_dense_free_inner_product(B_eff, A_eff, B_eff, A_eff), 0.0)
+                norms_sq[idx] = n_sq
+                if n_sq > 0.0:
+                    layer_mat[idx, idx] = 1.0
+                pair_abs_inner[idx, idx] += n_sq
+                pair_norm_sq_i[idx, idx] += n_sq
+                pair_norm_sq_j[idx, idx] += n_sq
+                present_factors.append((idx, B_eff, A_eff))
+
+            for a_pos in range(len(present_factors)):
+                i, B_i, A_i = present_factors[a_pos]
+                ni_sq = norms_sq[i]
+                for b_pos in range(a_pos + 1, len(present_factors)):
+                    j, B_j, A_j = present_factors[b_pos]
+                    nj_sq = norms_sq[j]
+                    abs_inner = abs(_dense_free_inner_product(B_i, A_i, B_j, A_j))
+
+                    pair_abs_inner[i, j] += abs_inner
+                    pair_abs_inner[j, i] += abs_inner
+                    pair_norm_sq_i[i, j] += ni_sq
+                    pair_norm_sq_j[i, j] += nj_sq
+                    pair_norm_sq_i[j, i] += nj_sq
+                    pair_norm_sq_j[j, i] += ni_sq
+
+                    denom = math.sqrt(ni_sq * nj_sq)
+                    sim = min(abs_inner / denom, 1.0) if denom > 0.0 else 0.0
+                    layer_mat[i, j] = sim
+                    layer_mat[j, i] = sim
+                    max_layer_off_diag = max(max_layer_off_diag, sim)
+
+        per_layer[canon_name] = layer_mat.to(torch.float32)
 
     agg = torch.zeros((n, n), dtype=torch.float64)
     off_diag_values: list[float] = []
@@ -727,19 +989,28 @@ def orthogonalize_cartridges(
     *,
     priority_order: Sequence[str] | None = None,
     capability_bases: Mapping[str, Tensor | CapabilityBasis] | None = None,
+    base_weights: Mapping[str, Tensor] | None = None,
     max_rank: int | None = None,
     eps: float = 1e-8,
 ) -> list[TraitCartridge]:
     """Null-space project and priority-orthogonalize cartridges in effective delta space.
 
-    1. Projects each cartridge layer's input subspace ``lora_A`` onto the orthogonal
-       complement of ``capability_bases[module]`` (AlphaSteer null-space protection).
-    2. Performs 2-pass Modified Gram-Schmidt orthogonalization in dense-free
+    1. Projects each cartridge layer onto the orthogonal complement of
+       ``capability_bases[module]`` (AlphaSteer null-space protection).
+    2. Performs sequential 2-pass Modified Gram-Schmidt orthogonalization in
        effective delta space across cartridges in ``priority_order`` (earlier
        cartridges remain protected).
-    3. Re-factorizes each orthogonalized delta into balanced low-rank factors via
-       dense-free QR-SVD (with optional rank cap ``max_rank``) while preserving
-       fixed-magnitude ``row_scale`` parity.
+    3. Re-factorizes each orthogonalized delta into balanced low-rank factors
+       (with optional rank cap ``max_rank``). When ``max_rank`` truncates a
+       cartridge, re-orthogonalizes the truncated factor rows against prior
+       compressed cartridges so truncation never re-introduces crosstalk.
+
+    For additive (or unit ``row_scale``) layers, all operations are strictly
+    dense-free. If any layer touching a module has a non-unit fixed-magnitude
+    ``row_scale``, ``base_weights[module]`` is required so projection and
+    orthogonalization operate on the exact full effective delta
+    ``(s - 1) W + s * scaling * (B @ A)`` and emit an exact additive refit
+    (``row_scale=None``).
 
     Returns cartridges in the same order as the input ``cartridges`` sequence.
     """
@@ -754,167 +1025,313 @@ def orthogonalize_cartridges(
 
     priority_indices = _resolve_priority_indices(cartridges, priority_order)
     priority_names = [cartridges[i].name for i in priority_indices]
+    norm_cap_bases = _normalize_module_mapping(
+        capability_bases, kind="capability_bases"
+    )
+    norm_base_weights = _normalize_module_mapping(
+        base_weights, kind="base_weights", allow_weight_suffix=True
+    )
+    canon_layers_per_cart = [_canonical_cartridge_layers(cart) for cart in cartridges]
 
     ordered_modules: list[str] = []
     seen_modules: set[str] = set()
-    for cart in cartridges:
-        for mod_name in cart.layers:
-            if mod_name not in seen_modules:
-                seen_modules.add(mod_name)
-                ordered_modules.append(mod_name)
+    for cmap in canon_layers_per_cart:
+        for canon_name in cmap:
+            if canon_name not in seen_modules:
+                seen_modules.add(canon_name)
+                ordered_modules.append(canon_name)
 
     new_layers_by_cart: list[dict[str, CartridgeLayer]] = [{} for _ in range(n)]
+    eps_sq = eps * eps
 
-    for mod_name in ordered_modules:
-        # Gather cartridges touching mod_name in priority order.
-        present_indices = [
-            idx for idx in priority_indices if mod_name in cartridges[idx].layers
-        ]
-        if not present_indices:
-            continue
-
+    for canon_name in ordered_modules:
+        present_entries: list[tuple[int, str, CartridgeLayer]] = []
         ref_shape: tuple[int, int] | None = None
-        B_list: list[Tensor] = []
-        A_list: list[Tensor] = []
-        row_scales_list: list[Tensor | None] = []
+        any_non_unit_rs = False
 
-        for idx in present_indices:
-            layer = cartridges[idx].layers[mod_name]
-            B_eff, A_eff = _row_scaled_factors_f64(layer)
-            shape = (int(B_eff.shape[0]), int(A_eff.shape[1]))
+        for idx in priority_indices:
+            entry = canon_layers_per_cart[idx].get(canon_name)
+            if entry is None:
+                continue
+            orig_name, layer = entry
             if ref_shape is None:
-                ref_shape = shape
-            elif shape != ref_shape:
+                ref_shape = layer.shape
+            elif layer.shape != ref_shape:
                 raise ValueError(
-                    f"Shape mismatch across cartridges for module {mod_name!r}: "
-                    f"{shape} vs {ref_shape}"
+                    f"Shape mismatch across cartridges for module {canon_name!r}: "
+                    f"{layer.shape} vs {ref_shape}"
                 )
-            B_list.append(B_eff)
-            A_list.append(A_eff)
-            row_scales_list.append(
-                layer.row_scale.detach().to(device="cpu", dtype=torch.float64)
-                if layer.row_scale is not None
-                else None
-            )
+            if _has_non_unit_row_scale(layer):
+                any_non_unit_rs = True
+            present_entries.append((idx, orig_name, layer))
+
+        if not present_entries:
+            continue
 
         assert ref_shape is not None
         d_out, d_in = ref_shape
 
-        # Step 1: AlphaSteer capability null-space projection on input subspace.
         Q_cap: Tensor | None = None
-        if capability_bases is not None and mod_name in capability_bases:
+        if canon_name in norm_cap_bases:
             Q_cap = _orthonormal_capability_columns(
-                capability_bases[mod_name], d_in, mod_name
+                norm_cap_bases[canon_name], d_in, canon_name
             )
-            A_list = [_project_rows_nullspace_f64(A_k, Q_cap) for A_k in A_list]
 
-        # Step 2: Dense-free pairwise Frobenius Gram matrix G_{pq} = <Delta_p, Delta_q>_F.
-        m = len(present_indices)
-        G = torch.zeros((m, m), dtype=torch.float64)
-        for p in range(m):
-            G[p, p] = max(
-                _dense_free_inner_product(B_list[p], A_list[p], B_list[p], A_list[p]),
-                0.0,
-            )
-            for q in range(p + 1, m):
-                val = _dense_free_inner_product(
-                    B_list[p], A_list[p], B_list[q], A_list[q]
+        if any_non_unit_rs:
+            raw_w = norm_base_weights.get(canon_name)
+            if raw_w is None:
+                raise ValueError(
+                    f"base_weights[{canon_name!r}] is required to orthogonalize "
+                    "cartridges with non-unit row_scale; without base_weights, "
+                    "(row_scale - 1) * W introduces uneliminated crosstalk and "
+                    "breaks capability null-space protection"
                 )
-                G[p, q] = val
-                G[q, p] = val
+            W_f64 = _validate_base_weight_f64(raw_w, ref_shape, canon_name)
 
-        # Step 3: 2-pass Modified Gram-Schmidt in coefficient space (FP64).
-        # basis_vecs[p] expresses Delta'_p = sum_{r <= p} basis_vecs[p][r] * Delta_r.
-        basis_vecs: list[Tensor] = []
-        basis_norms_sq: list[float] = []
-        eps_sq = eps * eps
+            accepted_dense: list[tuple[Tensor, float]] = []
+            for cart_idx, orig_name, layer in present_entries:
+                D = _layer_effective_delta_cpu_f64(layer, W_f64)
+                if Q_cap is not None and Q_cap.shape[1] > 0:
+                    D = D - (D @ Q_cap) @ Q_cap.T
 
-        for p in range(m):
-            diag_p = float(G[p, p].item())
-            if diag_p <= 0.0:
-                basis_vecs.append(torch.zeros(m, dtype=torch.float64))
-                basis_norms_sq.append(0.0)
-                continue
-
-            v = torch.zeros(m, dtype=torch.float64)
-            v[p] = 1.0
-            for _pass in range(2):
-                for q in range(p):
-                    nq_sq = basis_norms_sq[q]
-                    if nq_sq <= 0.0:
-                        continue
-                    inner = float(torch.dot(v, G @ basis_vecs[q]).item())
-                    v = v - (inner / nq_sq) * basis_vecs[q]
-
-            norm_sq = float(torch.dot(v, G @ v).item())
-            if norm_sq <= eps_sq * diag_p or norm_sq <= 1e-30:
-                basis_vecs.append(torch.zeros(m, dtype=torch.float64))
-                basis_norms_sq.append(0.0)
-            else:
-                basis_vecs.append(v)
-                basis_norms_sq.append(norm_sq)
-
-        # Step 4: Reconstruct factored low-rank representation via dense-free QR-SVD.
-        for p, cart_idx in enumerate(present_indices):
-            v = basis_vecs[p]
-            rs = row_scales_list[p]
-            if basis_norms_sq[p] <= 0.0:
-                A_out = torch.zeros((1, d_in), dtype=torch.float32)
-                B_out = torch.zeros((d_out, 1), dtype=torch.float32)
-                rs_out = rs.to(torch.float32).contiguous() if rs is not None else None
-            else:
-                B_parts: list[Tensor] = []
-                A_parts: list[Tensor] = []
-                for r in range(p + 1):
-                    coeff = float(v[r].item())
-                    if coeff != 0.0 and A_list[r].shape[0] > 0:
-                        B_parts.append(coeff * B_list[r])
-                        A_parts.append(A_list[r])
-                if not B_parts:
+                D_acc_f64: Tensor | None = None
+                orig_norm_sq = float((D * D).sum().item())
+                if orig_norm_sq <= 0.0:
                     A_out = torch.zeros((1, d_in), dtype=torch.float32)
                     B_out = torch.zeros((d_out, 1), dtype=torch.float32)
                 else:
-                    B_stack = (
-                        B_parts[0] if len(B_parts) == 1 else torch.cat(B_parts, dim=1)
-                    )
-                    A_stack = (
-                        A_parts[0] if len(A_parts) == 1 else torch.cat(A_parts, dim=0)
-                    )
-                    A_out, B_eff_out = _qr_svd_factorize(
-                        B_stack, A_stack, max_rank=max_rank
-                    )
-                    if rs is not None:
-                        # Invert row_scale so diag(rs) @ (B_out @ A_out) == B_eff_out @ A_out.
-                        positive = rs > 1e-12
-                        if bool(positive.all().item()):
-                            B_out = (
-                                (B_eff_out.to(torch.float64) / rs.unsqueeze(1))
-                                .to(torch.float32)
-                                .contiguous()
-                            )
-                            rs_out = rs.to(torch.float32).contiguous()
-                        else:
-                            safe_rs = torch.where(positive, rs, torch.ones_like(rs))
-                            B_out = (
-                                torch.where(
-                                    positive.unsqueeze(1),
-                                    B_eff_out.to(torch.float64) / safe_rs.unsqueeze(1),
-                                    torch.zeros_like(B_eff_out, dtype=torch.float64),
-                                )
-                                .to(torch.float32)
-                                .contiguous()
-                            )
-                            rs_out = rs.to(torch.float32).contiguous()
-                    else:
-                        B_out = B_eff_out
-                        rs_out = None
+                    for _pass in range(2):
+                        for D_q, q_norm_sq in accepted_dense:
+                            inner = float((D * D_q).sum().item())
+                            D = D - (inner / q_norm_sq) * D_q
 
-            new_layers_by_cart[cart_idx][mod_name] = CartridgeLayer(
-                module_name=mod_name,
+                    norm_sq = float((D * D).sum().item())
+                    if norm_sq <= eps_sq * orig_norm_sq or norm_sq <= 1e-30:
+                        A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                        B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                    else:
+                        U, S, Vh = LA.svd(D, full_matrices=False)
+                        if S.numel() == 0 or float(S[0].item()) <= 0.0:
+                            A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                            B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                        else:
+                            tol = 1e-12 * float(S[0].item())
+                            num_rank = int((S > tol).sum().item())
+                            if num_rank == 0:
+                                A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                                B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                            else:
+                                k = (
+                                    max(1, min(num_rank, max_rank))
+                                    if max_rank is not None
+                                    else num_rank
+                                )
+                                if (
+                                    max_rank is not None
+                                    and num_rank > max_rank
+                                    and accepted_dense
+                                ):
+                                    U_k = U[:, :k]
+                                    A_k = S[:k].unsqueeze(1) * Vh[:k, :]
+                                    prior_constraints = [
+                                        U_k.T @ D_q for D_q, _ in accepted_dense
+                                    ]
+                                    A_k_orth, nonzero = (
+                                        _reorthogonalize_factor_rows_f64(
+                                            A_k, prior_constraints, eps=eps
+                                        )
+                                    )
+                                    if not nonzero:
+                                        A_out = torch.zeros(
+                                            (1, d_in), dtype=torch.float32
+                                        )
+                                        B_out = torch.zeros(
+                                            (d_out, 1), dtype=torch.float32
+                                        )
+                                    else:
+                                        D_acc_f64 = U_k @ A_k_orth
+                                        A_out, B_out = _qr_svd_factorize(
+                                            U_k, A_k_orth, max_rank=max_rank
+                                        )
+                                else:
+                                    A_f64, B_f64 = _balance_svd_factors_f64(
+                                        U[:, :k], S[:k], Vh[:k, :]
+                                    )
+                                    D_acc_f64 = B_f64 @ A_f64
+                                    A_out = A_f64.to(torch.float32).contiguous()
+                                    B_out = B_f64.to(torch.float32).contiguous()
+
+                if D_acc_f64 is not None:
+                    emitted_norm_sq = float((D_acc_f64 * D_acc_f64).sum().item())
+                    if emitted_norm_sq > 1e-30:
+                        accepted_dense.append((D_acc_f64, emitted_norm_sq))
+
+                new_layers_by_cart[cart_idx][orig_name] = CartridgeLayer(
+                    module_name=orig_name,
+                    lora_A=A_out,
+                    lora_B=B_out,
+                    scaling=1.0,
+                    row_scale=None,
+                )
+            continue
+
+        # Dense-free additive / unit-row-scale path.
+        accepted_factors: list[tuple[Tensor, Tensor]] = []
+        accepted_gram_rows: list[list[float]] = []
+
+        for cart_idx, orig_name, layer in present_entries:
+            B_cur, A_cur = _row_scaled_factors_f64(layer)
+            if Q_cap is not None and Q_cap.shape[1] > 0:
+                A_cur = _project_rows_nullspace_f64(A_cur, Q_cap)
+
+            A_acc_f64: Tensor | None = None
+            B_acc_f64: Tensor | None = None
+            orig_norm_sq = max(
+                _dense_free_inner_product(B_cur, A_cur, B_cur, A_cur), 0.0
+            )
+            if orig_norm_sq <= 0.0:
+                A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+            elif not accepted_factors:
+                core_svd = _qr_svd_core_f64(B_cur, A_cur)
+                if core_svd is None:
+                    A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                    B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                else:
+                    U_full, S, Vh_full, num_rank = core_svd
+                    k = (
+                        max(1, min(num_rank, max_rank))
+                        if max_rank is not None
+                        else num_rank
+                    )
+                    A_acc_f64, B_acc_f64 = _balance_svd_factors_f64(
+                        U_full[:, :k], S[:k], Vh_full[:k, :]
+                    )
+                    A_out = A_acc_f64.to(torch.float32).contiguous()
+                    B_out = B_acc_f64.to(torch.float32).contiguous()
+            else:
+                q_cnt = len(accepted_factors)
+                G = torch.zeros((q_cnt + 1, q_cnt + 1), dtype=torch.float64)
+                for r in range(q_cnt):
+                    for c in range(q_cnt):
+                        G[r, c] = accepted_gram_rows[r][c]
+                G[q_cnt, q_cnt] = orig_norm_sq
+                for r, (B_q, A_q) in enumerate(accepted_factors):
+                    val = _dense_free_inner_product(B_q, A_q, B_cur, A_cur)
+                    G[r, q_cnt] = val
+                    G[q_cnt, r] = val
+
+                v = torch.zeros(q_cnt + 1, dtype=torch.float64)
+                v[q_cnt] = 1.0
+                for _pass in range(2):
+                    for r in range(q_cnt):
+                        diag_r = float(G[r, r].item())
+                        if diag_r <= 0.0:
+                            continue
+                        inner = float(torch.dot(G[r], v).item())
+                        v[r] = v[r] - (inner / diag_r)
+
+                norm_sq = float(torch.dot(v, G @ v).item())
+                if norm_sq <= eps_sq * orig_norm_sq or norm_sq <= 1e-30:
+                    A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                    B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                else:
+                    B_parts: list[Tensor] = []
+                    A_parts: list[Tensor] = []
+                    for r, (B_q, A_q) in enumerate(accepted_factors):
+                        coeff = float(v[r].item())
+                        if coeff != 0.0 and A_q.shape[0] > 0:
+                            B_parts.append(coeff * B_q)
+                            A_parts.append(A_q)
+                    coeff_cur = float(v[q_cnt].item())
+                    if coeff_cur != 0.0 and A_cur.shape[0] > 0:
+                        B_parts.append(coeff_cur * B_cur)
+                        A_parts.append(A_cur)
+
+                    if not B_parts:
+                        A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                        B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                    else:
+                        B_stack = (
+                            B_parts[0]
+                            if len(B_parts) == 1
+                            else torch.cat(B_parts, dim=1)
+                        )
+                        A_stack = (
+                            A_parts[0]
+                            if len(A_parts) == 1
+                            else torch.cat(A_parts, dim=0)
+                        )
+                        core_svd = _qr_svd_core_f64(B_stack, A_stack)
+                        if core_svd is None:
+                            A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                            B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                        else:
+                            U_full, S, Vh_full, num_rank = core_svd
+                            k = (
+                                max(1, min(num_rank, max_rank))
+                                if max_rank is not None
+                                else num_rank
+                            )
+                            if max_rank is not None and num_rank > max_rank:
+                                U_k = U_full[:, :k]
+                                A_k = S[:k].unsqueeze(1) * Vh_full[:k, :]
+                                prior_constraints = [
+                                    (U_k.T @ B_q) @ A_q for B_q, A_q in accepted_factors
+                                ]
+                                A_k_orth, nonzero = _reorthogonalize_factor_rows_f64(
+                                    A_k, prior_constraints, eps=eps
+                                )
+                                if not nonzero:
+                                    A_out = torch.zeros((1, d_in), dtype=torch.float32)
+                                    B_out = torch.zeros((d_out, 1), dtype=torch.float32)
+                                else:
+                                    rebal_svd = _qr_svd_core_f64(U_k, A_k_orth)
+                                    if rebal_svd is None:
+                                        A_out = torch.zeros(
+                                            (1, d_in), dtype=torch.float32
+                                        )
+                                        B_out = torch.zeros(
+                                            (d_out, 1), dtype=torch.float32
+                                        )
+                                    else:
+                                        U_r, S_r, Vh_r, r_r = rebal_svd
+                                        k_r = max(1, min(r_r, max_rank))
+                                        A_acc_f64, B_acc_f64 = _balance_svd_factors_f64(
+                                            U_r[:, :k_r], S_r[:k_r], Vh_r[:k_r, :]
+                                        )
+                                        A_out = A_acc_f64.to(torch.float32).contiguous()
+                                        B_out = B_acc_f64.to(torch.float32).contiguous()
+                            else:
+                                A_acc_f64, B_acc_f64 = _balance_svd_factors_f64(
+                                    U_full[:, :k], S[:k], Vh_full[:k, :]
+                                )
+                                A_out = A_acc_f64.to(torch.float32).contiguous()
+                                B_out = B_acc_f64.to(torch.float32).contiguous()
+
+            if A_acc_f64 is not None and B_acc_f64 is not None:
+                emitted_norm_sq = max(
+                    _dense_free_inner_product(
+                        B_acc_f64, A_acc_f64, B_acc_f64, A_acc_f64
+                    ),
+                    0.0,
+                )
+                if emitted_norm_sq > 1e-30:
+                    new_row: list[float] = []
+                    for idx_acc, (B_q, A_q) in enumerate(accepted_factors):
+                        val = _dense_free_inner_product(B_q, A_q, B_acc_f64, A_acc_f64)
+                        accepted_gram_rows[idx_acc].append(val)
+                        new_row.append(val)
+                    new_row.append(emitted_norm_sq)
+                    accepted_factors.append((B_acc_f64, A_acc_f64))
+                    accepted_gram_rows.append(new_row)
+
+            new_layers_by_cart[cart_idx][orig_name] = CartridgeLayer(
+                module_name=orig_name,
                 lora_A=A_out,
                 lora_B=B_out,
                 scaling=1.0,
-                row_scale=rs_out,
+                row_scale=None,
             )
 
     result: list[TraitCartridge] = []
@@ -924,7 +1341,7 @@ def orthogonalize_cartridges(
         meta["orthogonalization_priority"] = priority_names
         if capability_bases is not None:
             meta["capability_projected_modules"] = sorted(
-                m for m in cart.layers if m in capability_bases
+                m for m in cart.layers if _canonical_module_name(m) in norm_cap_bases
             )
         result.append(
             TraitCartridge(
@@ -944,6 +1361,7 @@ def compose_cartridges(
     *,
     orthogonalize: bool = True,
     capability_bases: Mapping[str, Tensor | CapabilityBasis] | None = None,
+    base_weights: Mapping[str, Tensor] | None = None,
     max_rank: int | None = None,
     name: str = "composed",
 ) -> TraitCartridge:
@@ -955,7 +1373,8 @@ def compose_cartridges(
       ``D_composed = sum_k diag(w_k * s_k / c) * (gamma_k * B_k @ A_k)``
     so that for every base weight matrix ``W``:
       ``diag(c) * (W + D_composed) - W == sum_k w_k * (diag(s_k) * (W + D_k) - W)``
-    without needing ``W`` at composition time.
+    without needing ``W`` at composition time (valid for both positive and
+    negative ``c`` whenever ``|c| > 1e-6`` or the corresponding numerator is 0).
     """
     if not weighted_cartridges:
         raise ValueError(
@@ -988,37 +1407,84 @@ def compose_cartridges(
         working = orthogonalize_cartridges(
             cartridges,
             capability_bases=capability_bases,
+            base_weights=base_weights,
             max_rank=None,
         )
     elif capability_bases is not None:
         # Project each cartridge independently into capability null-space without
         # cross-cartridge Gram-Schmidt when orthogonalize=False.
+        norm_cap_bases = _normalize_module_mapping(
+            capability_bases, kind="capability_bases"
+        )
+        norm_base_weights = _normalize_module_mapping(
+            base_weights, kind="base_weights", allow_weight_suffix=True
+        )
         working = []
         for cart in cartridges:
             proj_layers: dict[str, CartridgeLayer] = {}
             for mod_name, layer in cart.layers.items():
                 _validate_layer(layer)
-                if mod_name in capability_bases:
+                canon_name = _canonical_module_name(mod_name)
+                if canon_name in norm_cap_bases:
                     Q_cap = _orthonormal_capability_columns(
-                        capability_bases[mod_name], layer.shape[1], mod_name
+                        norm_cap_bases[canon_name], layer.shape[1], canon_name
                     )
-                    A_proj = _project_rows_nullspace_f64(
-                        layer.lora_A.detach().to(device="cpu", dtype=torch.float64),
-                        Q_cap,
-                    ).to(torch.float32)
-                    proj_layers[mod_name] = CartridgeLayer(
-                        module_name=mod_name,
-                        lora_A=A_proj.contiguous(),
-                        lora_B=layer.lora_B.detach()
-                        .to(device="cpu", dtype=torch.float32)
-                        .contiguous(),
-                        scaling=float(layer.scaling),
-                        row_scale=layer.row_scale.detach()
-                        .to(device="cpu", dtype=torch.float32)
-                        .contiguous()
-                        if layer.row_scale is not None
-                        else None,
-                    )
+                    if _has_non_unit_row_scale(layer):
+                        raw_w = norm_base_weights.get(canon_name)
+                        if raw_w is None:
+                            raise ValueError(
+                                f"base_weights[{canon_name!r}] is required to project "
+                                "fixed-magnitude layers onto capability_bases"
+                            )
+                        W_f64 = _validate_base_weight_f64(
+                            raw_w, layer.shape, canon_name
+                        )
+                        D = _layer_effective_delta_cpu_f64(layer, W_f64)
+                        if Q_cap.shape[1] > 0:
+                            D = D - (D @ Q_cap) @ Q_cap.T
+                        U, S, Vh = LA.svd(D, full_matrices=False)
+                        if S.numel() == 0 or float(S[0].item()) <= 0.0:
+                            A_p = torch.zeros((1, layer.shape[1]), dtype=torch.float32)
+                            B_p = torch.zeros((layer.shape[0], 1), dtype=torch.float32)
+                        else:
+                            tol = 1e-12 * float(S[0].item())
+                            r_keep = int((S > tol).sum().item())
+                            if r_keep == 0:
+                                A_p = torch.zeros(
+                                    (1, layer.shape[1]), dtype=torch.float32
+                                )
+                                B_p = torch.zeros(
+                                    (layer.shape[0], 1), dtype=torch.float32
+                                )
+                            else:
+                                A_p, B_p = _balance_svd_factors_f32(
+                                    U[:, :r_keep], S[:r_keep], Vh[:r_keep, :]
+                                )
+                        proj_layers[mod_name] = CartridgeLayer(
+                            module_name=mod_name,
+                            lora_A=A_p,
+                            lora_B=B_p,
+                            scaling=1.0,
+                            row_scale=None,
+                        )
+                    else:
+                        A_proj = _project_rows_nullspace_f64(
+                            layer.lora_A.detach().to(device="cpu", dtype=torch.float64),
+                            Q_cap,
+                        ).to(torch.float32)
+                        proj_layers[mod_name] = CartridgeLayer(
+                            module_name=mod_name,
+                            lora_A=A_proj.contiguous(),
+                            lora_B=layer.lora_B.detach()
+                            .to(device="cpu", dtype=torch.float32)
+                            .contiguous(),
+                            scaling=float(layer.scaling),
+                            row_scale=layer.row_scale.detach()
+                            .to(device="cpu", dtype=torch.float32)
+                            .contiguous()
+                            if layer.row_scale is not None
+                            else None,
+                        )
                 else:
                     proj_layers[mod_name] = layer
             working.append(
@@ -1033,30 +1499,31 @@ def compose_cartridges(
     else:
         working = list(cartridges)
 
+    canon_layers_per_working = [_canonical_cartridge_layers(cart) for cart in working]
     ordered_modules: list[str] = []
     seen_modules: set[str] = set()
-    for cart in working:
-        for mod_name in cart.layers:
-            if mod_name not in seen_modules:
-                seen_modules.add(mod_name)
-                ordered_modules.append(mod_name)
+    for cmap in canon_layers_per_working:
+        for canon_name in cmap:
+            if canon_name not in seen_modules:
+                seen_modules.add(canon_name)
+                ordered_modules.append(canon_name)
 
     composed_layers: dict[str, CartridgeLayer] = {}
-    for mod_name in ordered_modules:
+    for canon_name in ordered_modules:
         contributors: list[tuple[CartridgeLayer, float]] = []
         ref_shape: tuple[int, int] | None = None
         any_row_scale = False
 
-        for cart, w_k in zip(working, weights, strict=True):
-            layer = cart.layers.get(mod_name)
-            if layer is None:
+        for cmap, w_k in zip(canon_layers_per_working, weights, strict=True):
+            entry = cmap.get(canon_name)
+            if entry is None:
                 continue
-            _validate_layer(layer)
+            _, layer = entry
             if ref_shape is None:
                 ref_shape = layer.shape
             elif layer.shape != ref_shape:
                 raise ValueError(
-                    f"Shape mismatch across cartridges for module {mod_name!r}: "
+                    f"Shape mismatch across cartridges for module {canon_name!r}: "
                     f"{layer.shape} vs {ref_shape}"
                 )
             if layer.row_scale is not None:
@@ -1068,16 +1535,30 @@ def compose_cartridges(
 
         if any_row_scale:
             c = torch.ones(d_out, dtype=torch.float64)
+            any_nonzero_ws = torch.zeros(d_out, dtype=torch.bool)
             for layer, w_k in contributors:
-                if layer.row_scale is not None and w_k != 0.0:
-                    s_k = layer.row_scale.detach().to(device="cpu", dtype=torch.float64)
+                if w_k == 0.0:
+                    continue
+                s_k = (
+                    layer.row_scale.detach().to(device="cpu", dtype=torch.float64)
+                    if layer.row_scale is not None
+                    else torch.ones(d_out, dtype=torch.float64)
+                )
+                if layer.row_scale is not None:
                     c = c + w_k * (s_k - 1.0)
-            if not bool((c > 1e-6).all().item()):
+                any_nonzero_ws |= (w_k * s_k).abs() > 1e-12
+
+            non_singular = c.abs() > _SINGULAR_ROW_SCALE_EPS
+            singular = (~non_singular) & any_nonzero_ws
+            if bool(singular.any().item()):
+                min_abs = float(c[singular].abs().min().item())
                 raise ValueError(
-                    f"Composed fixed-magnitude row_scale for {mod_name!r} is non-positive "
-                    f"(min={float(c.min().item()):.6g}); reduce negative weights or disable row_scale"
+                    f"Composed fixed-magnitude row_scale for {canon_name!r} is singular "
+                    f"(min |c|={min_abs:.6g} <= {_SINGULAR_ROW_SCALE_EPS:g}); adjust "
+                    "weights or pass base_weights to orthogonalize into an additive refit"
                 )
 
+            safe_c = torch.where(non_singular, c, torch.ones_like(c))
             B_parts: list[Tensor] = []
             A_parts: list[Tensor] = []
             for layer, w_k in contributors:
@@ -1088,7 +1569,9 @@ def compose_cartridges(
                     if layer.row_scale is not None
                     else torch.ones(d_out, dtype=torch.float64)
                 )
-                row_coeff = (w_k * s_k) / c
+                row_coeff = torch.where(
+                    non_singular, (w_k * s_k) / safe_c, torch.zeros_like(c)
+                )
                 B_k = layer.lora_B.detach().to(
                     device="cpu", dtype=torch.float64
                 ) * float(layer.scaling)
@@ -1119,8 +1602,8 @@ def compose_cartridges(
             A_stack = A_parts[0] if len(A_parts) == 1 else torch.cat(A_parts, dim=0)
             A_comp, B_comp = _qr_svd_factorize(B_stack, A_stack, max_rank=max_rank)
 
-        composed_layers[mod_name] = CartridgeLayer(
-            module_name=mod_name,
+        composed_layers[canon_name] = CartridgeLayer(
+            module_name=canon_name,
             lora_A=A_comp,
             lora_B=B_comp,
             scaling=1.0,
@@ -1179,12 +1662,44 @@ def _get_module_scaling(mod: nn.Module, adapter: str) -> float:
     return float(scaling_obj)
 
 
-_STANDALONE_ROW_SCALES: weakref.WeakKeyDictionary[nn.Module, dict[str, Tensor]] = (
+class _StandaloneRowScaleHook:
+    """Deepcopy-safe forward hook applying per-row output scaling on a target module."""
+
+    def __init__(self, scale_cpu: Tensor) -> None:
+        self.scale_cpu = scale_cpu
+        self._device_cache: dict[torch.device, Tensor] = {}
+
+    def __call__(
+        self,
+        hooked_mod: nn.Module,
+        _inputs: tuple[Any, ...],
+        output: Any,
+    ) -> Any:
+        if getattr(hooked_mod, "disable_adapters", False):
+            return output
+        if not isinstance(output, Tensor):
+            return output
+        s_dev = self._device_cache.get(output.device)
+        if s_dev is None:
+            s_dev = self.scale_cpu.to(device=output.device, dtype=torch.float32)
+            self._device_cache[output.device] = s_dev
+        base_layer = getattr(hooked_mod, "base_layer", hooked_mod)
+        bias = getattr(base_layer, "bias", None)
+        out_f32 = output.to(torch.float32)
+        if isinstance(bias, Tensor):
+            b_dev = bias.detach().to(device=output.device, dtype=torch.float32)
+            out_f32 = b_dev + (out_f32 - b_dev) * s_dev
+        else:
+            out_f32 = out_f32 * s_dev
+        return out_f32.to(output.dtype)
+
+
+_STANDALONE_ROW_SCALES: weakref.WeakKeyDictionary[nn.Module, Tensor] = (
     weakref.WeakKeyDictionary()
 )
-_STANDALONE_ROW_SCALE_HANDLES: weakref.WeakKeyDictionary[
-    nn.Module, dict[str, RemovableHandle]
-] = weakref.WeakKeyDictionary()
+_STANDALONE_ROW_SCALE_HANDLES: weakref.WeakKeyDictionary[nn.Module, RemovableHandle] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_lora_weight_pair(mod: nn.Module, adapter: str) -> tuple[Tensor, Tensor]:
@@ -1198,63 +1713,55 @@ def _get_lora_weight_pair(mod: nn.Module, adapter: str) -> tuple[Tensor, Tensor]
     )
 
 
-def _clear_standalone_row_scale(nn_model: nn.Module, module_name: str) -> None:
-    handles = _STANDALONE_ROW_SCALE_HANDLES.get(nn_model)
-    scales = _STANDALONE_ROW_SCALES.get(nn_model)
-    if handles is not None:
-        existing = handles.pop(module_name, None)
-        if existing is not None:
-            existing.remove()
-    if scales is not None:
-        scales.pop(module_name, None)
+def _clear_module_standalone_row_scale(mod: nn.Module) -> None:
+    existing = _STANDALONE_ROW_SCALE_HANDLES.pop(mod, None)
+    if existing is not None:
+        existing.remove()
+    _STANDALONE_ROW_SCALES.pop(mod, None)
+    # Also remove any copied _StandaloneRowScaleHook left behind after copy.deepcopy().
+    for hook_id, fn in list(mod._forward_hooks.items()):
+        if isinstance(fn, _StandaloneRowScaleHook):
+            del mod._forward_hooks[hook_id]
 
 
-def _attach_standalone_row_scale(
-    nn_model: nn.Module,
-    module_name: str,
-    mod: nn.Module,
-    scale: Tensor,
-) -> None:
-    _clear_standalone_row_scale(nn_model, module_name)
-    handles = _STANDALONE_ROW_SCALE_HANDLES.setdefault(nn_model, {})
-    scales = _STANDALONE_ROW_SCALES.setdefault(nn_model, {})
+def _get_module_standalone_row_scale(mod: nn.Module) -> Tensor | None:
+    cached = _STANDALONE_ROW_SCALES.get(mod)
+    if cached is not None:
+        return cached.detach().to(device="cpu", dtype=torch.float32, copy=True)
+    for fn in mod._forward_hooks.values():
+        if isinstance(fn, _StandaloneRowScaleHook):
+            return fn.scale_cpu.detach().to(
+                device="cpu", dtype=torch.float32, copy=True
+            )
+    return None
 
+
+def _attach_standalone_row_scale(mod: nn.Module, scale: Tensor) -> None:
+    _clear_module_standalone_row_scale(mod)
     scale_cpu = (
         scale.detach()
         .to(device="cpu", dtype=torch.float32, copy=True)
         .reshape(-1)
         .contiguous()
     )
-    scales[module_name] = scale_cpu
-    device_cache: dict[torch.device, Tensor] = {}
+    hook = _StandaloneRowScaleHook(scale_cpu)
+    _STANDALONE_ROW_SCALES[mod] = scale_cpu
+    _STANDALONE_ROW_SCALE_HANDLES[mod] = mod.register_forward_hook(hook)
 
-    def _row_scale_hook(
-        hooked_mod: nn.Module,
-        _inputs: tuple[Any, ...],
-        output: Any,
-    ) -> Any:
-        if getattr(hooked_mod, "disable_adapters", False):
-            return output
-        if not isinstance(output, Tensor):
-            return output
-        cached = scales.get(module_name)
-        if cached is None:
-            return output
-        s_dev = device_cache.get(output.device)
-        if s_dev is None:
-            s_dev = cached.to(device=output.device, dtype=torch.float32)
-            device_cache[output.device] = s_dev
-        base_layer = getattr(hooked_mod, "base_layer", hooked_mod)
-        bias = getattr(base_layer, "bias", None)
-        out_f32 = output.to(torch.float32)
-        if isinstance(bias, Tensor):
-            b_dev = bias.detach().to(device=output.device, dtype=torch.float32)
-            out_f32 = b_dev + (out_f32 - b_dev) * s_dev
-        else:
-            out_f32 = out_f32 * s_dev
-        return out_f32.to(output.dtype)
 
-    handles[module_name] = mod.register_forward_hook(_row_scale_hook)
+def clear_cartridge_row_scales(model: Any) -> None:
+    """Remove all cartridge-managed row-scale hooks from a PEFT model or Heathen ``Model``."""
+    nn_model, wrapper = _resolve_model_parts(model)
+    if wrapper is not None:
+        if hasattr(wrapper, "clear_row_scales"):
+            wrapper.clear_row_scales()
+        elif hasattr(wrapper, "set_row_scale") and hasattr(
+            wrapper, "get_active_row_scales"
+        ):
+            for mod_name in list(wrapper.get_active_row_scales()):
+                wrapper.set_row_scale(mod_name, None)
+    for mod in nn_model.modules():
+        _clear_module_standalone_row_scale(mod)
 
 
 @torch.no_grad()
@@ -1265,7 +1772,12 @@ def extract_cartridge_from_model(
     description: str = "",
     include_row_scales: bool = True,
 ) -> TraitCartridge:
-    """Extract a ``TraitCartridge`` from a PEFT-wrapped LoRA model or Heathen ``Model``."""
+    """Extract a ``TraitCartridge`` from a PEFT-wrapped LoRA model or Heathen ``Model``.
+
+    Emits canonical module names (stripping PEFT ``base_model.model.`` prefixes)
+    so extracted cartridges interoperate seamlessly with ``capability_bases``,
+    ``base_weights``, ``orthogonalize_cartridges``, and ``apply_cartridge_to_model``.
+    """
     if not isinstance(name, str) or not name:
         raise ValueError("Cartridge name must be a non-empty string")
 
@@ -1280,36 +1792,41 @@ def extract_cartridge_from_model(
             getattr(cfg, "_name_or_path", "") or getattr(cfg, "name_or_path", "") or ""
         )
 
-    active_scales: dict[str, Tensor] = {}
-    if include_row_scales:
-        if wrapper is not None and hasattr(wrapper, "get_active_row_scales"):
-            active_scales = wrapper.get_active_row_scales()
-        else:
-            raw_scales = _STANDALONE_ROW_SCALES.get(nn_model)
-            if raw_scales is not None:
-                active_scales = {
-                    k: v.detach().to(device="cpu", dtype=torch.float32, copy=True)
-                    for k, v in raw_scales.items()
-                }
+    wrapper_scales: dict[str, Tensor] = {}
+    wrapper_scales_canon: dict[str, Tensor] = {}
+    if (
+        include_row_scales
+        and wrapper is not None
+        and hasattr(wrapper, "get_active_row_scales")
+    ):
+        wrapper_scales = wrapper.get_active_row_scales()
+        for k, v in wrapper_scales.items():
+            wrapper_scales_canon[_canonical_module_name(k)] = v
 
     layers: dict[str, CartridgeLayer] = {}
     for module_name, mod in nn_model.named_modules():
         adapter = _resolve_active_adapter(mod)
         if adapter is None:
             continue
+        canonical_name = _canonical_module_name(module_name)
         raw_A, raw_B = _get_lora_weight_pair(mod, adapter)
         lora_A = raw_A.detach().to(device="cpu", dtype=torch.float32, copy=True)
         lora_B = raw_B.detach().to(device="cpu", dtype=torch.float32, copy=True)
         scaling = _get_module_scaling(mod, adapter)
 
-        rs = active_scales.get(module_name)
-        if rs is None:
-            stripped = module_name.removeprefix("base_model.model.")
-            rs = active_scales.get(stripped)
-        if rs is not None:
-            rs = (
-                rs.detach().to(device="cpu", dtype=torch.float32, copy=True).reshape(-1)
-            )
+        rs: Tensor | None = None
+        if include_row_scales:
+            rs = wrapper_scales.get(module_name)
+            if rs is None:
+                rs = wrapper_scales_canon.get(canonical_name)
+            if rs is None:
+                rs = _get_module_standalone_row_scale(mod)
+            if rs is not None:
+                rs = (
+                    rs.detach()
+                    .to(device="cpu", dtype=torch.float32, copy=True)
+                    .reshape(-1)
+                )
 
         has_nonzero_lora = bool(lora_A.any().item() and lora_B.any().item()) and (
             scaling != 0.0
@@ -1320,15 +1837,20 @@ def extract_cartridge_from_model(
         if not has_nonzero_lora and not has_nontrivial_scale:
             continue
 
+        if canonical_name in layers:
+            raise ValueError(
+                f"Duplicate canonical PEFT module name {canonical_name!r} in model"
+            )
+
         layer = CartridgeLayer(
-            module_name=module_name,
+            module_name=canonical_name,
             lora_A=lora_A.contiguous(),
             lora_B=lora_B.contiguous(),
             scaling=scaling,
             row_scale=rs.contiguous() if rs is not None else None,
         )
         _validate_layer(layer)
-        layers[module_name] = layer
+        layers[canonical_name] = layer
 
     return TraitCartridge(
         name=name,
@@ -1345,12 +1867,31 @@ def apply_cartridge_to_model(
     cartridge: TraitCartridge,
     *,
     strength: float = 1.0,
-) -> None:
+    replace: bool = True,
+    allow_truncation: bool = False,
+) -> dict[str, float]:
     """Apply a ``TraitCartridge`` onto a PEFT-wrapped LoRA model or Heathen ``Model``.
 
-    Validates all target modules, shapes, and strength-scaled row scales before
-    mutating any model state. Uses exact closed-form fixed-magnitude scaling
-    when ``row_scale`` is present so ``W_eff = W + strength * Delta_eff``.
+    Validates all target modules, shapes, ranks, and strength-scaled row scales
+    before mutating any model state. Uses exact closed-form fixed-magnitude
+    scaling when ``row_scale`` is present so ``W_eff = W + strength * Delta_eff``.
+
+    Args:
+        model: PEFT-wrapped ``nn.Module`` or Heathen ``Model`` wrapper.
+        cartridge: Cartridge to apply.
+        strength: Global scaling multiplier applied to effective deltas.
+        replace: When ``True`` (default), zero out LoRA adapters and clear row
+            scales on all other targetable PEFT modules not present in
+            ``cartridge`` so stale edits never remain active.
+        allow_truncation: When ``False`` (default), raise ``ValueError`` if any
+            cartridge layer rank exceeds the model's PEFT adapter rank. When
+            ``True``, SVD-compress excess rank, log a warning, and report
+            per-module relative Frobenius truncation errors.
+
+    Returns:
+        Mapping of canonical module name to relative Frobenius truncation error
+        for layers that were rank-truncated (empty dict when no truncation
+        occurred).
     """
     if isinstance(strength, bool) or not math.isfinite(float(strength)):
         raise ValueError(f"strength must be finite, got {strength!r}")
@@ -1358,26 +1899,53 @@ def apply_cartridge_to_model(
 
     nn_model, wrapper = _resolve_model_parts(model)
     named_modules = dict(nn_model.named_modules())
-    stripped_lookup: dict[str, tuple[str, nn.Module]] = {}
+    canonical_lookup: dict[str, tuple[str, nn.Module]] = {}
     for full_name, mod in named_modules.items():
-        stripped_lookup.setdefault(
-            full_name.removeprefix("base_model.model."), (full_name, mod)
-        )
+        canon = _canonical_module_name(full_name)
+        prev = canonical_lookup.get(canon)
+        if prev is None or (
+            _resolve_active_adapter(prev[1]) is None
+            and _resolve_active_adapter(mod) is not None
+        ):
+            canonical_lookup[canon] = (full_name, mod)
 
     # Pass 1: validate every layer completely before mutating any weights or hooks.
     resolved_plan: list[
-        tuple[str, nn.Module, str, CartridgeLayer, float, Tensor | None, Tensor | None]
+        tuple[
+            str,
+            str,
+            nn.Module,
+            str,
+            CartridgeLayer,
+            float,
+            Tensor | None,
+            Tensor | None,
+        ]
     ] = []
+    seen_targets: dict[str, str] = {}
     for mod_name, layer in cartridge.layers.items():
         _validate_layer(layer)
-        if mod_name in named_modules:
+        canon = _canonical_module_name(mod_name)
+        if (
+            mod_name in named_modules
+            and _resolve_active_adapter(named_modules[mod_name]) is not None
+        ):
+            resolved_name = mod_name
+            mod = named_modules[mod_name]
+        elif canon in canonical_lookup:
+            resolved_name, mod = canonical_lookup[canon]
+        elif mod_name in named_modules:
             resolved_name = mod_name
             mod = named_modules[mod_name]
         else:
-            alt = stripped_lookup.get(mod_name.removeprefix("base_model.model."))
-            if alt is None:
-                raise KeyError(f"Cartridge module {mod_name!r} not found in model")
-            resolved_name, mod = alt
+            raise KeyError(f"Cartridge module {mod_name!r} not found in model")
+
+        if resolved_name in seen_targets:
+            raise ValueError(
+                f"Cartridge layers {seen_targets[resolved_name]!r} and {mod_name!r} "
+                f"both target model module {resolved_name!r}"
+            )
+        seen_targets[resolved_name] = mod_name
 
         adapter = _resolve_active_adapter(mod)
         if adapter is None:
@@ -1386,11 +1954,17 @@ def apply_cartridge_to_model(
                 "(lora_A / lora_B)"
             )
         lora_A_w, lora_B_w = _get_lora_weight_pair(mod, adapter)
+        r_cap = int(lora_A_w.shape[0])
         model_shape = (int(lora_B_w.shape[0]), int(lora_A_w.shape[1]))
         if model_shape != layer.shape:
             raise ValueError(
                 f"Shape mismatch for module {resolved_name!r}: model expects "
                 f"{model_shape}, cartridge has {layer.shape}"
+            )
+        if layer.rank > r_cap and not allow_truncation:
+            raise ValueError(
+                f"Cartridge rank {layer.rank} for module {canon!r} exceeds model "
+                f"PEFT adapter rank {r_cap}; pass allow_truncation=True to SVD-compress"
             )
         adapter_scaling = _get_module_scaling(mod, adapter)
         if adapter_scaling == 0.0:
@@ -1407,21 +1981,71 @@ def apply_cartridge_to_model(
                 row_factor = torch.zeros_like(s)
             else:
                 s_eff_f64 = 1.0 + t * (s - 1.0)
-                if not bool((s_eff_f64 > 1e-6).all().item()):
+                non_singular = s_eff_f64.abs() > _SINGULAR_ROW_SCALE_EPS
+                singular = (~non_singular) & ((t * s).abs() > 1e-12)
+                if bool(singular.any().item()):
+                    min_abs = float(s_eff_f64[singular].abs().min().item())
                     raise ValueError(
-                        f"Strength {t} produces non-positive fixed-magnitude row_scale "
-                        f"for {resolved_name!r} (min={float(s_eff_f64.min().item()):.6g})"
+                        f"Strength {t} produces singular fixed-magnitude row_scale "
+                        f"for {resolved_name!r} (min |s_eff|={min_abs:.6g} <= "
+                        f"{_SINGULAR_ROW_SCALE_EPS:g})"
                     )
+                safe_s_eff = torch.where(
+                    non_singular, s_eff_f64, torch.ones_like(s_eff_f64)
+                )
                 s_eff = s_eff_f64.to(torch.float32).contiguous()
-                row_factor = ((t * s) / s_eff_f64).to(torch.float64)
+                row_factor = torch.where(
+                    non_singular,
+                    (t * s) / safe_s_eff,
+                    torch.zeros_like(s_eff_f64),
+                ).to(torch.float64)
 
         resolved_plan.append(
-            (resolved_name, mod, adapter, layer, adapter_scaling, s_eff, row_factor)
+            (
+                resolved_name,
+                canon,
+                mod,
+                adapter,
+                layer,
+                adapter_scaling,
+                s_eff,
+                row_factor,
+            )
         )
 
-    # Pass 2: apply validated edits atomically per module.
+    # Pass 2: optionally reset untouched modules, then apply validated edits.
+    applied_resolved_names = {entry[0] for entry in resolved_plan}
+    applied_canon_names = {entry[1] for entry in resolved_plan}
+
+    if replace:
+        for full_name, mod in named_modules.items():
+            if full_name in applied_resolved_names:
+                continue
+            adapter = _resolve_active_adapter(mod)
+            if adapter is not None:
+                lora_A_w, lora_B_w = _get_lora_weight_pair(mod, adapter)
+                lora_A_w.zero_()
+                lora_B_w.zero_()
+                if wrapper is not None and hasattr(wrapper, "set_row_scale"):
+                    wrapper.set_row_scale(full_name, None)
+            _clear_module_standalone_row_scale(mod)
+
+        if (
+            wrapper is not None
+            and hasattr(wrapper, "get_active_row_scales")
+            and hasattr(wrapper, "set_row_scale")
+        ):
+            for active_key in list(wrapper.get_active_row_scales()):
+                if (
+                    active_key not in applied_resolved_names
+                    and _canonical_module_name(active_key) not in applied_canon_names
+                ):
+                    wrapper.set_row_scale(active_key, None)
+
+    truncation_errors: dict[str, float] = {}
     for (
         resolved_name,
+        canon_name,
         mod,
         adapter,
         layer,
@@ -1454,7 +2078,9 @@ def apply_cartridge_to_model(
                     B_scaled.to(device=lora_B_w.device, dtype=lora_B_w.dtype)
                 )
             else:
-                A_comp, B_comp = _qr_svd_factorize(B_scaled, A_f64, max_rank=r_cap)
+                A_comp, B_comp, rel_err = _qr_svd_factorize_with_error(
+                    B_scaled, A_f64, max_rank=r_cap
+                )
                 k = int(A_comp.shape[0])
                 lora_A_w[:k].copy_(
                     A_comp.to(device=lora_A_w.device, dtype=lora_A_w.dtype)
@@ -1462,8 +2088,18 @@ def apply_cartridge_to_model(
                 lora_B_w[:, :k].copy_(
                     B_comp.to(device=lora_B_w.device, dtype=lora_B_w.dtype)
                 )
+                truncation_errors[canon_name] = rel_err
+                logger.warning(
+                    "Truncated cartridge layer %r from rank %d to PEFT rank %d "
+                    "(relative Frobenius error %.6g)",
+                    canon_name,
+                    layer.rank,
+                    r_cap,
+                    rel_err,
+                )
 
         if wrapper is not None and hasattr(wrapper, "set_row_scale"):
+            _clear_module_standalone_row_scale(mod)
             if s_eff is not None:
                 base_layer = getattr(mod, "base_layer", None)
                 orig_norms: Tensor | None = None
@@ -1483,6 +2119,8 @@ def apply_cartridge_to_model(
                 wrapper.set_row_scale(resolved_name, None)
         else:
             if s_eff is not None:
-                _attach_standalone_row_scale(nn_model, resolved_name, mod, s_eff)
+                _attach_standalone_row_scale(mod, s_eff)
             else:
-                _clear_standalone_row_scale(nn_model, resolved_name)
+                _clear_module_standalone_row_scale(mod)
+
+    return truncation_errors

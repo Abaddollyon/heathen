@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026  Heathen contributors
 
+import copy
 import json
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from heathen.cartridges import (
     CartridgeLayer,
     TraitCartridge,
     apply_cartridge_to_model,
+    clear_cartridge_row_scales,
     compose_cartridges,
     extract_cartridge_from_model,
     measure_crosstalk,
@@ -321,6 +323,32 @@ class EffectiveDeltaAndSerializationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "format_version"):
                 TraitCartridge.load(ver_dir)
 
+    def test_save_cartridge_with_shared_storage_tensors(self) -> None:
+        shared_A = torch.randn(3, 16, dtype=torch.float32)
+        shared_B = torch.randn(12, 3, dtype=torch.float32)
+        shared_rs = torch.full((12,), 0.9, dtype=torch.float32)
+        cart = TraitCartridge(
+            name="shared_storage",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A, shared_A, shared_B, scaling=1.0, row_scale=shared_rs
+                ),
+                MOD_B: CartridgeLayer(
+                    MOD_B, shared_A, shared_B, scaling=0.5, row_scale=shared_rs
+                ),
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "shared"
+            cart.save(out_dir)
+            loaded = TraitCartridge.load(out_dir)
+            torch.testing.assert_close(loaded.layers[MOD_A].lora_A, shared_A)
+            torch.testing.assert_close(loaded.layers[MOD_B].lora_A, shared_A)
+            assert loaded.layers[MOD_A].row_scale is not None
+            assert loaded.layers[MOD_B].row_scale is not None
+            torch.testing.assert_close(loaded.layers[MOD_A].row_scale, shared_rs)
+            torch.testing.assert_close(loaded.layers[MOD_B].row_scale, shared_rs)
+
 
 class CrosstalkAndOrthogonalizationTests(unittest.TestCase):
     def test_measure_crosstalk_dense_free_matches_dense_oracle_and_no_sign_cancel(
@@ -479,11 +507,64 @@ class CrosstalkAndOrthogonalizationTests(unittest.TestCase):
         )
         self.assertEqual(measure_crosstalk(orth_dup)["max_off_diagonal"], 0.0)
 
-        # Rank truncation cap
-        orth_capped = orthogonalize_cartridges([c0, c1, c2], max_rank=2)
+        # Rank truncation cap: re-orthogonalizes after truncating so crosstalk stays < 1e-5!
+        with _RejectShapeAllocation((d_out, d_in)):
+            orth_capped = orthogonalize_cartridges([c0, c1, c2], max_rank=2)
         for cart in orth_capped:
             for layer in cart.layers.values():
                 self.assertLessEqual(layer.rank, 2)
+        capped_report = measure_crosstalk(orth_capped)
+        self.assertLess(capped_report["max_off_diagonal"], 1e-5)
+        self.assertLess(capped_report["max_layer_off_diagonal"], 1e-5)
+
+    def test_orthogonalize_max_rank_with_capability_bases_and_canonical_names(
+        self,
+    ) -> None:
+        gen = torch.Generator().manual_seed(57)
+        d_out, d_in = 36, 44
+        X_cap = torch.randn(6, d_in, generator=gen, dtype=torch.float32)
+
+        # Mix PEFT-prefixed and canonical layer names across cartridges and capability_bases.
+        c0 = TraitCartridge(
+            name="prefixed",
+            layers={
+                f"base_model.model.{MOD_A}": _make_layer(
+                    f"base_model.model.{MOD_A}", d_out, d_in, rank=5, seed=58
+                )
+            },
+        )
+        c1 = TraitCartridge(
+            name="canonical",
+            layers={MOD_A: _make_layer(MOD_A, d_out, d_in, rank=5, seed=59)},
+        )
+        c2 = TraitCartridge(
+            name="third",
+            layers={MOD_A: _make_layer(MOD_A, d_out, d_in, rank=5, seed=60)},
+        )
+
+        # Crosstalk matches prefixed and canonical modules together.
+        pre = measure_crosstalk([c0, c1, c2])
+        self.assertEqual(pre["shared_modules"], [MOD_A])
+        self.assertGreater(pre["max_off_diagonal"], 0.0)
+
+        with _RejectShapeAllocation((d_out, d_in)):
+            orth = orthogonalize_cartridges(
+                [c0, c1, c2],
+                capability_bases={MOD_A: X_cap.T},
+                max_rank=2,
+            )
+        for cart in orth:
+            for layer in cart.layers.values():
+                self.assertLessEqual(layer.rank, 2)
+            res = cart.effective_delta(MOD_A) @ X_cap.T
+            torch.testing.assert_close(res, torch.zeros_like(res), rtol=0, atol=1e-5)
+        post = measure_crosstalk(orth)
+        self.assertLess(post["max_off_diagonal"], 1e-5)
+        self.assertLess(post["max_layer_off_diagonal"], 1e-5)
+        self.assertEqual(
+            orth[0].metadata["capability_projected_modules"],
+            [f"base_model.model.{MOD_A}"],
+        )
 
     def test_capability_nullspace_preservation_tensor_and_capability_basis(
         self,
@@ -613,27 +694,74 @@ class FixedMagnitudeCompositionTests(unittest.TestCase):
         )
         torch.testing.assert_close(d_cart_raw, d_soup_raw, rtol=1e-5, atol=1e-5)
 
-        # 3. Orthogonalizing fixed-magnitude cartridges keeps row_scale and kills crosstalk
-        orth_fm = orthogonalize_cartridges([c0, c1])
-        self.assertIsNotNone(orth_fm[0].layers[MOD_A].row_scale)
-        self.assertIsNotNone(orth_fm[1].layers[MOD_A].row_scale)
+        # 3. Non-unit row_scale orthogonalization & crosstalk require base_weights
+        # (never silently ignore (s - 1) W!).
+        with self.assertRaisesRegex(ValueError, "base_weights"):
+            orthogonalize_cartridges([c0, c1])
+        with self.assertRaisesRegex(ValueError, "base_weights"):
+            measure_crosstalk([c0, c1])
+
+        # Opt-in allow_factor_only=True succeeds for factor-only inspection.
+        fac_report = measure_crosstalk([c0, c1], allow_factor_only=True)
+        self.assertEqual(fac_report["shared_modules"], [MOD_A])
+
+        # Exact crosstalk with base_weights matches dense oracle on (s - 1) W + s D.
+        exact_pre = measure_crosstalk([c0, c1], base_weights={MOD_A: W})
+        d0_true = c0.effective_delta(MOD_A, base_weight=W)
+        d1_true = c1.effective_delta(MOD_A, base_weight=W)
+        expected_cos = abs((d0_true * d1_true).sum().item()) / (
+            d0_true.norm().item() * d1_true.norm().item()
+        )
+        self.assertAlmostEqual(exact_pre["max_off_diagonal"], expected_cos, places=5)
+
+        # Orthogonalizing with base_weights emits exact additive refits (row_scale=None)
+        # with true effective-delta crosstalk < 1e-5 and exact priority preservation!
+        orth_fm = orthogonalize_cartridges([c0, c1], base_weights={MOD_A: W})
+        self.assertIsNone(orth_fm[0].layers[MOD_A].row_scale)
+        self.assertIsNone(orth_fm[1].layers[MOD_A].row_scale)
+        torch.testing.assert_close(
+            orth_fm[0].effective_delta(MOD_A), d0_true, rtol=1e-5, atol=1e-5
+        )
         self.assertLess(measure_crosstalk(orth_fm)["max_off_diagonal"], 1e-5)
 
-        # 4. Composing with orthogonalize=True + capability_bases + max_rank
+        # With capability_bases AND max_rank on fixed-magnitude cartridges, true
+        # effective deltas (W_edited - W) satisfy BOTH null-space and zero crosstalk!
         X_cap = torch.randn(6, d_in, generator=gen)
+        orth_fm_cap = orthogonalize_cartridges(
+            [c0, c1],
+            capability_bases={MOD_A: X_cap.T},
+            base_weights={f"{MOD_A}.weight": W},
+            max_rank=3,
+        )
+        self.assertLess(measure_crosstalk(orth_fm_cap)["max_off_diagonal"], 1e-5)
+        for cart in orth_fm_cap:
+            self.assertIsNone(cart.layers[MOD_A].row_scale)
+            self.assertLessEqual(cart.layers[MOD_A].rank, 3)
+            res = cart.effective_delta(MOD_A) @ X_cap.T
+            torch.testing.assert_close(res, torch.zeros_like(res), rtol=0, atol=1e-5)
+
+        # 4. Composing with orthogonalize=True + capability_bases + base_weights + max_rank
+        with self.assertRaisesRegex(ValueError, "base_weights"):
+            compose_cartridges(
+                [(c0, 0.5), (c1, 0.5)],
+                orthogonalize=True,
+                capability_bases={MOD_A: X_cap.T},
+                max_rank=3,
+            )
         composed_orth = compose_cartridges(
             [(c0, 0.5), (c1, 0.5)],
             orthogonalize=True,
             capability_bases={MOD_A: X_cap.T},
+            base_weights={MOD_A: W},
             max_rank=3,
             name="safe_mix",
         )
         self.assertEqual(composed_orth.name, "safe_mix")
         self.assertLessEqual(composed_orth.layers[MOD_A].rank, 3)
-        res = composed_orth.layers[MOD_A].lora_A @ X_cap.T
+        res = composed_orth.effective_delta(MOD_A) @ X_cap.T
         torch.testing.assert_close(res, torch.zeros_like(res), rtol=0, atol=1e-5)
 
-    def test_compose_validation_errors(self) -> None:
+    def test_compose_validation_errors_and_negative_c_and_zero_row_scale(self) -> None:
         c_a = TraitCartridge(
             name="a",
             model_id="model-a",
@@ -653,20 +781,86 @@ class FixedMagnitudeCompositionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compose_cartridges([(c_a, 1.0)], max_rank=0)
 
-        # Extreme negative weight driving fixed-magnitude row_scale <= 0 raises ValueError
+        gen = torch.Generator().manual_seed(67)
+        W = torch.randn(8, 10, generator=gen)
         c_fm = TraitCartridge(
             name="fm_extreme",
             layers={
                 MOD_A: CartridgeLayer(
                     MOD_A,
-                    torch.randn(2, 10),
-                    torch.randn(8, 2),
+                    torch.randn(2, 10, generator=gen),
+                    torch.randn(8, 2, generator=gen),
                     row_scale=torch.full((8,), 1.5),
                 )
             },
         )
-        with self.assertRaisesRegex(ValueError, "non-positive"):
-            compose_cartridges([(c_fm, -3.0)], orthogonalize=False)
+        # Negative non-singular c = 1 + (-3.0)*(1.5 - 1.0) = -0.5 is exact!
+        comp_neg = compose_cartridges([(c_fm, -3.0)], orthogonalize=False)
+        assert comp_neg.layers[MOD_A].row_scale is not None
+        torch.testing.assert_close(
+            comp_neg.layers[MOD_A].row_scale, torch.full((8,), -0.5)
+        )
+        torch.testing.assert_close(
+            comp_neg.effective_delta(MOD_A, base_weight=W),
+            -3.0 * c_fm.effective_delta(MOD_A, base_weight=W),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "neg_c"
+            comp_neg.save(p)
+            reloaded_neg = TraitCartridge.load(p)
+            torch.testing.assert_close(
+                reloaded_neg.effective_delta(MOD_A, base_weight=W),
+                -3.0 * c_fm.effective_delta(MOD_A, base_weight=W),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+        # Valid s=0 row_scale works both alone (c=0, w*s=0) and combined (negative c).
+        c_zero_s = TraitCartridge(
+            name="zero_s",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A,
+                    torch.randn(2, 10, generator=gen),
+                    torch.randn(8, 2, generator=gen),
+                    row_scale=torch.zeros(8),
+                )
+            },
+        )
+        c_half_s = TraitCartridge(
+            name="half_s",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A,
+                    torch.randn(2, 10, generator=gen),
+                    torch.randn(8, 2, generator=gen),
+                    row_scale=torch.full((8,), 0.5),
+                )
+            },
+        )
+        comp_s0_alone = compose_cartridges([(c_zero_s, 1.0)], orthogonalize=False)
+        torch.testing.assert_close(
+            comp_s0_alone.effective_delta(MOD_A, base_weight=W),
+            -W,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        comp_s0_mix = compose_cartridges(
+            [(c_zero_s, 1.0), (c_half_s, 1.0)], orthogonalize=False
+        )
+        torch.testing.assert_close(
+            comp_s0_mix.effective_delta(MOD_A, base_weight=W),
+            c_zero_s.effective_delta(MOD_A, base_weight=W)
+            + c_half_s.effective_delta(MOD_A, base_weight=W),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Singular c = 1 + (-2.0)*(1.5 - 1.0) = 0.0 with non-zero w*s raises ValueError!
+        with self.assertRaisesRegex(ValueError, "singular"):
+            compose_cartridges([(c_fm, -2.0)], orthogonalize=False)
 
 
 class PeftExtractApplyTests(unittest.TestCase):
@@ -729,26 +923,24 @@ class PeftExtractApplyTests(unittest.TestCase):
         extracted = extract_cartridge_from_model(
             peft_model, name="extracted", include_row_scales=True
         )
-        self.assertEqual(
-            set(extracted.layers.keys()),
-            {"base_model.model.proj_a", "base_model.model.proj_b"},
-        )
+        # Canonical module names (base_model.model. stripped)
+        self.assertEqual(set(extracted.layers.keys()), {"proj_a", "proj_b"})
         torch.testing.assert_close(
-            extracted.effective_delta("base_model.model.proj_a", base_weight=w_a),
+            extracted.effective_delta("proj_a", base_weight=w_a),
             delta_a,
             rtol=1e-5,
             atol=1e-5,
         )
         torch.testing.assert_close(
-            extracted.effective_delta("base_model.model.proj_b"),
+            extracted.effective_delta("proj_b"),
             delta_b,
             rtol=1e-5,
             atol=1e-5,
         )
         assert layer_a.row_scale is not None
-        assert extracted.layers["base_model.model.proj_a"].row_scale is not None
+        assert extracted.layers["proj_a"].row_scale is not None
         torch.testing.assert_close(
-            extracted.layers["base_model.model.proj_a"].row_scale,
+            extracted.layers["proj_a"].row_scale,
             layer_a.row_scale,
             rtol=1e-5,
             atol=1e-5,
@@ -758,13 +950,13 @@ class PeftExtractApplyTests(unittest.TestCase):
         extracted_no_rs = extract_cartridge_from_model(
             peft_model, name="no_rs", include_row_scales=False
         )
-        self.assertIsNone(extracted_no_rs.layers["base_model.model.proj_a"].row_scale)
+        self.assertIsNone(extracted_no_rs.layers["proj_a"].row_scale)
 
     def test_apply_rank_compression_wrapper_and_fail_fast_validation(self) -> None:
         peft_model, w_a, b_a, w_b = self._build_peft_net(rank=2, lora_alpha=4)
         wrapper = _FakeHeathenModelWrapper(peft_model, model_id="org/tiny")
 
-        # Cartridge with rank 5 > model PEFT rank 2 triggers SVD compression cleanly.
+        # Cartridge with rank 5 > model PEFT rank 2 raises ValueError by default!
         layer_a = _make_layer(
             "base_model.model.proj_a",
             16,
@@ -777,15 +969,40 @@ class PeftExtractApplyTests(unittest.TestCase):
         cart_hi = TraitCartridge(
             name="high_rank", layers={"base_model.model.proj_a": layer_a}
         )
-        apply_cartridge_to_model(wrapper, cart_hi, strength=1.0)
+        proj_a_mod = dict(peft_model.named_modules())["base_model.model.proj_a"]
+        init_A = proj_a_mod.lora_A["default"].weight.detach().clone()
+        init_B = proj_a_mod.lora_B["default"].weight.detach().clone()
+        with self.assertRaisesRegex(ValueError, "allow_truncation"):
+            apply_cartridge_to_model(wrapper, cart_hi, strength=1.0)
+        torch.testing.assert_close(proj_a_mod.lora_A["default"].weight, init_A)
+        torch.testing.assert_close(proj_a_mod.lora_B["default"].weight, init_B)
+
+        # With allow_truncation=True, logs warning and returns exact relative Frobenius error.
+        with self.assertLogs("heathen.cartridges", level="WARNING") as cm:
+            trunc_errors = apply_cartridge_to_model(
+                wrapper, cart_hi, strength=1.0, allow_truncation=True
+            )
+        self.assertIn("proj_a", trunc_errors)
+        self.assertGreater(trunc_errors["proj_a"], 0.0)
+        self.assertLess(trunc_errors["proj_a"], 1.0)
+        self.assertTrue(any("Truncated cartridge layer" in msg for msg in cm.output))
+
+        # Verify returned truncation error matches dense SVD oracle.
+        adapter_scaling = float(proj_a_mod.scaling["default"])
+        full_scaled = (
+            layer_a.scaling * (layer_a.lora_B.double() @ layer_a.lora_A.double())
+        ) / adapter_scaling
+        s_vals = LA.svdvals(full_scaled)
+        expected_err = (s_vals[2:].square().sum() / s_vals.square().sum()).sqrt().item()
+        self.assertAlmostEqual(trunc_errors["proj_a"], expected_err, places=5)
+
         extracted = extract_cartridge_from_model(wrapper, name="re_extracted")
         self.assertEqual(extracted.model_id, "org/tiny")
-        self.assertIn("base_model.model.proj_a", extracted.layers)
-        self.assertIsNotNone(extracted.layers["base_model.model.proj_a"].row_scale)
+        self.assertIn("proj_a", extracted.layers)
+        self.assertIsNotNone(extracted.layers["proj_a"].row_scale)
 
         # Snapshot current proj_a adapter weights, then apply an invalid cartridge
         # whose second layer doesn't exist -> must fail fast with ZERO mutation!
-        proj_a_mod = dict(peft_model.named_modules())["base_model.model.proj_a"]
         before_A = proj_a_mod.lora_A["default"].weight.detach().clone()
         before_B = proj_a_mod.lora_B["default"].weight.detach().clone()
 
@@ -806,6 +1023,160 @@ class PeftExtractApplyTests(unittest.TestCase):
         torch.testing.assert_close(proj_a_mod.lora_A["default"].weight, before_A)
         torch.testing.assert_close(proj_a_mod.lora_B["default"].weight, before_B)
         del b_a, w_b
+
+    def test_apply_replace_clears_stale_edits_and_respects_replace_false(self) -> None:
+        x = torch.randn(4, 20)
+        for use_wrapper in (False, True):
+            with self.subTest(use_wrapper=use_wrapper):
+                peft_model, w_a, b_a, w_b = self._build_peft_net(rank=4, lora_alpha=8)
+                target: object = (
+                    _FakeHeathenModelWrapper(peft_model) if use_wrapper else peft_model
+                )
+                l_a = _make_layer(
+                    "proj_a", 16, 20, rank=2, scaling=1.0, seed=91, base_weight=w_a
+                )
+                l_b = _make_layer(
+                    "proj_b", 12, 16, rank=2, scaling=1.0, seed=92, base_weight=w_b
+                )
+                cart_ab = TraitCartridge(
+                    name="ab", layers={"proj_a": l_a, "proj_b": l_b}
+                )
+                cart_a = TraitCartridge(name="a_only", layers={"proj_a": l_a})
+
+                # Apply {a, b}, then apply {a} with default replace=True -> b must be completely cleared!
+                apply_cartridge_to_model(target, cart_ab, strength=1.0)
+                apply_cartridge_to_model(target, cart_a, strength=1.0)
+
+                proj_b_mod = dict(peft_model.named_modules())["base_model.model.proj_b"]
+                torch.testing.assert_close(
+                    proj_b_mod.lora_A["default"].weight,
+                    torch.zeros_like(proj_b_mod.lora_A["default"].weight),
+                )
+                torch.testing.assert_close(
+                    proj_b_mod.lora_B["default"].weight,
+                    torch.zeros_like(proj_b_mod.lora_B["default"].weight),
+                )
+                self.assertEqual(len(proj_b_mod._forward_hooks), 0)
+                extracted = extract_cartridge_from_model(target, name="after_replace")
+                self.assertEqual(set(extracted.layers.keys()), {"proj_a"})
+
+                delta_a = cart_a.effective_delta("proj_a", base_weight=w_a)
+                with torch.no_grad():
+                    expected_y = (x @ (w_a + delta_a).T + b_a) @ w_b.T
+                    torch.testing.assert_close(
+                        peft_model(x), expected_y, rtol=1e-5, atol=1e-5
+                    )
+
+                # With replace=False, untouched proj_b stays active!
+                apply_cartridge_to_model(target, cart_ab, strength=1.0)
+                l_a2 = _make_layer(
+                    "proj_a", 16, 20, rank=2, scaling=0.8, seed=93, base_weight=w_a
+                )
+                cart_a2 = TraitCartridge(name="a2", layers={"proj_a": l_a2})
+                apply_cartridge_to_model(target, cart_a2, strength=1.0, replace=False)
+                extracted_keep = extract_cartridge_from_model(target, name="keep_b")
+                self.assertEqual(
+                    set(extracted_keep.layers.keys()), {"proj_a", "proj_b"}
+                )
+                self.assertEqual(len(proj_b_mod._forward_hooks), 1)
+
+    def test_standalone_hook_keying_inner_model_deepcopy_negative_c_and_clear(
+        self,
+    ) -> None:
+        peft_model, w_a, b_a, w_b = self._build_peft_net(rank=4, lora_alpha=8)
+        x = torch.randn(5, 20)
+
+        l_a1 = _make_layer(
+            "proj_a", 16, 20, rank=2, scaling=1.0, seed=101, base_weight=w_a
+        )
+        l_a2 = _make_layer(
+            "proj_a", 16, 20, rank=2, scaling=0.7, seed=102, base_weight=w_a
+        )
+        cart1 = TraitCartridge(name="c1", layers={"proj_a": l_a1})
+        cart2 = TraitCartridge(name="c2", layers={"proj_a": l_a2})
+
+        proj_a_mod = dict(peft_model.named_modules())["base_model.model.proj_a"]
+
+        # 1. Apply via outer peft_model, then apply via inner peft_model.base_model.model:
+        # hooks must replace cleanly (never stack!) and extract must see active row_scale.
+        apply_cartridge_to_model(peft_model, cart1, strength=1.0)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 1)
+        apply_cartridge_to_model(peft_model.base_model.model, cart2, strength=1.0)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 1)
+
+        delta_a2 = cart2.effective_delta("proj_a", base_weight=w_a)
+        with torch.no_grad():
+            expected_y2 = (x @ (w_a + delta_a2).T + b_a) @ w_b.T
+            torch.testing.assert_close(peft_model(x), expected_y2, rtol=1e-5, atol=1e-5)
+
+        ext_inner = extract_cartridge_from_model(
+            peft_model.base_model.model, name="inner"
+        )
+        assert l_a2.row_scale is not None
+        assert ext_inner.layers["proj_a"].row_scale is not None
+        torch.testing.assert_close(
+            ext_inner.layers["proj_a"].row_scale, l_a2.row_scale, rtol=1e-5, atol=1e-5
+        )
+
+        # 2. copy.deepcopy(peft_model) keeps parity, never stacks hooks on re-apply,
+        # and clear_cartridge_row_scales removes hooks cleanly without touching original.
+        peft_copy = copy.deepcopy(peft_model)
+        copy_proj_a = dict(peft_copy.named_modules())["base_model.model.proj_a"]
+        with torch.no_grad():
+            torch.testing.assert_close(peft_copy(x), expected_y2, rtol=1e-5, atol=1e-5)
+        ext_copy = extract_cartridge_from_model(peft_copy, name="from_copy")
+        assert ext_copy.layers["proj_a"].row_scale is not None
+        torch.testing.assert_close(
+            ext_copy.layers["proj_a"].row_scale, l_a2.row_scale, rtol=1e-5, atol=1e-5
+        )
+
+        apply_cartridge_to_model(peft_copy, cart1, strength=1.0)
+        self.assertEqual(len(copy_proj_a._forward_hooks), 1)
+        delta_a1 = cart1.effective_delta("proj_a", base_weight=w_a)
+        with torch.no_grad():
+            expected_y1 = (x @ (w_a + delta_a1).T + b_a) @ w_b.T
+            torch.testing.assert_close(peft_copy(x), expected_y1, rtol=1e-5, atol=1e-5)
+            # Original model untouched!
+            torch.testing.assert_close(peft_model(x), expected_y2, rtol=1e-5, atol=1e-5)
+
+        clear_cartridge_row_scales(peft_copy)
+        self.assertEqual(len(copy_proj_a._forward_hooks), 0)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 1)
+        clear_cartridge_row_scales(peft_model)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 0)
+
+        # 3. Negative non-singular s_eff and singular s_eff in apply_cartridge_to_model.
+        cart_rs = TraitCartridge(
+            name="rs15",
+            layers={
+                "proj_a": CartridgeLayer(
+                    "proj_a",
+                    l_a1.lora_A,
+                    l_a1.lora_B,
+                    scaling=1.0,
+                    row_scale=torch.full((16,), 1.5),
+                )
+            },
+        )
+        # strength=-3.0 -> s_eff = -0.5 (valid, exact!)
+        apply_cartridge_to_model(peft_model, cart_rs, strength=-3.0)
+        delta_rs = cart_rs.effective_delta("proj_a", base_weight=w_a)
+        with torch.no_grad():
+            expected_neg = (x @ (w_a - 3.0 * delta_rs).T + b_a) @ w_b.T
+            torch.testing.assert_close(
+                peft_model(x), expected_neg, rtol=1e-5, atol=1e-5
+            )
+        # strength=-2.0 -> s_eff = 0.0 while t*s = -3.0 (singular -> raises ValueError!)
+        with self.assertRaisesRegex(ValueError, "singular"):
+            apply_cartridge_to_model(peft_model, cart_rs, strength=-2.0)
+
+        # Wrapper clear_cartridge_row_scales removes wrapper hooks too.
+        wrapper = _FakeHeathenModelWrapper(peft_model)
+        apply_cartridge_to_model(wrapper, cart1, strength=1.0)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 1)
+        clear_cartridge_row_scales(wrapper)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 0)
+        self.assertEqual(wrapper.get_active_row_scales(), {})
 
 
 if __name__ == "__main__":

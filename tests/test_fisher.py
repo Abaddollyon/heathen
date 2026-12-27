@@ -2,6 +2,7 @@
 # Copyright (C) 2026  Heathen contributors
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -256,31 +257,139 @@ class CurvatureWeightedDeltaTests(unittest.TestCase):
         eigs = torch.tensor([12.0, 4.0, 1.5, 0.3], dtype=torch.float64)
         g_diag = torch.rand(d_out, generator=gen, dtype=torch.float64) + 0.1
         lam = 0.05
+        delta = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
 
-        curv = ModuleCurvature(
+        # Case 1: exact rank-k covariance (residual tail rho == 0).
+        exact_diag = ((Q * eigs) @ Q.T).diagonal().to(torch.float32)
+        curv_exact = ModuleCurvature(
             module_name="m",
-            input_diag=torch.ones(d_in, dtype=torch.float32),
+            input_diag=exact_diag,
             output_diag=g_diag.to(torch.float32),
             n_samples=20,
             damping=lam,
             mode="activation_kfac",
             input_factors=(Q.to(torch.float32), eigs.to(torch.float32)),
         )
-        delta = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
-
         with _RejectShapeAllocation((d_in, d_in)):
-            actual = curvature_weighted_delta(
-                delta, curv, strength=1.0, use_input_factors=True
+            actual_exact = curvature_weighted_delta(
+                delta, curv_exact, strength=1.0, use_input_factors=True
             )
-
-        # Dense oracle: (G + lam I)^(-1/2) @ delta @ (lam I + Q diag(eigs) Q^T)^(-1/2)
-        A_dense = lam * torch.eye(d_in, dtype=torch.float64) + (Q * eigs) @ Q.T
-        eigvals, eigvecs = torch.linalg.eigh(A_dense)
+        A_exact = lam * torch.eye(d_in, dtype=torch.float64) + (Q * eigs) @ Q.T
+        eigvals, eigvecs = torch.linalg.eigh(A_exact)
         A_inv_sqrt = (eigvecs * eigvals.pow(-0.5)) @ eigvecs.T
-        expected = (
+        expected_exact = (
             (g_diag + lam).pow(-0.5).unsqueeze(1) * delta.double() @ A_inv_sqrt
         ).to(torch.float32)
-        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(actual_exact, expected_exact, rtol=1e-5, atol=1e-5)
+
+        # Case 2: full-rank covariance with positive residual complement curvature rho > 0.
+        extra_diag = exact_diag + 0.6
+        rho = float(
+            (extra_diag.double().sum() - eigs.sum()).clamp_min(0.0).item()
+        ) / float(d_in - k)
+        curv_tail = ModuleCurvature(
+            module_name="m",
+            input_diag=extra_diag,
+            output_diag=g_diag.to(torch.float32),
+            n_samples=20,
+            damping=lam,
+            mode="activation_kfac",
+            input_factors=(Q.to(torch.float32), eigs.to(torch.float32)),
+        )
+        with _RejectShapeAllocation((d_in, d_in)):
+            actual_tail = curvature_weighted_delta(
+                delta, curv_tail, strength=1.0, use_input_factors=True
+            )
+        eye = torch.eye(d_in, dtype=torch.float64)
+        proj_q = Q @ Q.T
+        A_tail = lam * eye + rho * (eye - proj_q) + (Q * eigs) @ Q.T
+        eigvals_t, eigvecs_t = torch.linalg.eigh(A_tail)
+        A_tail_inv_sqrt = (eigvecs_t * eigvals_t.pow(-0.5)) @ eigvecs_t.T
+        expected_tail = (
+            (g_diag + lam).pow(-0.5).unsqueeze(1) * delta.double() @ A_tail_inv_sqrt
+        ).to(torch.float32)
+        torch.testing.assert_close(actual_tail, expected_tail, rtol=1e-5, atol=1e-5)
+
+    def test_low_rank_input_factors_opus_tail_floor_counterexample(self) -> None:
+        # Opus counterexample: A = diag(10, 9, 8, 7), k=1, damping=1e-4.
+        # Complement scales must be ~(rho + lam)^(-1/2) ≈ 0.3535 (in [0.33, 0.38]),
+        # NEVER damping^(-1/2) = 100.
+        lam = 1e-4
+        a_diag = torch.tensor([10.0, 9.0, 8.0, 7.0], dtype=torch.float32)
+        g_diag = torch.full((4,), 1.0 - lam, dtype=torch.float32)
+        u_in = torch.tensor([[1.0], [0.0], [0.0], [0.0]], dtype=torch.float32)
+        eig_in = torch.tensor([10.0], dtype=torch.float32)
+        curv = ModuleCurvature(
+            module_name="counterexample",
+            input_diag=a_diag,
+            output_diag=g_diag,
+            n_samples=64,
+            damping=lam,
+            mode="activation_kfac",
+            input_factors=(u_in, eig_in),
+        )
+        delta = torch.ones((4, 4), dtype=torch.float32)
+        out = curvature_weighted_delta(
+            delta, curv, strength=1.0, use_input_factors=True
+        )
+        col_scales = out[0]
+        # Top eigenvector (index 0): (10 + 1e-4)^(-1/2)
+        self.assertAlmostEqual(col_scales[0].item(), (10.0 + lam) ** -0.5, places=5)
+        # Complement (indices 1, 2, 3): rho = (34 - 10) / 3 = 8.0 -> (8 + 1e-4)^(-1/2) ≈ 0.35355
+        expected_comp = (8.0 + lam) ** -0.5
+        for idx in (1, 2, 3):
+            self.assertAlmostEqual(col_scales[idx].item(), expected_comp, places=5)
+            self.assertGreater(col_scales[idx].item(), 0.33)
+            self.assertLess(col_scales[idx].item(), 0.38)
+
+        # Full-rank k == d_in uses rho == 0.0 cleanly.
+        curv_full = ModuleCurvature(
+            module_name="full_rank",
+            input_diag=a_diag,
+            output_diag=g_diag,
+            n_samples=64,
+            damping=lam,
+            mode="activation_kfac",
+            input_factors=(torch.eye(4, dtype=torch.float32), a_diag),
+        )
+        out_full = curvature_weighted_delta(
+            delta, curv_full, strength=1.0, use_input_factors=True
+        )
+        torch.testing.assert_close(
+            out_full[0], (a_diag + lam).pow(-0.5), rtol=1e-5, atol=1e-5
+        )
+
+    def test_unmeasured_module_identity_preconditioning_and_strict_mode(self) -> None:
+        gen = torch.Generator().manual_seed(47)
+        delta = torch.randn(8, 10, generator=gen, requires_grad=True)
+
+        cold_kfac = ModuleCurvature(
+            module_name="cold_kfac",
+            input_diag=torch.zeros(10),
+            output_diag=torch.ones(8),
+            n_samples=0,
+            damping=1e-4,
+            mode="activation_kfac",
+        )
+        zero_grad_emp = ModuleCurvature(
+            module_name="zero_grad_emp",
+            input_diag=torch.ones(10),
+            output_diag=torch.zeros(8),
+            n_samples=32,
+            n_grad=0,
+            damping=1e-4,
+            mode="empirical_fisher",
+        )
+
+        for curv in (cold_kfac, zero_grad_emp):
+            with self.subTest(module=curv.module_name):
+                self.assertFalse(curv.is_measured)
+                out = curvature_weighted_delta(delta, curv, strength=1.0)
+                torch.testing.assert_close(out, delta, rtol=0.0, atol=0.0)
+                (grad_d,) = torch.autograd.grad(out.square().sum(), (delta,))
+                torch.testing.assert_close(grad_d, 2.0 * delta.detach())
+                with self.assertRaisesRegex(ValueError, "unmeasured"):
+                    curvature_weighted_delta(delta, curv, strength=1.0, strict=True)
 
 
 class EstimateFisherCurvatureTests(unittest.TestCase):
@@ -537,9 +646,13 @@ class EstimateFisherCurvatureTests(unittest.TestCase):
 
         self.assertEqual(profile.n_prompts, 4)
         total_valid_tokens = int(mask.sum().item())
+        # Shifted next-token targets exclude the final token of each sequence: 5+3+4+2 = 14.
+        expected_labelled = int(((mask[:, 1:] != 0) & (mask[:, :-1] != 0)).sum().item())
         for name in ("proj1", "proj2"):
             curv = profile.modules[name]
             self.assertEqual(curv.n_samples, total_valid_tokens)
+            self.assertEqual(curv.n_grad, expected_labelled)
+            self.assertTrue(curv.is_measured)
             self.assertGreater(curv.input_diag.sum().item(), 0.0)
             self.assertGreater(curv.output_diag.sum().item(), 0.0)
             self.assertTrue(torch.isfinite(curv.input_diag).all())
@@ -604,6 +717,254 @@ class EstimateFisherCurvatureTests(unittest.TestCase):
             estimate_fisher_curvature(m, ["used"], [])
         del model
 
+    def test_flattened_2d_module_respects_padding_mask_and_rejects_bad_rows(
+        self,
+    ) -> None:
+        class _Flattened2DLM(nn.Module):
+            def __init__(self, vocab: int = 17, hidden: int = 12) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(vocab, hidden)
+                self.flat_proj = nn.Linear(hidden, hidden)
+                self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+            def forward(
+                self,
+                input_ids: torch.Tensor,
+                attention_mask: torch.Tensor | None = None,
+            ) -> SimpleNamespace:
+                del attention_mask
+                bsz, seq_len = input_ids.shape
+                h = self.embed(input_ids).reshape(bsz * seq_len, -1)
+                h = self.flat_proj(h).reshape(bsz, seq_len, -1)
+                return SimpleNamespace(logits=self.lm_head(h))
+
+        torch.manual_seed(505)
+        lm = _Flattened2DLM()
+        ids_a = torch.tensor([[1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 0, 0]], dtype=torch.long)
+        ids_b = torch.tensor(
+            [[1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 14, 15]], dtype=torch.long
+        )
+        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]], dtype=torch.long)
+
+        for mode in ("activation_kfac", "empirical_fisher"):
+            with self.subTest(mode=mode):
+                prof_a = estimate_fisher_curvature(
+                    lm,
+                    ["flat_proj"],
+                    [{"input_ids": ids_a, "attention_mask": mask}],
+                    mode=mode,
+                )
+                prof_b = estimate_fisher_curvature(
+                    lm,
+                    ["flat_proj"],
+                    [{"input_ids": ids_b, "attention_mask": mask}],
+                    mode=mode,
+                )
+                self.assertEqual(prof_a.modules["flat_proj"].n_samples, 10)
+                torch.testing.assert_close(
+                    prof_a.modules["flat_proj"].input_diag,
+                    prof_b.modules["flat_proj"].input_diag,
+                )
+                torch.testing.assert_close(
+                    prof_a.modules["flat_proj"].output_diag,
+                    prof_b.modules["flat_proj"].output_diag,
+                )
+
+        # Unrecognized 2D row count (e.g. pooled [B, D] while attention_mask is [B, T]) raises ValueError.
+        class _Pooled2DNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(17, 12)
+                self.pool_proj = nn.Linear(12, 12)
+
+            def forward(
+                self,
+                input_ids: torch.Tensor,
+                attention_mask: torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                del attention_mask
+                h = self.embed(input_ids).mean(dim=1)  # shape [B, D], not [B*T, D]
+                return self.pool_proj(h)
+
+        pooled = _Pooled2DNet()
+        for mode in ("activation_kfac", "empirical_fisher"):
+            with self.subTest(bad_rows_mode=mode):
+                with self.assertRaisesRegex(ValueError, "rows"):
+                    estimate_fisher_curvature(
+                        pooled,
+                        ["pool_proj"],
+                        [{"input_ids": ids_a, "attention_mask": mask}],
+                        mode=mode,
+                    )
+                self.assertEqual(len(pooled.pool_proj._forward_hooks), 0)
+
+    def test_preserves_mixed_submodule_training_modes(self) -> None:
+        class _MixedModeNet(nn.Module):
+            def __init__(self, fail: bool = False) -> None:
+                super().__init__()
+                self.fail = fail
+                self.block = nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.1))
+                self.frozen_norm = nn.BatchNorm1d(8)
+                self.head = nn.Linear(8, 5)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.block(x)
+                h = self.frozen_norm(h)
+                if self.fail:
+                    raise RuntimeError("injected failure")
+                return self.head(h)
+
+        for root_train, norm_train, head_train, fail in (
+            (True, False, True, False),
+            (True, False, True, True),
+            (False, True, False, False),
+        ):
+            for mode in ("activation_kfac", "empirical_fisher"):
+                with self.subTest(
+                    root_train=root_train,
+                    norm_train=norm_train,
+                    head_train=head_train,
+                    fail=fail,
+                    mode=mode,
+                ):
+                    net = _MixedModeNet(fail=fail)
+                    net.train(root_train)
+                    net.frozen_norm.train(norm_train)
+                    net.head.train(head_train)
+                    x = torch.randn(4, 8)
+                    y = torch.randint(0, 5, (4,))
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                            estimate_fisher_curvature(
+                                net, ["block.0", "head"], [(x, y)], mode=mode
+                            )
+                    else:
+                        estimate_fisher_curvature(
+                            net, ["block.0", "head"], [(x, y)], mode=mode
+                        )
+                    self.assertEqual(net.training, root_train)
+                    self.assertEqual(net.block.training, root_train)
+                    self.assertEqual(net.frozen_norm.training, norm_train)
+                    self.assertEqual(net.head.training, head_train)
+
+    def test_empirical_fisher_label_masked_g_diag_normalization(self) -> None:
+        torch.manual_seed(606)
+        # 1. CausalLM with prompt tokens masked to -100: G_diag must normalize by
+        # actual labelled token count (not B * T), so prepending more -100 prompt
+        # tokens leaves G_diag identical.
+        lm = _TinyCausalLM(vocab=17, hidden=12)
+        for p in lm.parameters():
+            p.requires_grad_(False)
+
+        comp_ids = torch.tensor([[3, 4, 5, 6], [7, 8, 9, 10]], dtype=torch.long)
+        comp_labels = torch.tensor(
+            [[-100, 4, 5, 6], [-100, 8, 9, 10]], dtype=torch.long
+        )
+        # Prepend 6 masked prompt tokens (labels == -100) to the same completions.
+        prompt_prefix = torch.tensor(
+            [[1, 2, 1, 2, 1, 2], [2, 1, 2, 1, 2, 1]], dtype=torch.long
+        )
+        long_ids = torch.cat([prompt_prefix, comp_ids], dim=1)
+        long_labels = torch.cat(
+            [torch.full_like(prompt_prefix, -100), comp_labels], dim=1
+        )
+
+        prof_short = estimate_fisher_curvature(
+            lm,
+            ["proj2", "lm_head"],
+            [{"input_ids": comp_ids, "labels": comp_labels}],
+            mode="empirical_fisher",
+        )
+        prof_long = estimate_fisher_curvature(
+            lm,
+            ["proj2", "lm_head"],
+            [{"input_ids": long_ids, "labels": long_labels}],
+            mode="empirical_fisher",
+        )
+
+        # Exactly 6 labelled targets in both batches (3 per sequence).
+        self.assertEqual(prof_short.modules["lm_head"].n_grad, 6)
+        self.assertEqual(prof_long.modules["lm_head"].n_grad, 6)
+        self.assertEqual(prof_short.modules["lm_head"].n_samples, 8)
+        self.assertEqual(prof_long.modules["lm_head"].n_samples, 20)
+        torch.testing.assert_close(
+            prof_short.modules["lm_head"].output_diag,
+            prof_long.modules["lm_head"].output_diag,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(
+            prof_short.modules["proj2"].output_diag,
+            prof_long.modules["proj2"].output_diag,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Verify against exact analytic CE gradient over the 6 labelled tokens.
+        with torch.no_grad():
+            logits = lm(comp_ids).logits[:, :-1, :].double()
+            probs = F.softmax(logits, dim=-1)
+            targets = comp_labels[:, 1:]
+            one_hot = F.one_hot(targets, num_classes=17).double()
+            expected_lm_g = (
+                (probs - one_hot).square().reshape(-1, 17).mean(dim=0).to(torch.float32)
+            )
+        torch.testing.assert_close(
+            prof_long.modules["lm_head"].output_diag,
+            expected_lm_g,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # 2. 2D classification with -100 ignored rows must also not dilute G_diag.
+        linear = nn.Linear(10, 6)
+        X_valid = torch.randn(5, 10)
+        y_valid = torch.tensor([0, 2, 4, 1, 5], dtype=torch.long)
+        X_padded = torch.cat([X_valid, torch.randn(7, 10)], dim=0)
+        y_padded = torch.cat([y_valid, torch.full((7,), -100, dtype=torch.long)], dim=0)
+
+        p_valid = estimate_fisher_curvature(
+            linear, [""], [(X_valid, y_valid)], mode="empirical_fisher"
+        )
+        p_padded = estimate_fisher_curvature(
+            linear, [""], [(X_padded, y_padded)], mode="empirical_fisher"
+        )
+        self.assertEqual(p_padded.modules[""].n_grad, 5)
+        self.assertEqual(p_padded.modules[""].n_samples, 12)
+        torch.testing.assert_close(
+            p_padded.modules[""].output_diag,
+            p_valid.modules[""].output_diag,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    def test_empirical_fisher_detached_module_marked_unmeasured(self) -> None:
+        class _DetachedBranchNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.active = nn.Linear(8, 5)
+                self.detached_branch = nn.Linear(8, 5)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                _ = self.detached_branch(x).detach()
+                return self.active(x)
+
+        net = _DetachedBranchNet()
+        prof = estimate_fisher_curvature(
+            net,
+            ["active", "detached_branch"],
+            [(torch.randn(6, 8), torch.randint(0, 5, (6,)))],
+            mode="empirical_fisher",
+        )
+        self.assertTrue(prof.modules["active"].is_measured)
+        self.assertGreater(prof.modules["active"].n_grad or 0, 0)
+        self.assertEqual(prof.modules["detached_branch"].n_samples, 6)
+        self.assertEqual(prof.modules["detached_branch"].n_grad, 0)
+        self.assertFalse(prof.modules["detached_branch"].is_measured)
+        ranked = rank_module_sensitivity(prof)
+        self.assertEqual([n for n, _ in ranked], ["active", "detached_branch"])
+        self.assertTrue(math.isinf(ranked[1][1]))
+
 
 class RankAndSerializationTests(unittest.TestCase):
     def test_rank_module_sensitivity_flattest_to_brittle(self) -> None:
@@ -649,6 +1010,97 @@ class RankAndSerializationTests(unittest.TestCase):
         self.assertAlmostEqual(ranked[0][1], 0.02, places=6)
         self.assertAlmostEqual(ranked[1][1], 0.50, places=6)
         self.assertAlmostEqual(ranked[2][1], 20.0, places=6)
+
+        # Unmeasured cold modules (n_samples==0 or n_grad==0 in empirical mode)
+        # must ALWAYS sort LAST with inf score, never "flattest"!
+        c_cold = ModuleCurvature(
+            module_name="layers.3.moe_cold_expert",
+            input_diag=torch.zeros(16),
+            output_diag=torch.zeros(16),
+            n_samples=0,
+            damping=1e-4,
+            mode="empirical_fisher",
+        )
+        c_nograd = ModuleCurvature(
+            module_name="layers.4.reentrant_ckpt",
+            input_diag=torch.full((16,), 2.0),
+            output_diag=torch.zeros(16),
+            n_samples=10,
+            n_grad=0,
+            damping=1e-4,
+            mode="empirical_fisher",
+        )
+        mixed_profile = FisherProfile(
+            modules={
+                c_cold.module_name: c_cold,
+                c_brittle.module_name: c_brittle,
+                c_nograd.module_name: c_nograd,
+                c_flat.module_name: c_flat,
+                c_mid.module_name: c_mid,
+            },
+            mode="empirical_fisher",
+            n_prompts=10,
+            damping=1e-4,
+        )
+        ranked_mixed = rank_module_sensitivity(mixed_profile)
+        self.assertEqual(
+            [name for name, _ in ranked_mixed],
+            [
+                "layers.2.o_proj",
+                "layers.1.down_proj",
+                "layers.0.o_proj",
+                "layers.3.moe_cold_expert",
+                "layers.4.reentrant_ckpt",
+            ],
+        )
+        self.assertTrue(math.isinf(ranked_mixed[3][1]))
+        self.assertTrue(math.isinf(ranked_mixed[4][1]))
+
+    def test_legacy_saved_profile_without_n_grad_and_zero_grad_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Round-trip empirical_fisher with explicit n_grad=0 preserves unmeasured state.
+            emp_prof = FisherProfile(
+                modules={
+                    "measured": ModuleCurvature(
+                        module_name="measured",
+                        input_diag=torch.ones(6),
+                        output_diag=torch.ones(4),
+                        n_samples=20,
+                        n_grad=12,
+                        damping=1e-4,
+                        mode="empirical_fisher",
+                    ),
+                    "unmeasured_grad": ModuleCurvature(
+                        module_name="unmeasured_grad",
+                        input_diag=torch.ones(6),
+                        output_diag=torch.zeros(4),
+                        n_samples=20,
+                        n_grad=0,
+                        damping=1e-4,
+                        mode="empirical_fisher",
+                    ),
+                },
+                mode="empirical_fisher",
+                n_prompts=4,
+                damping=1e-4,
+            )
+            emp_dir = root / "emp"
+            emp_prof.save(emp_dir)
+            reloaded = FisherProfile.load(emp_dir)
+            self._assert_profiles_close(emp_prof, reloaded)
+            self.assertTrue(reloaded.modules["measured"].is_measured)
+            self.assertFalse(reloaded.modules["unmeasured_grad"].is_measured)
+
+            # Simulate legacy fisher.json lacking "n_grad" keys: defaults cleanly!
+            meta_file = emp_dir / "fisher.json"
+            raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            for entry in raw_meta["modules"]:
+                entry.pop("n_grad", None)
+            meta_file.write_text(json.dumps(raw_meta, indent=2), encoding="utf-8")
+            legacy = FisherProfile.load(emp_dir)
+            self.assertEqual(legacy.modules["measured"].n_grad, 20)
+            self.assertTrue(legacy.modules["measured"].is_measured)
 
     def test_save_load_roundtrip_directory_file_empty_and_path_safety(self) -> None:
         gen = torch.Generator().manual_seed(404)
@@ -749,6 +1201,8 @@ class RankAndSerializationTests(unittest.TestCase):
         for name, exp_c in expected.modules.items():
             act_c = actual.modules[name]
             self.assertEqual(act_c.n_samples, exp_c.n_samples)
+            self.assertEqual(act_c.n_grad, exp_c.n_grad)
+            self.assertEqual(act_c.is_measured, exp_c.is_measured)
             self.assertAlmostEqual(act_c.damping, exp_c.damping, places=10)
             self.assertEqual(act_c.mode, exp_c.mode)
             torch.testing.assert_close(act_c.input_diag, exp_c.input_diag)
