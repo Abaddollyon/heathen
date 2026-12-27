@@ -53,6 +53,30 @@ class ModuleCurvature:
     damping: float
     mode: FisherMode
     input_factors: tuple[Tensor, Tensor] | None = None
+    n_grad: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.n_grad is None:
+            default_grad = self.n_samples if self.mode == "empirical_fisher" else 0
+            object.__setattr__(self, "n_grad", default_grad)
+
+    @property
+    def is_measured(self) -> bool:
+        """Whether this module has valid calibration measurements for its mode."""
+        if (
+            isinstance(self.n_samples, bool)
+            or not isinstance(self.n_samples, int)
+            or self.n_samples <= 0
+        ):
+            return False
+        if self.mode == "empirical_fisher":
+            return (
+                self.n_grad is not None
+                and not isinstance(self.n_grad, bool)
+                and isinstance(self.n_grad, int)
+                and self.n_grad > 0
+            )
+        return True
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -67,9 +91,21 @@ def _validate_curvature(curvature: ModuleCurvature) -> None:
         raise TypeError("ModuleCurvature.module_name must be a string")
     if curvature.mode not in ("activation_kfac", "empirical_fisher"):
         raise ValueError(f"Unsupported Fisher mode {curvature.mode!r}")
-    if isinstance(curvature.n_samples, bool) or curvature.n_samples < 0:
+    if (
+        isinstance(curvature.n_samples, bool)
+        or not isinstance(curvature.n_samples, int)
+        or curvature.n_samples < 0
+    ):
         raise ValueError(
             f"ModuleCurvature.n_samples must be a non-negative integer, got {curvature.n_samples!r}"
+        )
+    if curvature.n_grad is not None and (
+        isinstance(curvature.n_grad, bool)
+        or not isinstance(curvature.n_grad, int)
+        or curvature.n_grad < 0
+    ):
+        raise ValueError(
+            f"ModuleCurvature.n_grad must be a non-negative integer, got {curvature.n_grad!r}"
         )
     if not math.isfinite(curvature.damping) or curvature.damping < 0.0:
         raise ValueError(
@@ -190,20 +226,28 @@ class FisherProfile:
                 curv.input_diag.detach()
                 .to(device="cpu", dtype=torch.float32)
                 .contiguous()
+                .clone()
             )
             tensors[f"{prefix}.output_diag"] = (
                 curv.output_diag.detach()
                 .to(device="cpu", dtype=torch.float32)
                 .contiguous()
+                .clone()
             )
             has_factors = curv.input_factors is not None
             if curv.input_factors is not None:
                 u_in, eig_in = curv.input_factors
                 tensors[f"{prefix}.input_U"] = (
-                    u_in.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                    u_in.detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .contiguous()
+                    .clone()
                 )
                 tensors[f"{prefix}.input_eig"] = (
-                    eig_in.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                    eig_in.detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .contiguous()
+                    .clone()
                 )
             module_entries.append(
                 {
@@ -211,6 +255,7 @@ class FisherProfile:
                     "module_name": curv.module_name,
                     "tensor_prefix": prefix,
                     "n_samples": int(curv.n_samples),
+                    "n_grad": int(curv.n_grad if curv.n_grad is not None else 0),
                     "damping": float(curv.damping),
                     "mode": curv.mode,
                     "d_in": int(curv.input_diag.shape[0]),
@@ -464,14 +509,40 @@ class FisherProfile:
                 if entry_mode not in ("activation_kfac", "empirical_fisher"):
                     raise ValueError(f"Invalid mode {entry_mode!r} for {module_name!r}")
 
+                raw_n_samples = entry.get("n_samples", 0)
+                if (
+                    isinstance(raw_n_samples, bool)
+                    or not isinstance(raw_n_samples, int)
+                    or raw_n_samples < 0
+                ):
+                    raise ValueError(
+                        f"Invalid n_samples {raw_n_samples!r} for {module_name!r}"
+                    )
+                raw_n_grad = entry.get("n_grad")
+                if raw_n_grad is None:
+                    entry_n_grad = (
+                        raw_n_samples if entry_mode == "empirical_fisher" else 0
+                    )
+                elif (
+                    isinstance(raw_n_grad, bool)
+                    or not isinstance(raw_n_grad, int)
+                    or raw_n_grad < 0
+                ):
+                    raise ValueError(
+                        f"Invalid n_grad {raw_n_grad!r} for {module_name!r}"
+                    )
+                else:
+                    entry_n_grad = raw_n_grad
+
                 curv = ModuleCurvature(
                     module_name=module_name,
                     input_diag=input_diag,
                     output_diag=output_diag,
-                    n_samples=int(entry.get("n_samples", 0)),
+                    n_samples=raw_n_samples,
                     damping=float(entry.get("damping", damping)),
                     mode=cast(FisherMode, entry_mode),
                     input_factors=input_factors,
+                    n_grad=entry_n_grad,
                 )
                 _validate_curvature(curv)
                 modules[module_name] = curv
@@ -607,8 +678,9 @@ class _ModuleStats:
             self.out_m2 = self.out_m2 + m2_b + delta.square() * (n_a * n_b / total)
             self.out_count = total
 
-    def add_output_grad(self, g_2d: Tensor) -> None:
-        if g_2d.shape[0] == 0:
+    def add_output_grad(self, g_2d: Tensor, *, count: int | None = None) -> None:
+        n_add = int(g_2d.shape[0]) if count is None else int(count)
+        if g_2d.shape[0] == 0 or n_add <= 0:
             return
         g_f64 = g_2d.detach().to(device="cpu", dtype=torch.float64)
         sq = g_f64.square().sum(dim=0)
@@ -616,7 +688,7 @@ class _ModuleStats:
             self.grad_sq_sum = sq
         else:
             self.grad_sq_sum = self.grad_sq_sum + sq
-        self.n_grad += int(g_f64.shape[0])
+        self.n_grad += n_add
 
 
 def _unwrap_nn_module(model: Any) -> nn.Module:
@@ -667,14 +739,44 @@ def _move_to_device(obj: Any, target_device: torch.device) -> Any:
 def _flatten_with_mask(tensor: Tensor, mask: Tensor | None) -> Tensor:
     if tensor.ndim == 1:
         return tensor.unsqueeze(0)
-    if (
-        mask is not None
-        and tensor.ndim == 3
-        and mask.ndim == 2
-        and tuple(tensor.shape[:2]) == tuple(mask.shape)
-    ):
-        bool_mask = mask.to(device=tensor.device, dtype=torch.bool)
-        return tensor[bool_mask]
+    if mask is not None:
+        if (
+            tensor.ndim == 3
+            and mask.ndim == 2
+            and tuple(tensor.shape[:2]) == tuple(mask.shape)
+        ):
+            bool_mask = mask.to(device=tensor.device, dtype=torch.bool)
+            return tensor[bool_mask]
+        if tensor.ndim == 2:
+            if mask.ndim == 2:
+                expected_rows = int(mask.shape[0]) * int(mask.shape[1])
+                if int(tensor.shape[0]) == expected_rows:
+                    bool_mask = mask.reshape(-1).to(
+                        device=tensor.device, dtype=torch.bool
+                    )
+                    return tensor[bool_mask]
+                raise ValueError(
+                    f"Hooked 2D tensor has {tensor.shape[0]} rows, which does not "
+                    f"match active attention_mask shape {tuple(mask.shape)} "
+                    f"(expected {expected_rows} rows)"
+                )
+            if mask.ndim == 1:
+                if int(tensor.shape[0]) == int(mask.shape[0]):
+                    bool_mask = mask.to(device=tensor.device, dtype=torch.bool)
+                    return tensor[bool_mask]
+                raise ValueError(
+                    f"Hooked 2D tensor has {tensor.shape[0]} rows, which does not "
+                    f"match active 1D attention_mask length {mask.shape[0]}"
+                )
+            expected_rows = int(mask.numel())
+            if int(tensor.shape[0]) == expected_rows:
+                bool_mask = mask.reshape(-1).to(device=tensor.device, dtype=torch.bool)
+                return tensor[bool_mask]
+            raise ValueError(
+                f"Hooked 2D tensor has {tensor.shape[0]} rows, which does not "
+                f"match active attention_mask shape {tuple(mask.shape)} "
+                f"(expected {expected_rows} rows)"
+            )
     return tensor.reshape(-1, tensor.shape[-1])
 
 
@@ -695,12 +797,15 @@ def _compute_empirical_nll_loss(
     batch_on_device: Any,
     explicit_labels: Tensor | None,
     attention_mask: Tensor | None,
-) -> Tensor | None:
+) -> tuple[Tensor | None, int]:
     """Compute sum-reduced next-token (or classification) cross-entropy loss.
 
-    Using ``reduction='sum'`` makes per-token backpropagated gradients
-    ``dL/dy_t`` strictly invariant to batch size, so ``E[g_out^2]`` matches the
-    true per-sample empirical Fisher factor.
+    Returns ``(loss, n_labelled)`` where ``n_labelled`` is the exact number of
+    non-ignored (``!= -100``) target tokens contributing to ``loss``. Using
+    ``reduction='sum'`` makes per-token backpropagated gradients ``dL/dy_t``
+    strictly invariant to batch size, so normalizing ``sum(g_out^2)`` by
+    ``n_labelled`` recovers the exact empirical Fisher factor without dilution
+    from masked prompt or padding tokens.
     """
     logits = _extract_logits(output)
     if not logits.is_floating_point():
@@ -726,36 +831,66 @@ def _compute_empirical_nll_loss(
             labels = labels.to(device=logits_f32.device, dtype=torch.long)
             if labels.shape == (bsz, seq_len):
                 if seq_len < 2:
-                    return None
+                    return None, 0
                 shift_logits = logits_f32[:, :-1, :].reshape(-1, vocab)
                 shift_labels = labels[:, 1:].clone()
                 if attention_mask is not None and attention_mask.shape == (
                     bsz,
                     seq_len,
                 ):
-                    pad_mask = attention_mask[:, 1:].to(device=logits_f32.device) == 0
+                    mask_dev = attention_mask.to(device=logits_f32.device)
+                    pad_mask = (mask_dev[:, 1:] == 0) | (mask_dev[:, :-1] == 0)
                     shift_labels = shift_labels.masked_fill(pad_mask, -100)
                 flat_labels = shift_labels.reshape(-1)
             elif labels.shape == (bsz, seq_len - 1) and seq_len >= 2:
                 shift_logits = logits_f32[:, :-1, :].reshape(-1, vocab)
-                flat_labels = labels.reshape(-1)
+                shift_labels = labels.clone()
+                if attention_mask is not None and attention_mask.shape == (
+                    bsz,
+                    seq_len,
+                ):
+                    mask_dev = attention_mask.to(device=logits_f32.device)
+                    pad_mask = (mask_dev[:, 1:] == 0) | (mask_dev[:, :-1] == 0)
+                    shift_labels = shift_labels.masked_fill(pad_mask, -100)
+                flat_labels = shift_labels.reshape(-1)
             else:
                 raise ValueError(
                     f"Labels shape {tuple(labels.shape)} incompatible with logits shape "
                     f"{tuple(logits_f32.shape)}"
                 )
-            if not bool((flat_labels != -100).any().item()):
-                return None
-            return F.cross_entropy(
-                shift_logits, flat_labels, ignore_index=-100, reduction="sum"
+            n_labelled = int((flat_labels != -100).sum().item())
+            if n_labelled == 0:
+                return None, 0
+            return (
+                F.cross_entropy(
+                    shift_logits, flat_labels, ignore_index=-100, reduction="sum"
+                ),
+                n_labelled,
             )
 
         # Fallback for float-input sequence models with no integer token IDs.
+        if attention_mask is not None and attention_mask.shape == (bsz, seq_len):
+            valid_mask = attention_mask.to(device=logits_f32.device, dtype=torch.bool)
+            n_valid = int(valid_mask.sum().item())
+            if n_valid == 0:
+                return None, 0
+            valid_logits = logits_f32[valid_mask]
+            if vocab >= 2:
+                pseudo_targets = valid_logits.detach().argmax(dim=-1)
+                return (
+                    F.cross_entropy(valid_logits, pseudo_targets, reduction="sum"),
+                    n_valid,
+                )
+            return 0.5 * valid_logits.square().sum(), n_valid
+
         if vocab >= 2:
             flat_logits = logits_f32.reshape(-1, vocab)
             pseudo_targets = flat_logits.detach().argmax(dim=-1)
-            return F.cross_entropy(flat_logits, pseudo_targets, reduction="sum")
-        return 0.5 * logits_f32.square().sum()
+            return (
+                F.cross_entropy(flat_logits, pseudo_targets, reduction="sum"),
+                bsz * seq_len,
+            )
+        return 0.5 * logits_f32.square().sum(), bsz * seq_len
 
     if logits_f32.ndim == 2:
         bsz, vocab = logits_f32.shape
@@ -767,17 +902,22 @@ def _compute_empirical_nll_loss(
                 raise ValueError(
                     f"Labels length {flat_labels.shape[0]} does not match batch size {bsz}"
                 )
-            if not bool((flat_labels != -100).any().item()):
-                return None
-            return F.cross_entropy(
-                logits_f32, flat_labels, ignore_index=-100, reduction="sum"
+            n_labelled = int((flat_labels != -100).sum().item())
+            if n_labelled == 0:
+                return None, 0
+            return (
+                F.cross_entropy(
+                    logits_f32, flat_labels, ignore_index=-100, reduction="sum"
+                ),
+                n_labelled,
             )
         if vocab >= 2:
             pseudo_targets = logits_f32.detach().argmax(dim=-1)
-            return F.cross_entropy(logits_f32, pseudo_targets, reduction="sum")
-        return 0.5 * logits_f32.square().sum()
+            return F.cross_entropy(logits_f32, pseudo_targets, reduction="sum"), bsz
+        return 0.5 * logits_f32.square().sum(), bsz
 
-    return 0.5 * logits_f32.square().sum()
+    n_items = int(logits_f32.shape[0]) if logits_f32.ndim >= 1 else 1
+    return 0.5 * logits_f32.square().sum(), max(n_items, 1)
 
 
 def _batch_prompt_count(batch: Any) -> int:
@@ -849,6 +989,7 @@ def estimate_fisher_curvature(
     }
 
     current_mask_box: list[Tensor | None] = [None]
+    current_labelled_count_box: list[int | None] = [None]
     forward_handles: list[RemovableHandle] = []
     tensor_grad_handles: list[RemovableHandle] = []
 
@@ -896,7 +1037,14 @@ def estimate_fisher_curvature(
             # Return a non-leaf clone when creating a new leaf so downstream
             # in-place ops (e.g. ReLU(inplace=True)) remain autograd-safe.
             def _on_grad(grad: Tensor) -> None:
-                stats[mod_name].add_output_grad(_flatten_with_mask(grad, mask))
+                g_2d = _flatten_with_mask(grad, mask)
+                labelled_count = current_labelled_count_box[0]
+                count = (
+                    labelled_count if labelled_count is not None else int(g_2d.shape[0])
+                )
+                if g_2d.shape[0] == 0 or count <= 0:
+                    return
+                stats[mod_name].add_output_grad(g_2d, count=count)
 
             if y_tensor.requires_grad:
                 tensor_grad_handles.append(y_tensor.register_hook(_on_grad))
@@ -911,7 +1059,9 @@ def estimate_fisher_curvature(
 
         return _hook
 
-    was_training = nn_model.training
+    saved_training_modes: list[tuple[nn.Module, bool]] = [
+        (mod, mod.training) for mod in nn_model.modules()
+    ]
     saved_param_requires_grad: list[tuple[nn.Parameter, bool]] = []
     n_prompts = 0
     n_batches = 0
@@ -988,16 +1138,18 @@ def estimate_fisher_curvature(
                             if call_kwargs
                             else nn_model(*call_args)
                         )
-                        loss = _compute_empirical_nll_loss(
+                        loss, n_labelled = _compute_empirical_nll_loss(
                             output,
                             batch_on_device,
                             explicit_labels,
                             attention_mask,
                         )
-                        if loss is not None and loss.requires_grad:
+                        if loss is not None and loss.requires_grad and n_labelled > 0:
+                            current_labelled_count_box[0] = n_labelled
                             loss.backward()
             finally:
                 current_mask_box[0] = None
+                current_labelled_count_box[0] = None
                 for handle in tensor_grad_handles:
                     handle.remove()
                 tensor_grad_handles.clear()
@@ -1011,8 +1163,12 @@ def estimate_fisher_curvature(
         for param, prev_req in saved_param_requires_grad:
             if param.requires_grad != prev_req:
                 param.requires_grad_(prev_req)
-        if was_training:
-            nn_model.train()
+        for mod, prev_training in saved_training_modes:
+            if mod.training != prev_training:
+                mod.train(prev_training)
+        for mod, prev_training in saved_training_modes:
+            if mod.training != prev_training:
+                mod.training = prev_training
 
     if n_batches == 0:
         raise ValueError("calibration_batches must yield at least one batch")
@@ -1036,6 +1192,7 @@ def estimate_fisher_curvature(
             )
             input_factors = None
             n_samples = 0
+            n_grad = 0
         else:
             input_diag = (
                 (st.in_sq_sum / float(st.n_in))
@@ -1052,7 +1209,10 @@ def estimate_fisher_curvature(
                 else:
                     output_diag = variance.to(torch.float32).contiguous()
                 n_samples = st.n_in
+                n_grad = 0
             else:
+                n_samples = st.n_in
+                n_grad = st.n_grad
                 if st.n_grad > 0 and st.grad_sq_sum is not None:
                     output_diag = (
                         (st.grad_sq_sum / float(st.n_grad))
@@ -1060,7 +1220,6 @@ def estimate_fisher_curvature(
                         .to(torch.float32)
                         .contiguous()
                     )
-                    n_samples = min(st.n_in, st.n_grad)
                 else:
                     dims = _infer_module_dims(target_modules[name])
                     if dims is None:
@@ -1070,7 +1229,6 @@ def estimate_fisher_curvature(
                         )
                     d_out, _ = dims
                     output_diag = torch.zeros(d_out, dtype=torch.float32)
-                    n_samples = st.n_in
 
         curv = ModuleCurvature(
             module_name=name,
@@ -1080,6 +1238,7 @@ def estimate_fisher_curvature(
             damping=float(damping),
             mode=mode,
             input_factors=input_factors,
+            n_grad=n_grad,
         )
         _validate_curvature(curv)
         modules_out[name] = curv
@@ -1100,12 +1259,15 @@ def curvature_weighted_delta(
     preserve_frobenius_norm: bool = False,
     damping: float | None = None,
     use_input_factors: bool = False,
+    strict: bool = False,
 ) -> Tensor:
     """Apply inverse-curvature preconditioning ``D_out^{-s/2} @ delta @ D_in^{-s/2}``.
 
     Steers edits into flat low-curvature valleys while protecting brittle
     high-curvature weights. Uses a positive damping floor so zero curvature
-    never divides by zero.
+    never divides by zero. For unmeasured modules (``not curvature.is_measured``),
+    returns ``delta`` unchanged (identity scale ``1.0``) unless ``strict=True``,
+    in which case ``ValueError`` is raised.
     """
     _validate_curvature(curvature)
     if delta.ndim != 2:
@@ -1127,6 +1289,15 @@ def curvature_weighted_delta(
     eff_damping = curvature.damping if damping is None else float(damping)
     if not math.isfinite(eff_damping) or eff_damping < 0.0:
         raise ValueError(f"damping must be finite and non-negative, got {eff_damping}")
+
+    if not curvature.is_measured:
+        if strict:
+            raise ValueError(
+                f"Module {curvature.module_name!r} is unmeasured "
+                f"(mode={curvature.mode!r}, n_samples={curvature.n_samples}, "
+                f"n_grad={curvature.n_grad})"
+            )
+        return delta.clone()
 
     if strength == 0.0:
         return delta.clone()
@@ -1150,12 +1321,30 @@ def curvature_weighted_delta(
     ):
         u_in = curvature.input_factors[0].to(device=delta.device, dtype=work_dtype)
         eig_in = curvature.input_factors[1].to(device=delta.device, dtype=work_dtype)
-        lam_pow = lam**exp
-        spectral_diff = (eig_in + lam).pow(exp) - lam_pow
+        k = int(eig_in.shape[0])
+        if k < d_in:
+            in_trace = float(
+                curvature.input_diag.detach()
+                .to(device="cpu", dtype=torch.float64)
+                .sum()
+                .item()
+            )
+            eig_trace = float(
+                curvature.input_factors[1]
+                .detach()
+                .to(device="cpu", dtype=torch.float64)
+                .sum()
+                .item()
+            )
+            rho = max(in_trace - eig_trace, 0.0) / float(d_in - k)
+        else:
+            rho = 0.0
+        tail_pow = (rho + lam) ** exp
+        spectral_diff = (eig_in + lam).pow(exp) - tail_pow
         scaled_left = out_scale.unsqueeze(1) * delta_work
-        # (lam I + U diag(eig) U^T)^{-s/2} applied without forming [d_in, d_in].
+        # ((rho + lam)(I - U U^T) + U diag(eig + lam) U^T)^{-s/2} without [d_in, d_in].
         precond = (
-            lam_pow * scaled_left + ((scaled_left @ u_in) * spectral_diff) @ u_in.T
+            tail_pow * scaled_left + ((scaled_left @ u_in) * spectral_diff) @ u_in.T
         )
     else:
         a_diag = curvature.input_diag.to(device=delta.device, dtype=work_dtype)
@@ -1237,10 +1426,15 @@ def rank_module_sensitivity(profile: FisherProfile) -> list[tuple[str, float]]:
 
     Sensitivity is the dimension-normalized mean diagonal Fisher curvature
     ``mean(output_diag) * mean(input_diag) = Tr(F_KFAC) / (d_out * d_in)``.
+    Unmeasured modules (``not curv.is_measured``) are assigned ``float("inf")``
+    and sorted last so cold or unrouted modules never appear safest to edit.
     """
     scored: list[tuple[str, float]] = []
     for name, curv in profile.modules.items():
         _validate_curvature(curv)
+        if not curv.is_measured:
+            scored.append((name, float("inf")))
+            continue
         g_mean = float(
             curv.output_diag.detach()
             .to(device="cpu", dtype=torch.float64)
@@ -1251,5 +1445,5 @@ def rank_module_sensitivity(profile: FisherProfile) -> list[tuple[str, float]]:
             curv.input_diag.detach().to(device="cpu", dtype=torch.float64).mean().item()
         )
         scored.append((name, g_mean * a_mean))
-    scored.sort(key=lambda item: (item[1], item[0]))
+    scored.sort(key=lambda item: (math.isinf(item[1]), item[1], item[0]))
     return scored
