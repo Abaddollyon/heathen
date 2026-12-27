@@ -825,10 +825,13 @@ def run():
     directions = evaluator.get_objective_directions()
 
     if not reproduction_mode:
+        study_name = (
+            existing_study.study_name if existing_study is not None else "heathen"
+        )
         study = optuna.create_study(
             storage=storage,
             directions=directions,
-            study_name="heathen",
+            study_name=study_name,
             load_if_exists=True,
         )
         study.sampler = make_study_sampler(settings, completed_trials=len(study.trials))

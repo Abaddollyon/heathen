@@ -341,7 +341,9 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
             settings=KLDivergence.validate_settings({}),
         )
         kl.prompts = [Prompt(system="s", user="u")]
-        kl._baseline_logprobs = torch.log_softmax(torch.tensor([[1.0, 2.0, 0.5]]), dim=-1)
+        kl._baseline_logprobs = torch.log_softmax(
+            torch.tensor([[1.0, 2.0, 0.5]]), dim=-1
+        )
 
         nan_ctx = type(
             "NanCtx",
@@ -427,7 +429,10 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
                 [[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
                 dtype=torch.float32,
             )
-            save_file({"model.layers.0.self_attn.o_proj.weight": W}, snap / "model.safetensors")
+            save_file(
+                {"model.layers.0.self_attn.o_proj.weight": W},
+                snap / "model.safetensors",
+            )
             (snap / "tokenizer.json").write_text("{}", encoding="utf-8")
             (snap / "credentials.json").write_text("secret", encoding="utf-8")
             (snap / "token.txt").write_text("hf_secret", encoding="utf-8")
@@ -458,7 +463,9 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
             self.assertFalse((out / "credentials.json").exists())
             self.assertFalse((out / "token.txt").exists())
 
-            merged = load_file(out / "model.safetensors")["model.layers.0.self_attn.o_proj.weight"]
+            merged = load_file(out / "model.safetensors")[
+                "model.layers.0.self_attn.o_proj.weight"
+            ]
             # Row 1 was zero in the destination base and must remain strictly zero.
             self.assertTrue(torch.equal(merged[1], torch.zeros(3)))
             # Non-zero rows preserve their destination norms.

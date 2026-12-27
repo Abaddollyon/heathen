@@ -416,17 +416,27 @@ def soup_edit_plans(
         if can_factor_linear_fixed_mag:
             assert W is not None and original_row_norms is not None
             W_merge = W.detach().to(device=merge_device, dtype=torch.float32)
-            norms_merge = original_row_norms.to(device=merge_device, dtype=torch.float32)
+            norms_merge = original_row_norms.to(
+                device=merge_device, dtype=torch.float32
+            )
             scales_list: list[Tensor] = []
             raw_deltas: list[Tensor] = []
             for active_map in plan_maps:
                 target = active_map.get(key)
                 if target is None:
-                    scales_list.append(torch.ones(shape[0], device=merge_device, dtype=torch.float64))
-                    raw_deltas.append(torch.zeros(shape, device=merge_device, dtype=torch.float64))
+                    scales_list.append(
+                        torch.ones(shape[0], device=merge_device, dtype=torch.float64)
+                    )
+                    raw_deltas.append(
+                        torch.zeros(shape, device=merge_device, dtype=torch.float64)
+                    )
                 else:
-                    A_m = target.lora_A.detach().to(device=merge_device, dtype=torch.float32)
-                    B_m = target.lora_B.detach().to(device=merge_device, dtype=torch.float32)
+                    A_m = target.lora_A.detach().to(
+                        device=merge_device, dtype=torch.float32
+                    )
+                    B_m = target.lora_B.detach().to(
+                        device=merge_device, dtype=torch.float32
+                    )
                     C_m = float(target.scaling) * B_m
                     t_norms = (
                         target.original_row_norms.detach().to(
@@ -442,8 +452,12 @@ def soup_edit_plans(
             for w_m, s_m in zip(norm_weights, scales_list, strict=True):
                 c.add_(s_m, alpha=w_m)
             safe_c = torch.where(c > 1e-12, c, torch.ones_like(c))
-            factored_delta = torch.zeros(shape, device=merge_device, dtype=torch.float64)
-            for w_m, s_m, d_m in zip(norm_weights, scales_list, raw_deltas, strict=True):
+            factored_delta = torch.zeros(
+                shape, device=merge_device, dtype=torch.float64
+            )
+            for w_m, s_m, d_m in zip(
+                norm_weights, scales_list, raw_deltas, strict=True
+            ):
                 row_coeff = (w_m * s_m) / safe_c
                 factored_delta.add_(row_coeff.unsqueeze(1) * d_m)
             # Keep SVD on merge_device (CPU on MPS) to avoid MPS FP64 crashes.
@@ -616,13 +630,12 @@ def scale_edit_plan(
                     row_factor = ((t_val * s) / denom).to(
                         device=target.lora_B.device, dtype=torch.float32
                     )
-                    B_new = (
-                        target.lora_B.detach().to(torch.float32)
-                        * row_factor.unsqueeze(1)
+                    B_new = target.lora_B.detach().to(
+                        torch.float32
+                    ) * row_factor.unsqueeze(1)
+                    B_new = B_new.masked_fill((orig_norms == 0).unsqueeze(1), 0.0).to(
+                        dtype=target.lora_B.dtype
                     )
-                    B_new = B_new.masked_fill(
-                        (orig_norms == 0).unsqueeze(1), 0.0
-                    ).to(dtype=target.lora_B.dtype)
                     scaled_targets.append(
                         TargetEdit(
                             base_weight_key=target.base_weight_key,

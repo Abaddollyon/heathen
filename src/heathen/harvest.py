@@ -239,9 +239,7 @@ def _completion_cot_spans(
         end_char = close_pos + len(close_tag)
         leading_span = (0, end_char, "", close_tag)
         tail_spans = find_cot_spans(completion_text[end_char:], cot_blocks=cot_blocks)
-        shifted = [
-            (s + end_char, e + end_char, o, c) for (s, e, o, c) in tail_spans
-        ]
+        shifted = [(s + end_char, e + end_char, o, c) for (s, e, o, c) in tail_spans]
         return [leading_span, *shifted]
     return [(0, len(completion_text), "", close_tag)]
 
@@ -663,9 +661,7 @@ def _extract_at_positions(
     r_idx = row_indices_cpu.to(t3d.device)
     p_idx = pos_tensor_cpu.to(t3d.device)
     return (
-        t3d[r_idx, p_idx, :]
-        .detach()
-        .to(device="cpu", dtype=torch.float32, copy=True)
+        t3d[r_idx, p_idx, :].detach().to(device="cpu", dtype=torch.float32, copy=True)
     )
 
 
@@ -784,7 +780,9 @@ def harvest_at_token_indices(
     )
     num_layers = len(layer_accessor.get_layers()) if layer_accessor is not None else 0
 
-    def _run_chunk(chunk: list[tuple[list[int], int]]) -> tuple[Tensor, ModuleIO | None]:
+    def _run_chunk(
+        chunk: list[tuple[list[int], int]],
+    ) -> tuple[Tensor, ModuleIO | None]:
         chunk_bs = len(chunk)
         seq_len_padded = max(len(seq) for seq, _ in chunk)
 
@@ -935,9 +933,7 @@ def harvest_at_token_indices(
         merged_io = _merge_module_io_chunks(io_chunks, num_layers)
 
     cot_detected_count = sum(
-        1
-        for span in resolved_spans
-        if span.in_cot or span.strategy == "cot_boundary"
+        1 for span in resolved_spans if span.in_cot or span.strategy == "cot_boundary"
     )
     return HarvestResult(
         residuals=all_residuals,
@@ -1068,10 +1064,14 @@ def _generate_conversation_completion_ids(
                 return_tensors="pt",
                 padding=True,
             )
-        inputs = encoded.to(device) if hasattr(encoded, "to") else {
-            k: v.to(device) if isinstance(v, Tensor) else v
-            for k, v in encoded.items()
-        }
+        inputs = (
+            encoded.to(device)
+            if hasattr(encoded, "to")
+            else {
+                k: v.to(device) if isinstance(v, Tensor) else v
+                for k, v in encoded.items()
+            }
+        )
         outputs = cast(
             Tensor,
             cast(Any, hf_model).generate(
@@ -1088,9 +1088,9 @@ def _generate_conversation_completion_ids(
 
         chunk_records: list[CompletionRecord] = []
         for local_idx, (prompt_idx, _) in enumerate(chunk):
-            prompt_tokens = (
-                input_ids_cpu[local_idx][attention_mask_cpu[local_idx].bool()].tolist()
-            )
+            prompt_tokens = input_ids_cpu[local_idx][
+                attention_mask_cpu[local_idx].bool()
+            ].tolist()
             trimmed: list[int] = []
             stop_reason: Literal["eos", "max_new_tokens"] = "max_new_tokens"
             for tok in gen_rows[local_idx]:
@@ -1239,7 +1239,9 @@ def harvest_onset_activations(
         full_sequences.append(full_seq)
         target_indices.append(span.token_index)
         spans.append(span)
-        prompt_text = _decode_ids(tokenizer, record.prompt_ids) if record.prompt_ids else ""
+        prompt_text = (
+            _decode_ids(tokenizer, record.prompt_ids) if record.prompt_ids else ""
+        )
         comp_text = (
             _decode_ids(tokenizer, record.completion_ids)
             if record.completion_ids

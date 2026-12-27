@@ -441,9 +441,7 @@ class ARA(Modifier[Parameters]):
             )
             generator = torch.Generator(device="cpu").manual_seed(seed)
             initial = torch.empty(weight_A.shape, device="cpu", dtype=torch.float32)
-            torch.nn.init.kaiming_uniform_(
-                initial, a=math.sqrt(5), generator=generator
-            )
+            torch.nn.init.kaiming_uniform_(initial, a=math.sqrt(5), generator=generator)
             initial = initial.to(device)
             B = torch.zeros_like(weight_B, dtype=torch.float32, requires_grad=True)
         # Local leaves keep optimizer/gradient state off the model and avoid

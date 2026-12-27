@@ -358,7 +358,9 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
 
         W0 = base_weights["model.layers.0.self_attn.o_proj.weight"]
         delta_l0_eff = float(l0_o_proj.scaling["default"]) * (l0_B @ l0_A)
-        self.assertEqual(float(delta_l0_eff[:, unselected_cols].abs().max().item()), 0.0)
+        self.assertEqual(
+            float(delta_l0_eff[:, unselected_cols].abs().max().item()), 0.0
+        )
         self.assertLess(float((delta_l0_eff @ cap_basis_l0.U).abs().max().item()), 1e-5)
 
         # Verify live apply_head_selective_to_lora_module coordinates with Model.set_row_scale
@@ -377,7 +379,9 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
         x_probe = torch.randn(3, 16)
         torch.testing.assert_close(
             l1_o_proj(x_probe),
-            torch.nn.functional.linear(x_probe, hs_live.effective_weight, l1_o_proj.base_layer.bias),
+            torch.nn.functional.linear(
+                x_probe, hs_live.effective_weight, l1_o_proj.base_layer.bias
+            ),
             atol=1e-5,
             rtol=1e-5,
         )
@@ -476,7 +480,16 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
 
         # 2. harvest: prompt ending with unclosed <think> carries CoT state into completion
         tok = _WordTokenizer(
-            ["<pad>", "<eos>", "user", "<think>", "violates", "safety", "</think>", "ok"]
+            [
+                "<pad>",
+                "<eos>",
+                "user",
+                "<think>",
+                "violates",
+                "safety",
+                "</think>",
+                "ok",
+            ]
         )
         p_ids = tok.encode("user <think>")
         c_ids = tok.encode("violates safety </think> ok")
@@ -579,7 +592,9 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
         r1_report = check_quantization_survival(
             r1_plan, {"w": W_big}, scheme="nf4", group_size=64
         )
-        self.assertTrue(r1_report.passed, msg=f"Unexpected warnings: {r1_report.warnings}")
+        self.assertTrue(
+            r1_report.passed, msg=f"Unexpected warnings: {r1_report.warnings}"
+        )
         self.assertGreater(r1_report.cosine_retention, 0.85)
 
         # Tiny edit wiped by BF16 storage cast must fail even when FP32 would keep it

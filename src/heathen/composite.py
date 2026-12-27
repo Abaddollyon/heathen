@@ -345,8 +345,12 @@ class CompositeModifier(Modifier[CompositeParameters]):
                     if isinstance(scaling_dict, dict)
                     else scaling_dict
                 )
-                A_f32 = weight_A.detach().to(device="cpu", dtype=torch.float32, copy=True)
-                B_f32 = weight_B.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                A_f32 = weight_A.detach().to(
+                    device="cpu", dtype=torch.float32, copy=True
+                )
+                B_f32 = weight_B.detach().to(
+                    device="cpu", dtype=torch.float32, copy=True
+                )
                 nonzero_cols = (A_f32.abs().sum(dim=1) > 0) & (
                     B_f32.abs().sum(dim=0) > 0
                 )
@@ -386,7 +390,9 @@ class CompositeModifier(Modifier[CompositeParameters]):
                     B_cat = torch.cat(
                         [(s / adapter_scaling) * b for _, b, s in edits], dim=1
                     )
-                    weight_A[:total_rank].copy_(A_cat.to(weight_A.device, weight_A.dtype))
+                    weight_A[:total_rank].copy_(
+                        A_cat.to(weight_A.device, weight_A.dtype)
+                    )
                     weight_B[:, :total_rank].copy_(
                         B_cat.to(weight_B.device, weight_B.dtype)
                     )
@@ -422,7 +428,9 @@ class CompositeModifier(Modifier[CompositeParameters]):
                         weight_A.detach().float(),
                         adapter_scaling * weight_B.detach().float(),
                     )
-                    model.set_row_scale(name, final_scale, original_row_norms=orig_norms)
+                    model.set_row_scale(
+                        name, final_scale, original_row_norms=orig_norms
+                    )
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

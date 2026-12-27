@@ -430,9 +430,7 @@ class Abliteration(Modifier[Parameters]):
                         W = W - W_org
                         # Use a low-rank SVD to get an approximation of the matrix.
                         weight_A_target = cast(Tensor, module.lora_A["default"].weight)
-                        configured_r = getattr(
-                            self, "lora_rank", model.peft_config.r
-                        )
+                        configured_r = getattr(self, "lora_rank", model.peft_config.r)
                         r = min(int(configured_r), int(weight_A_target.shape[0]))
                         q = min(2 * r + 4, min(W.shape))
 

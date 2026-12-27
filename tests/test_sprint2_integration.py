@@ -426,7 +426,9 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
                 evaluator=other_eval,
                 modifier=other_mod,
             )
-            with self.assertRaisesRegex(ValueError, "incompatible configuration fingerprint"):
+            with self.assertRaisesRegex(
+                ValueError, "incompatible configuration fingerprint"
+            ):
                 other_session.run_study(
                     n_trials=4, storage=storage, study_name="fp-study"
                 )
@@ -461,13 +463,17 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
         class _FakeModel(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.config = type("Cfg", (), {"hidden_size": 16, "model_type": "fake"})()
+                self.config = type(
+                    "Cfg", (), {"hidden_size": 16, "model_type": "fake"}
+                )()
                 self.model = nn.Module()
                 self.model.layers = nn.ModuleList([_Layer()])
 
         report = discover_architecture(_FakeModel())
         names = [
-            f"{t.module_path}.{t.param_name}" if t.kind == "fused_expert_param" else t.module_path
+            f"{t.module_path}.{t.param_name}"
+            if t.kind == "fused_expert_param"
+            else t.module_path
             for t in report.targets
         ]
         self.assertIn("model.layers.0.self_attn.o_proj", names)
@@ -582,7 +588,9 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
         y_o = x_o @ cast(Tensor, o_proj.base_layer.weight).detach().float().T  # ty:ignore[unresolved-attribute]
         x_m = torch.randn(4, 16)
         y_m = x_m @ cast(Tensor, down_proj.base_layer.weight).detach().float().T  # ty:ignore[unresolved-attribute]
-        ara.good_module_io = [{"attn.o_proj": {0: (x_o, y_o)}, "mlp.down_proj": {0: (x_m, y_m)}}]
+        ara.good_module_io = [
+            {"attn.o_proj": {0: (x_o, y_o)}, "mlp.down_proj": {0: (x_m, y_m)}}
+        ]
         ara.bad_module_io = [
             {
                 "attn.o_proj": {0: (x_o + 0.5, y_o + 0.5)},

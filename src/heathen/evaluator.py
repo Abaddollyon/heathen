@@ -163,7 +163,11 @@ class Evaluator:
         before slow autoregressive scorers run, while still returning scores
         strictly in original configured order.
         """
-        eval_ctx = ctx if ctx is not None else Context(settings=self.settings, model=self.model)
+        eval_ctx = (
+            ctx
+            if ctx is not None
+            else Context(settings=self.settings, model=self.model)
+        )
         if gate is None:
             return [
                 (entry.name, entry.scorer.get_score(eval_ctx))

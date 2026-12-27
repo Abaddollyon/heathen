@@ -18,10 +18,9 @@ def _direct_squared_norms(W: Tensor, A: Tensor, C: Tensor, rows: Tensor) -> Tens
     w_rows = W.index_select(0, rows)
     c_rows = C.index_select(0, rows)
     if W.device.type == "mps":
-        effective = (
-            w_rows.to("cpu", torch.float64)
-            + c_rows.to("cpu", torch.float64) @ A.to("cpu", torch.float64)
-        )
+        effective = w_rows.to("cpu", torch.float64) + c_rows.to(
+            "cpu", torch.float64
+        ) @ A.to("cpu", torch.float64)
         return effective.square().sum(dim=1)
     effective = w_rows.double() + c_rows.double() @ A.double()
     return effective.square().sum(dim=1)

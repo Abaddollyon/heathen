@@ -26,10 +26,11 @@ Heathen (`heathen-llm`) is the AGPL-3.0 successor to archived upstream [Heretic]
 - **Basis-Invariant Pareto LoRA Souping & Strength Dial** (`heathen.soup`): Linear, SLERP, and TIES merging in effective weight-delta space with closed-form fixed-magnitude factorization.
 - **Quantization-Survival Gate** (`heathen.quant_check`): Verifies that edits survive simulated NF4, INT4, INT8, and FP8 deployment rounding before export.
 
-### 4. Modern Architectures, Search & Honest Evaluation
-- **Dynamic Architecture & Fused 3D MoE Surgery** (`heathen.arch`): Automatically discovers residual writers across dense, hybrid, and fused 3D MoE models (`Qwen3MoE`, transposed `GPT-OSS`) using PEFT `target_parameters`.
+### 4. Modern Architectures, Flash Attention & Honest Evaluation
+- **Universal 2026 Model Coverage** (`heathen.arch` + dynamic `Model` fallback): Automatically discovers residual writers across dense, hybrid SSM/linear-attention, multimodal (vision & audio), and fused 3D MoE architectures — verified across **24 `transformers 5.18.0` model families** (Llama, Llama 4, Qwen3/3.5/MoE/Next, Gemma 4, DeepSeek V3/V4, GLM4/5 MoE, Kimi Linear, Mistral 4, GPT-OSS, Mixtral, Nemotron-H, OLMo Hybrid, LFM2 MoE, Falcon-H1, Granite MoE Hybrid, GPT-NeoX, and Qwen2 Audio) with PEFT `target_parameters` support.
+- **Latest Attention Backends & Smart Fallback** (`heathen.attention`): Supports `attn_implementation = "auto"` (SM-capability-aware probing across `flash_attention_4`, `flash_attention_3`, `flash_attention_2`, `flex_attention`, `sdpa`, and `eager`), `paged|*`, and HuggingFace Kernel Hub attention repos (`kernels-community/flash-attn3`, etc.) with clean intra-dtype fallback.
 - **Faster Optimization**: Multi-objective KL pruning gate (`--prune-kl-max`), Quasi-Monte Carlo Sobol→TPE startup (`--startup-sampler sobol`), and length-sorted batching with OOM halving (`--length-sorted-batches`).
-- **Honest Scorers & Headless API**: Teacher-forced FP32/FP64 `SequenceKLDivergence`, `CoherenceGuard`, `OverRefusalRate`, stdlib OpenAI-compatible `LLMJudge`, `HoldoutValidator` with paired bootstrap 95% CIs, headless `HeathenSession`, and zero-dependency static HTML reports.
+- **Honest Scorers & Headless API**: Teacher-forced FP32/FP64 `SequenceKLDivergence`, `CoherenceGuard`, `OverRefusalRate`, stdlib OpenAI-compatible `LLMJudge`, `HoldoutValidator` with paired bootstrap 95% CIs, lazy fast-start `HeathenSession`, and zero-dependency static HTML reports.
 
 ---
 

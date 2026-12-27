@@ -554,7 +554,11 @@ def apply_head_selective_to_lora_module(
                 "Could not locate module inside model; pass module_name explicitly."
             )
 
-    if model is not None and resolved_name is not None and hasattr(model, "set_row_scale"):
+    if (
+        model is not None
+        and resolved_name is not None
+        and hasattr(model, "set_row_scale")
+    ):
         model.set_row_scale(resolved_name, None)
 
     use_managed_scale = (
@@ -628,7 +632,11 @@ def apply_head_selective_to_lora_module(
     A.copy_(edit.lora_A.to(device=A.device, dtype=A.dtype))
     B.copy_(edit.lora_B.to(device=B.device, dtype=B.dtype))
     if use_managed_scale:
-        assert model is not None and resolved_name is not None and edit.row_scale is not None
+        assert (
+            model is not None
+            and resolved_name is not None
+            and edit.row_scale is not None
+        )
         orig_norms = W.detach().float().norm(dim=1)
         model.set_row_scale(
             resolved_name,
