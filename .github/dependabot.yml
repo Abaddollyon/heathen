@@ -7,6 +7,10 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "UTC"
+    # Align version-update cooldown with [tool.uv] exclude-newer = "7 days".
+    # Security updates bypass cooldown and open immediately.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "ci"
@@ -22,6 +26,10 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "UTC"
+    # Align version-update cooldown with [tool.uv] exclude-newer = "7 days".
+    # Security updates bypass cooldown and open immediately.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "ci"

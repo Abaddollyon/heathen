@@ -1,0 +1,256 @@
+name: Docs Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.md"
+      - "docs/assets/**"
+      - ".github/workflows/docs-check.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.md"
+      - "docs/assets/**"
+      - ".github/workflows/docs-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  docs-hygiene:
+    name: Verify Markdown links and SVG hygiene
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Validate relative Markdown links and docs/assets SVGs
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import html
+          import io
+          import pathlib
+          import re
+          import sys
+          import urllib.parse
+          import xml.etree.ElementTree as ET
+
+          repo_root = pathlib.Path(".").resolve()
+          errors: list[str] = []
+
+          # --- 1. Relative Markdown file link verification ---
+          md_files: list[pathlib.Path] = []
+          for top in (
+              "README.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "CHANGELOG.md",
+              "CODE_OF_CONDUCT.md",
+          ):
+              p = repo_root / top
+              if p.is_file():
+                  md_files.append(p)
+          md_files.extend(sorted((repo_root / "docs").glob("*.md")))
+
+          fenced_code_re = re.compile(
+              r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?\n[ \t]*\1[ \t]*$",
+              re.DOTALL,
+          )
+          inline_code_re = re.compile(r"(`+)(?!`)(.*?)(?<!`)\1", re.DOTALL)
+          md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\r\n]+)\)")
+          ref_def_re = re.compile(r"(?m)^[ \t]*\[[^\]]+\]:[ \t]*(\S+)")
+          html_attr_re = re.compile(
+              r"""\b(href|src|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+              re.IGNORECASE,
+          )
+          external_scheme_re = re.compile(
+              r"^(?:https?|mailto|tel|data|ftp|javascript):", re.IGNORECASE
+          )
+
+          def strip_code(text: str) -> str:
+              text = fenced_code_re.sub("", text)
+              text = inline_code_re.sub("", text)
+              return text
+
+          def extract_targets(text: str) -> list[str]:
+              cleaned = strip_code(text)
+              targets: list[str] = []
+
+              for match in md_link_re.finditer(cleaned):
+                  raw = match.group(1).strip()
+                  if raw.startswith("<"):
+                      end = raw.find(">")
+                      raw = raw[1:end] if end != -1 else raw[1:]
+                  else:
+                      raw = raw.split()[0] if raw.split() else ""
+                  if raw:
+                      targets.append(raw)
+
+              for match in ref_def_re.finditer(cleaned):
+                  raw = match.group(1).strip()
+                  if raw.startswith("<") and raw.endswith(">"):
+                      raw = raw[1:-1]
+                  if raw:
+                      targets.append(raw)
+
+              for match in html_attr_re.finditer(cleaned):
+                  attr = match.group(1).lower()
+                  value = (match.group(2) if match.group(2) is not None else match.group(3)).strip()
+                  if not value:
+                      continue
+                  if attr == "srcset":
+                      for candidate in value.split(","):
+                          parts = candidate.strip().split()
+                          if parts:
+                              targets.append(parts[0])
+                  else:
+                      targets.append(value)
+
+              return targets
+
+          checked_links = 0
+          for md_path in md_files:
+              rel_md = md_path.relative_to(repo_root)
+              content = md_path.read_text(encoding="utf-8")
+              for raw_target in extract_targets(content):
+                  if raw_target.startswith("#") or external_scheme_re.match(raw_target):
+                      continue
+                  if raw_target.startswith("//"):
+                      continue
+
+                  path_part = raw_target.split("#", 1)[0].split("?", 1)[0]
+                  path_part = urllib.parse.unquote(path_part).strip()
+                  if not path_part:
+                      continue
+
+                  checked_links += 1
+                  if path_part.startswith("/"):
+                      resolved = (repo_root / path_part.lstrip("/")).resolve()
+                  else:
+                      resolved = (md_path.parent / path_part).resolve()
+
+                  if not resolved.is_relative_to(repo_root):
+                      errors.append(
+                          f"{rel_md}: relative link '{raw_target}' escapes repository root"
+                      )
+                  elif not resolved.exists():
+                      errors.append(
+                          f"{rel_md}: broken relative link '{raw_target}' "
+                          f"(expected '{resolved.relative_to(repo_root)}')"
+                      )
+
+          # --- 2. SVG XML validity & GitHub sanitizer compliance ---
+          svg_files = sorted((repo_root / "docs" / "assets").glob("*.svg"))
+          allowed_namespaces = {
+              "http://www.w3.org/2000/svg",
+              "http://www.w3.org/1999/xlink",
+              "http://www.w3.org/XML/1998/namespace",
+          }
+          forbidden_tags = {
+              "script",
+              "foreignobject",
+              "iframe",
+              "object",
+              "embed",
+              "applet",
+              "handler",
+          }
+          external_ref_re = re.compile(r"(?:https?://|javascript:)", re.IGNORECASE)
+          raw_xmlns_re = re.compile(
+              r"""\bxmlns(?::[A-Za-z0-9_-]+)?\s*=\s*(?:"([^"]*)"|'([^']*)')"""
+          )
+          unsafe_prolog_re = re.compile(
+              r"<\?(?:xml-stylesheet)\b|<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE
+          )
+
+          def local_name(tag: str) -> str:
+              return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+          for svg_path in svg_files:
+              rel_svg = svg_path.relative_to(repo_root)
+              raw_text = svg_path.read_text(encoding="utf-8")
+
+              if unsafe_prolog_re.search(raw_text):
+                  errors.append(
+                      f"{rel_svg}: disallowed XML prolog/directive (DOCTYPE, ENTITY, or xml-stylesheet)"
+                  )
+
+              try:
+                  root = ET.fromstring(raw_text)
+              except ET.ParseError as exc:
+                  errors.append(f"{rel_svg}: XML parse error: {exc}")
+                  continue
+
+              if local_name(root.tag).lower() != "svg":
+                  errors.append(
+                      f"{rel_svg}: expected root <svg> element, got <{root.tag}>"
+                  )
+
+              try:
+                  for _, (_, ns_uri) in ET.iterparse(
+                      io.StringIO(raw_text), events=("start-ns",)
+                  ):
+                      if ns_uri not in allowed_namespaces:
+                          errors.append(
+                              f"{rel_svg}: disallowed XML namespace '{ns_uri}'"
+                          )
+              except ET.ParseError as exc:
+                  errors.append(f"{rel_svg}: XML namespace parse error: {exc}")
+
+              for elem in root.iter():
+                  tag_local = local_name(elem.tag).lower()
+                  if tag_local in forbidden_tags:
+                      errors.append(f"{rel_svg}: forbidden SVG element <{tag_local}>")
+
+                  for attr_name, attr_val in elem.attrib.items():
+                      attr_local = local_name(attr_name).lower()
+                      if attr_local.startswith("on"):
+                          errors.append(
+                              f"{rel_svg}: forbidden inline event handler attribute '{attr_local}' on <{tag_local}>"
+                          )
+                      if external_ref_re.search(attr_val):
+                          errors.append(
+                              f"{rel_svg}: external or script reference in attribute '{attr_local}' on <{tag_local}>"
+                          )
+
+                  for text_chunk in (elem.text, elem.tail):
+                      if text_chunk and external_ref_re.search(text_chunk):
+                          errors.append(
+                              f"{rel_svg}: external or script reference in text content of <{tag_local}>"
+                          )
+
+              # Verify raw XML (excluding standard W3C xmlns declarations) contains no http(s):// or javascript:
+              def strip_allowed_xmlns(match: re.Match[str]) -> str:
+                  uri = match.group(1) if match.group(1) is not None else match.group(2)
+                  if html.unescape(uri) in allowed_namespaces:
+                      return ""
+                  return match.group(0)
+
+              scrubbed_raw = html.unescape(raw_xmlns_re.sub(strip_allowed_xmlns, raw_text))
+              if external_ref_re.search(scrubbed_raw):
+                  errors.append(
+                      f"{rel_svg}: external http(s):// or javascript: reference found in raw SVG source"
+                  )
+
+          if errors:
+              print("Docs hygiene check failed:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Docs hygiene checks passed ({len(md_files)} Markdown files, "
+              f"{checked_links} relative links verified, {len(svg_files)} SVGs verified)."
+          )
+          PY

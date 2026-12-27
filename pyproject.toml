@@ -28,7 +28,7 @@ dependencies = [
     "accelerate~=1.15",
     "bitsandbytes~=0.50",
     "datasets~=5.0",
-    "huggingface-hub~=1.33",
+    "huggingface-hub>=1.33,<3.0",
     "immutabledict~=4.3",
     "ipython~=8.39",
     "langdetect~=1.0",
@@ -67,7 +67,7 @@ Upstream = "https://github.com/p-e-w/heretic"
 heathen = "heathen.main:main"
 
 [build-system]
-requires = ["uv_build>=0.12.21,<0.13.0"]
+requires = ["uv_build>=0.12.21,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.ruff.lint]

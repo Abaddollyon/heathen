@@ -1,0 +1,47 @@
+name: Stale
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  stale:
+    name: Triage stale issues and pull requests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Mark and close inactive issues and pull requests
+        uses: actions/stale@v11
+        with:
+          days-before-stale: 60
+          days-before-close: 14
+          operations-per-run: 30
+          stale-issue-label: "stale"
+          stale-pr-label: "stale"
+          exempt-issue-labels: "security,pinned,good first issue,help wanted,enhancement"
+          exempt-pr-labels: "security,pinned,good first issue,help wanted,enhancement"
+          exempt-all-milestones: true
+          remove-stale-when-updated: true
+          stale-issue-message: >-
+            This issue has had no activity for 60 days and has been marked as stale.
+            If it is still relevant, please leave a comment with an update; otherwise
+            it will be closed automatically in 14 days.
+          close-issue-message: >-
+            Closing this issue due to 14 additional days of inactivity. Feel free to
+            reopen it or open a fresh issue with updated details if it is still needed.
+          stale-pr-message: >-
+            This pull request has had no activity for 60 days and has been marked as stale.
+            Push an update or leave a comment if you plan to continue working on it;
+            otherwise it will be closed automatically in 14 days.
+          close-pr-message: >-
+            Closing this pull request due to 14 additional days of inactivity. Feel free
+            to reopen it whenever you are ready to continue.
