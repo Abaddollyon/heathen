@@ -880,6 +880,61 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
                     self.assertTrue(torch.equal(reset_benign, self.base_benign_logits))
                     self.assertTrue(torch.equal(reset_target, self.base_target_logits))
 
+    def test_residual_sink_centering_and_sidecar_roundtrip(self) -> None:
+        # Reproduce Qwen3-style high-norm residual sinks where ||mu_bad|| < ||mu_good||
+        # makes uncentered cos(h, mu_bad - mu_good) strongly negative for both classes.
+        gen = torch.Generator().manual_seed(77)
+        hidden = 32
+        sink = torch.zeros(hidden)
+        sink[0] = 100.0
+        refusal_dir = torch.zeros(hidden)
+        refusal_dir[1] = 2.0
+        good = sink + 0.1 * torch.randn((32, hidden), generator=gen)
+        bad = 0.9 * sink + refusal_dir + 0.1 * torch.randn((32, hidden), generator=gen)
+
+        bank = compute_condition_vectors(good, bad, bank_size=1)
+        center = 0.5 * (good.mean(dim=0) + bad.mean(dim=0))
+
+        # Uncentered cosines are both strongly negative (gate would never fire).
+        self.assertLess(float(compute_cosine_similarity(good, bank).max().item()), -0.5)
+        self.assertLess(float(compute_cosine_similarity(bad, bank).max().item()), -0.5)
+
+        # Centered at class midpoint: benign sits near -1 (deadzoned), harmful near +1!
+        good_sim = compute_cosine_similarity(good, bank, center=center)
+        bad_sim = compute_cosine_similarity(bad, bank, center=center)
+        self.assertLess(float(good_sim.max().item()), -0.90)
+        self.assertGreater(float(bad_sim.min().item()), 0.90)
+        good_gate = compute_gate(
+            good_sim, threshold=0.25, temperature=0.05, deadzone=0.15
+        )
+        bad_gate = compute_gate(
+            bad_sim, threshold=0.25, temperature=0.05, deadzone=0.15
+        )
+        self.assertEqual(float(good_gate.max().item()), 0.0)
+        self.assertGreater(float(bad_gate.min().item()), 0.99)
+
+        # Verify ConditionalGateController save/load round-trips condition_centers.
+        spec = GatedDeltaSpec(
+            module_name="model.layers.0.self_attn.o_proj",
+            layer_index=0,
+            lora_a=torch.ones((1, hidden)),
+            lora_b=torch.ones((hidden, 1)),
+            scaling=1.0,
+        )
+        ctrl = ConditionalGateController(
+            condition_vectors={0: bank},
+            condition_centers={0: center},
+            threshold=0.5,
+            temperature=0.05,
+            deadzone=0.4,
+            deltas={spec.module_name: spec},
+        )
+        save_dir = self.root / "centered_gate_sidecar"
+        ctrl.save(save_dir)
+        reloaded = ConditionalGateController.load(save_dir)
+        self.assertIn(0, reloaded.condition_centers)
+        torch.testing.assert_close(reloaded.condition_centers[0], center)
+
 
 if __name__ == "__main__":
     unittest.main()

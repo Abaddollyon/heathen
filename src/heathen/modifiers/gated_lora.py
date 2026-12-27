@@ -245,6 +245,16 @@ class Settings(BaseModel):
         description="Optional symmetric residual winsorization quantile (1.0 disables).",
     )
 
+    center_residuals: bool = Field(
+        default=True,
+        description=(
+            "Subtract each gated layer's calibration class midpoint "
+            "0.5 * (mu_good + mu_bad) before computing cosine similarity so models "
+            "with high-norm residual sinks (such as Qwen3 or Gemma 3) place benign "
+            "activations near -1 and target activations near +1."
+        ),
+    )
+
     @model_validator(mode="after")
     def _validate_ranges(self) -> Settings:
         if self.threshold_min < self.deadzone_margin:
@@ -328,10 +338,17 @@ def compute_condition_vectors(
     return torch.cat((primary, basis[1:])).float().contiguous()
 
 
-def compute_cosine_similarity(hidden: Tensor, condition_bank: Tensor) -> Tensor:
+def compute_cosine_similarity(
+    hidden: Tensor,
+    condition_bank: Tensor,
+    *,
+    center: Tensor | None = None,
+) -> Tensor:
     """Compute max cosine similarity across a unit-normalized condition bank ``(K, H)``."""
     with torch.amp.autocast(hidden.device.type, enabled=False):
         h_f32 = hidden.to(torch.float32)
+        if center is not None:
+            h_f32 = h_f32 - center.to(device=h_f32.device, dtype=torch.float32)
         h_norm = torch.linalg.vector_norm(h_f32, dim=-1, keepdim=True)
         h_unit = torch.where(
             h_norm > _NORM_EPS,
@@ -520,6 +537,7 @@ class ConditionalGateController:
         layer_configs: Mapping[int, LayerGateConfig] | None = None,
         deltas: Mapping[str, GatedDeltaSpec] | None = None,
         adapter_name: str = "default",
+        condition_centers: Mapping[int, Tensor] | None = None,
     ) -> None:
         if not condition_vectors:
             raise ValueError("condition_vectors must contain at least one layer")
@@ -556,6 +574,24 @@ class ConditionalGateController:
             int(layer_idx): _normalize_condition_bank(vec)
             for layer_idx, vec in sorted(condition_vectors.items())
         }
+        self.condition_centers: dict[int, Tensor] = {}
+        if condition_centers is not None:
+            for layer_idx, vec in sorted(condition_centers.items()):
+                idx = int(layer_idx)
+                if idx not in self.condition_vectors:
+                    raise ValueError(
+                        f"Condition center layer {idx} is not present in condition_vectors"
+                    )
+                center = vec.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                expected_width = self.condition_vectors[idx].shape[1]
+                if center.ndim != 1 or center.shape[0] != expected_width:
+                    raise ValueError(
+                        f"Condition center for layer {idx} must have shape ({expected_width},), "
+                        f"got {tuple(center.shape)}"
+                    )
+                if not torch.isfinite(center).all():
+                    raise ValueError(f"Condition center for layer {idx} must be finite")
+                self.condition_centers[idx] = center
         self.layer_configs: dict[int, LayerGateConfig] = {}
         for layer_idx in self.condition_vectors:
             if layer_configs is not None and layer_idx in layer_configs:
@@ -795,7 +831,9 @@ class ConditionalGateController:
         self._layer_states[idx] = state
         cfg = self.layer_configs[idx]
         bank = self.condition_vectors[idx]
+        center = self.condition_centers.get(idx)
         cache: dict[torch.device, Tensor] = {}
+        center_cache: dict[torch.device, Tensor] = {}
 
         def pre(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
             hidden = args[0] if args else kwargs.get("hidden_states")
@@ -830,7 +868,13 @@ class ConditionalGateController:
                 probe = _last_unmasked(hidden, mask)
             if hidden.device not in cache:
                 cache[hidden.device] = bank.to(hidden.device)
-            sim = compute_cosine_similarity(probe, cache[hidden.device])
+                if center is not None:
+                    center_cache[hidden.device] = center.to(hidden.device)
+            sim = compute_cosine_similarity(
+                probe,
+                cache[hidden.device],
+                center=center_cache.get(hidden.device),
+            )
             gate = compute_gate(
                 sim,
                 threshold=cfg.threshold,
@@ -918,6 +962,13 @@ class ConditionalGateController:
             tensors[f"cond.{layer_idx}"] = (
                 bank.detach().to(device="cpu", dtype=torch.float32).contiguous()
             )
+            if layer_idx in self.condition_centers:
+                tensors[f"center.{layer_idx}"] = (
+                    self.condition_centers[layer_idx]
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .contiguous()
+                )
             cfg = self.layer_configs[layer_idx]
             layer_cfg_payload[str(layer_idx)] = {
                 "threshold": cfg.threshold,
@@ -998,6 +1049,7 @@ class ConditionalGateController:
         layer_configs: dict[int, LayerGateConfig] = {}
         if not cfg.get("layers"):
             raise ValueError("Saved controller contains no condition layers")
+        condition_centers: dict[int, Tensor] = {}
         for layer_str, layer_data in cfg["layers"].items():
             layer_idx = int(layer_str)
             cond_key = f"cond.{layer_idx}"
@@ -1006,6 +1058,9 @@ class ConditionalGateController:
                     f"Missing condition tensor {cond_key!r} in {tensors_path}"
                 )
             condition_vectors[layer_idx] = tensors[cond_key]
+            center_key = f"center.{layer_idx}"
+            if center_key in tensors:
+                condition_centers[layer_idx] = tensors[center_key]
             layer_configs[layer_idx] = LayerGateConfig(
                 threshold=float(layer_data["threshold"]),
                 temperature=float(layer_data["temperature"]),
@@ -1042,6 +1097,7 @@ class ConditionalGateController:
             layer_configs=layer_configs,
             deltas=deltas,
             adapter_name=str(cfg.get("adapter_name", "default")),
+            condition_centers=condition_centers or None,
         )
 
 
@@ -1160,6 +1216,28 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             )
             for layer_idx in self.gated_layers
         }
+        self.condition_centers: dict[int, Tensor] = (
+            {
+                layer_idx: (
+                    0.5
+                    * (
+                        good[:, layer_idx]
+                        .detach()
+                        .to(device="cpu", dtype=torch.float64)
+                        .mean(dim=0)
+                        + bad[:, layer_idx]
+                        .detach()
+                        .to(device="cpu", dtype=torch.float64)
+                        .mean(dim=0)
+                    )
+                )
+                .to(dtype=torch.float32)
+                .contiguous()
+                for layer_idx in self.gated_layers
+            }
+            if self.settings.center_residuals
+            else {}
+        )
 
         # Projection delta for layer l's writers is derived from hidden_states[l + 1] (layer l output).
         self.projections: list[tuple[Tensor, Tensor]] = [
@@ -1230,12 +1308,18 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             active_conditions[layer_index] = self.condition_vectors[layer_index]
 
         if active_conditions:
+            active_centers = {
+                idx: self.condition_centers[idx]
+                for idx in active_conditions
+                if idx in self.condition_centers
+            }
             controller = ConditionalGateController(
                 condition_vectors=active_conditions,
                 threshold=parameters.threshold,
                 temperature=parameters.temperature,
                 deadzone=parameters.deadzone,
                 token_mode=self.settings.token_mode,
+                condition_centers=active_centers or None,
             )
             controller.attach(model)
             self.controller = controller
