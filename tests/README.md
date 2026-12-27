@@ -1,34 +1,81 @@
 # Test Guide
 
-This directory contains two kinds of tests:
+This directory contains two categories of tests:
 
-1. **Reproducibility tests**: end-to-end tests that verify whether your new changes affect a model's reproducibility. See [Reproducibility tests](#1-reproducibility-tests).
-2. **Unit tests**: tests for individual units of heretic. See [Unit tests](#2-unit-tests).
+1. **Unit and integration tests (`tests/test_*.py`)**: fast, offline tests covering Heathen's configuration, plugins, math, architecture discovery, exporters, scorers, modifiers, circuit surgery, and end-to-end Sprint 1–3 pipelines. These run on every PR in CI.
+2. **Reproducibility tests (`tests/run_tests.py`)**: end-to-end checkpoint tests that download tiny Hugging Face models and verify SHA-256 weight hashes. These run locally or via manual CI `workflow_dispatch`.
 
-## 1. Reproducibility tests
+---
 
-Whenever we change any code-logic related to `src/heretic/model.py`, `src/heretic/main.py`, `src/heretic/modifier.py`, `src/heretic/evaluator.py` *(operations, modifier, evaluation, batch size, etc.)*, or `src/heretic/config.py`, `src/heretic/plugin.py`, `src/heretic/utils.py`, `src/heretic/scorer.py` *(settings, plugin interface, response prefix, chat template, etc.)*, or **anything** which can affect a model's *reproducibility*, use these tests which are designed to verify that those changes do *not* affect reproducibility, unless they *are* meant to.
+## 1. Unit and Integration Tests
 
-For example, when fixing bugs *(e.g. fixing the `response_prefix` logic in `src/heretic/main.py`, which **changes** the previous behavior)*. Such changes will affect the reproducibility of the models, and in such cases, you may update the hash for the files that differ from their existing hash as mentioned in the existing model's `SHA256SUMS.LABEL` file.
+All unit and integration tests use Python's built-in `unittest` framework and run completely offline without downloading external models.
 
-### How to test
+### Running the full suite
+
+From the repository root:
 
 ```bash
-uv run run_tests.py
+PYTHONDONTWRITEBYTECODE=1 uv run python -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
-### How to add a new test
+Run a single test module verbosely:
 
-You may add a new test case with a new model when implementing new plugins *(e.g. a new modifier, a new scorer, etc.)*, or when testing different optimization choices / non-default values *(e.g. different value of `row_normalization` in `src/heretic/modifiers/abliteration.py`, different value of `lora_rank` in `src/heretic/modifiers/ara.py`, etc.)*.
+```bash
+PYTHONDONTWRITEBYTECODE=1 uv run python -B -m unittest discover -s tests -p 'test_config_presets.py' -v
+```
 
-1. Choose any model from [tiny-random](https://huggingface.co/tiny-random) org which provides tiny models useful for debugging.
+### Suite organization
 
-* **Example**: [tiny-random/minicpm5](https://huggingface.co/tiny-random/minicpm5).
+- **Core & configuration**:
+  - `test_config.py` — `Settings` precedence, `HEATHEN_CONFIG_FILE` / `HERETIC_CONFIG_FILE` fallback, CLI/env validation, and `model_validate_init_only`.
+  - `test_config_presets.py` — TOML parsing, `Settings` loading, and plugin contract/settings validation for every `config.*.toml` preset, plus GitHub workflow/template hygiene checks.
+  - `test_plugin.py` — `load_plugin`, legacy `heretic.*` alias mapping, `validate_contract`, and namespace merging.
+  - `test_chat_template.py` — chat-template system-role detection and fixed-date rendering.
+  - `test_residual_streams.py` — flattened multi-stream residual collapsing.
+- **Sprint 1 (Deployment parity, exports, search & scorers)**:
+  - `test_ara_correctness.py`, `test_ara_lowrank_equivalence.py` — algebraic low-rank row-norm scaling, FP64 fallback, live/export parity, and MoE guards.
+  - `test_export_shard_merge.py`, `test_export_dora.py`, `test_export_cvector.py` — streaming safetensors merge + asset filtering, DoRA/SVD-refit exports, and GGUF v3 control vectors.
+  - `test_batching.py`, `test_pruning.py` — length-sorted batching, OOM halving retry, Sobol-TPE sampler, resume seeds, and staged KL pruning.
+  - `test_keyword_rate.py`, `test_kl_divergence.py`, `test_sequence_kl.py`, `test_coherence.py`, `test_bert_classifier.py` — scorer correctness and edge cases.
+  - `test_sprint1_integration.py` — composed Sprint 1 end-to-end checks.
+- **Sprint 2 (Architectures, closed-form modifiers, evaluation & session API)**:
+  - `test_arch.py` — dynamic residual-writer discovery and fused 3D MoE expert surgery.
+  - `test_leace.py`, `test_subspace_ablation.py`, `test_warm_start.py` — Woodbury LEACE, concept-cone subspace ablation, and Procrustes warm start.
+  - `test_llm_judge.py`, `test_over_refusal.py`, `test_validation.py` — stdlib HTTP judge security/parsing, offline over-refusal scoring, and holdout bootstrap CIs.
+  - `test_composite.py`, `test_session.py`, `test_progress.py`, `test_report.py` — `CompositeModifier`, headless `HeathenSession`, progress tracking, and static HTML report generation.
+  - `test_sprint2_integration.py` — composed Sprint 2 end-to-end checks.
+- **Sprint 3 (Circuit surgery, mid-CoT harvesting & reliability gates)**:
+  - `test_tomography.py` — cross-validated linear probes, intrinsic rank, SVG heatmaps, and head-selective `o_proj` editing.
+  - `test_cascaded_ara.py` — block-wise streaming feedback ARA and non-streamable fallback guards.
+  - `test_harvest.py` — multi-turn prompts, mid-CoT refusal onset detection, and arbitrary-index activation harvesting.
+  - `test_nullspace.py`, `test_soup.py`, `test_quant_check.py` — AlphaSteer null-space projection, effective-delta LoRA souping/scaling, and low-bit quantization survival gates.
+  - `test_sprint3_integration.py` — composed Sprint 3 end-to-end checks.
 
-2. Clone that model repository using **Git** and generate the `SHA256SUMS.LABEL` file using the `sha256sum` tool:
+---
+
+## 2. Reproducibility Tests
+
+Whenever changes touch `src/heathen/model.py`, `src/heathen/main.py`, `src/heathen/modifier.py`, `src/heathen/evaluator.py` *(operations, modifier, evaluation, batch size, etc.)*, or `src/heathen/config.py`, `src/heathen/plugin.py`, `src/heathen/utils.py`, `src/heathen/scorer.py` *(settings, plugin interface, response prefix, chat template, etc.)*, or **anything** that can affect a model's *reproducibility*, run the reproducibility suite to confirm whether outputs remain bit-for-bit identical unless an intentional behavior change occurred.
+
+When an intentional bug fix or algorithm change alters model outputs (for example, changing `response_prefix` logic in `src/heathen/main.py` or ARA row-magnitude parity), update the expected hashes in the corresponding test model's `SHA256SUMS.LABEL` file.
+
+### How to run
+
+```bash
+uv run tests/run_tests.py
+```
+
+### How to add a new reproducibility test
+
+You may add a new test case with a tiny model when implementing new plugins *(e.g. a new modifier or scorer)* or testing non-default settings *(e.g. `row_normalization` in `src/heathen/modifiers/abliteration.py`, `lora_rank` in `src/heathen/modifiers/ara.py`, etc.)*.
+
+1. Choose a tiny model from the [tiny-random](https://huggingface.co/tiny-random) org (for example, [tiny-random/minicpm5](https://huggingface.co/tiny-random/minicpm5)).
+
+2. Clone that model repository using Git and generate an initial `SHA256SUMS.LABEL` file using `sha256sum`:
 
 > [!IMPORTANT]
-> Delete the unnecessary files such as `README.md` and `.gitattributes` before generating the hash file.
+> Delete unnecessary non-weight files such as `README.md` and `.gitattributes` before generating the hash file.
 
 * **On Linux**:
 
@@ -36,90 +83,36 @@ You may add a new test case with a new model when implementing new plugins *(e.g
 sha256sum -b * > ../SHA256SUMS.LABEL
 ```
 
-* **On Windows**:
+* **On Windows (PowerShell 7+)**:
 
-```bash
+```powershell
 sha256sum * | Out-File -Encoding utf8NoBOM ../SHA256SUMS.LABEL
 ```
 
-Where `LABEL` describes the type of system you are running the tests on.
+Where `LABEL` identifies the system type, such as:
 
-**Example**: 
-
-- `SHA256SUMS.windows` (For windows)
-- `SHA256SUMS.ci` (For GitHub CI)
-- `SHA256SUMS.linux` (For linux)
+- `SHA256SUMS.linux`
+- `SHA256SUMS.windows`
+- `SHA256SUMS.ci`
 
 > [!TIP]
-> On Windows, `sha256sum` is generally pre-installed by **Git for Windows**.
+> On Windows, `sha256sum` is included with Git for Windows (`Get-Command sha256sum`). PowerShell 7.x is required for `-Encoding utf8NoBOM`.
 
-* **Verify with**:
-
-```bash
-Get-Command sha256sum
-```
-
-* **Expected**:
+3. Run the suite:
 
 ```bash
-CommandType     Name                                               Version    Source
------------     ----                                               -------    ------
-Application     sha256sum.exe                                      0.0.0.0    C:\Program Files\Git\usr\bin\sha256sum...
+uv run tests/run_tests.py
 ```
 
-> [!NOTE]
-> You must use Windows PowerShell `v7.x` not the core which is `v5.1`. This is required for `-Encoding utf8NoBOM` to work.
->
-> See [Differences between Windows PowerShell 5.1 and PowerShell 7.x](https://learn.microsoft.com/en-us/powershell/scripting/whats-new/differences-from-windows-powershell?view=powershell-7.6) documentation.
+The initial run should **FAIL** against the unmodified `SHA256SUMS.LABEL` hashes because Heathen modifies the model. Without Step 2, the test directory is skipped because `run_tests.py` requires at least one `SHA256SUMS.*` file.
 
-3. Run the tests with:
-
-```bash
-uv run run_tests.py
-```
-
-The output hashes should **FAIL** against the `Valid hashes` in `SHA256SUMS.LABEL` file of the test model you added. This is **expected** since Heretic modifies the model. Without **Step 2**, the test model's folder will simply be ignored because it will not have a checksums file to compare against.
-
-4. After that, go to the output folder `TEST_MODEL_DIR/model` and re-generate the actual hashes based on the system you are using.
+4. Regenerate the expected hashes from the modified output folder `TEST_MODEL_DIR/model`:
 
 ```bash
 cd TEST_MODEL_DIR/model
-sha256sum -b * > ../SHA256SUMS.LABEL  # or use windows command.
+sha256sum -b * > ../SHA256SUMS.LABEL  # or use the PowerShell 7+ command on Windows
 ```
 
-5. Re-run the tests with:
+5. Re-run `uv run tests/run_tests.py` and confirm it passes locally.
 
-```bash
-uv run run_tests.py
-```
-
-This time, the tests should **PASS** because we added the new hashes which are *expected* to be reproduced on the same system.
-
-6. After that, push the `SHA256SUMS.LABEL` files and wait for the **GitHub CI** actions to run those tests.
-
-> [!NOTE]
-> The GitHub CI actions will run the tests only if your PR is targeting the `master` branch of Heretic.
-
-Since **PyTorch** does *not* guarantee exact cross-system reproducibility regardless of configuration, multiple valid hashes can be provided for each output file. The above update must be performed for each `TEST_MODEL_DIR` and on each type of system *(or at least your system plus the GitHub CI, e.g. Linux or Windows + GitHub CI)*.
-
-For this, copy the `Actual hash` value for *each* **unidentical** file into a new `SHA256SUMS.ci` file.
-
-7. After that, push the `SHA256SUMS.ci` files and wait for GitHub CI actions to re-run those tests.
-
-This time the tests *should* **PASS** because we added the new hashes which are *expected* to be reproduced on the CI.
-
-> [!NOTE]
-> The GitHub CI is usually non-deterministic across different Python versions on which we run the tests, probably due to their internal infrastructure.
->
-> Due to this, if the tests constantly fail due to hash mismatch for one or more Python versions *(e.g. Python 3.12 and Python 3.14)*, then you may add **alternate** hashes for the same system, i.e. for the GitHub CI.
->
-> For example, `SHA256SUMS.ci2` and `SHA256SUMS.ci3` files.
-
-## 2. Unit tests
-
-The unit tests are written with Python's built-in `unittest` framework.
-
-```bash
-cd tests
-python -m unittest
-```
+6. Since PyTorch does not guarantee identical floating-point bit patterns across hardware or OS builds, multiple valid hash files can be kept side by side (for example, `SHA256SUMS.linux`, `SHA256SUMS.windows`, `SHA256SUMS.ci`, `SHA256SUMS.ci2`). You can trigger the manual `reproducibility` workflow in GitHub Actions (`workflow_dispatch`) to verify CI hashes without blocking offline PR checks.

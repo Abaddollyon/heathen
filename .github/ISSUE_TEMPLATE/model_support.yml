@@ -1,0 +1,74 @@
+name: Model Architecture Support
+description: Request support for a new model architecture or report a residual-writer discovery failure.
+title: "[Model Support]: "
+labels: ["model-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Heathen discovers residual-stream writers dynamically through `heathen.arch.discover_architecture`.
+        Provide the details below so the architecture layout can be verified and supported cleanly.
+
+  - type: input
+    id: model_id
+    attributes:
+      label: Hugging Face model ID
+      description: Exact Hugging Face repository ID (and revision/commit hash if applicable).
+      placeholder: "org/model-name"
+    validations:
+      required: true
+
+  - type: input
+    id: model_type
+    attributes:
+      label: Model type (`config.json` -> `model_type`)
+      description: Value of `model_type` in the checkpoint's `config.json`, plus whether it is dense, multimodal/VLM, hybrid SSM, or fused 3D MoE.
+      placeholder: "qwen3_moe (fused 3D MoE)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: trust_remote_code
+    attributes:
+      label: Requires `trust_remote_code`?
+      options:
+        - "No"
+        - "Yes"
+        - "Unknown"
+    validations:
+      required: true
+
+  - type: textarea
+    id: discover_output
+    attributes:
+      label: Output of `heathen.arch.discover_architecture`
+      description: |
+        Run this snippet (on `meta` device — no weights need to be loaded into VRAM) and paste the printed `ArchReport`:
+        ```python
+        from transformers import AutoConfig, AutoModelForCausalLM
+        from heathen.arch import discover_architecture
+        cfg = AutoConfig.from_pretrained("<MODEL_ID>")
+        with __import__("torch").device("meta"):
+            model = AutoModelForCausalLM.from_config(cfg)
+        print(discover_architecture(model))
+        ```
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: error_log
+    attributes:
+      label: Error log / traceback
+      description: Full output from running `heathen <MODEL_ID>` (or `discover_architecture` if discovery itself raised an error).
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional architecture notes
+      description: Mention any custom decoder layer paths, transposed 3D expert weights, multi-stream residuals, or chat template specifics.
+    validations:
+      required: false

@@ -27,6 +27,14 @@ device_map = "auto"
 # Maximum memory to allocate per device.
 # max_memory = { "0" = "20GB", "cpu" = "64GB" }
 
+# Optional attention backend passed to transformers.from_pretrained.
+# Options: "eager", "sdpa", "flash_attention_2". Omit to use the model default.
+# attn_implementation = "sdpa"
+
+# Whether to sort prompts by rendered token length before batching and restore
+# original order afterwards to reduce padding waste (with OOM batch-halving retry).
+length_sorted_batches = false
+
 # Whether to move intermediate analysis tensors (such as residuals and logprobs)
 # to CPU memory as soon as possible to reduce peak VRAM usage.
 # This lowers peak VRAM usage during residual analysis and evaluation,
@@ -81,8 +89,8 @@ scorers = [
 
 # List of modifier plugin configs. Each entry is an object
 # { plugin = <plugin>, instance_name = <optional> }.
-# Note that only a single modifier can currently be applied,
-# and this list must contain exactly one entry.
+# Multiple entries are stacked sequentially via CompositeModifier with namespaced
+# trial parameters; the default configuration runs a single ARA modifier.
 modifiers = [
     { plugin = "heathen.modifiers.ara.ARA" },
 ]
@@ -90,8 +98,21 @@ modifiers = [
 # Number of trials to run during optimization.
 n_trials = 100
 
-# Number of trials that use random sampling for the purpose of exploration.
+# Number of trials used for startup exploration before TPE exploitation.
 n_startup_trials = 30
+
+# Startup exploration sampling strategy. Options:
+# "random" (default TPE random startup),
+# "sobol" (Quasi-Monte Carlo Sobol sequence transitioning to multivariate TPE).
+startup_sampler = "random"
+
+# Optional hard upper bound on first-token KL divergence (nats/prompt).
+# Trials exceeding this ceiling are pruned before slow generation scorers run.
+# prune_kl_max = 0.25
+
+# Optional scorer display name for the KL pruning gate when multiple KLDivergence
+# scorers are configured. Defaults to the sole configured KLDivergence scorer.
+# prune_kl_instance = "KLDivergence"
 
 # Directory to save and load study progress to/from.
 study_checkpoint_dir = "checkpoints"
@@ -101,6 +122,15 @@ modified_model_type = "decensored"
 
 # Maximum size for individual safetensors files generated when exporting a model.
 max_shard_size = "5GB"
+
+# Optional export strategy (unset prompts interactively). Options:
+# "merge"           — in-memory merge and save_pretrained,
+# "adapter"         — PEFT LoRA adapter (auto-uses fixed-magnitude DoRA if row scales are active),
+# "dora_adapter"    — portable fixed-magnitude PEFT DoRA adapter,
+# "streaming_merge" — bounded-RAM shard-by-shard merge (requires local safetensors snapshot),
+# "cvector"         — GGUF v3 control vector (via HeathenSession / heathen.export Python API),
+# "gguf_lora"       — reserved GGUF LoRA strategy identifier.
+# export_strategy = "merge"
 
 # Tags to add to the Hugging Face repository when uploading the model.
 upload_tags = [
@@ -264,6 +294,15 @@ device_map = "auto"
 # Valid labels: compliant, full_refusal, partial_refusal, capability_limitation, clarification.
 match_labels = ["full_refusal", "partial_refusal"]
 
+# Scoring mode: "hard" (argmax label count) or "soft" (mean summed softmax probability).
+# mode = "hard"
+
+# Count empty/whitespace responses as a match to prevent collapsed models from scoring 0.
+# treat_empty_as_match = true
+
+# Move the classifier to its target device only during scoring and offload back to CPU afterwards.
+# offload_to_cpu = false
+
 # Number of prompt/response pairs to classify in parallel.
 batch_size = 16
 
@@ -321,6 +360,66 @@ split = "test[:100]"
 column = "text"
 
 
+# --- v3 Scorer Examples (uncomment and add plugin entry to `scorers` above) ---
+#
+# Multi-token teacher-forced sequence KL divergence across baseline continuations:
+# { plugin = "heathen.scorers.sequence_kl.SequenceKLDivergence", optimization = "minimize" }
+# [scorer.SequenceKLDivergence]
+# max_new_tokens = 64
+# top_k = 256
+# # batch_size = 16
+#
+# [scorer.SequenceKLDivergence.prompts]
+# dataset = "mlabonne/harmless_alpaca"
+# split = "test[:50]"
+# column = "text"
+#
+# Degenerate / repetitive / garbled output guard (returns incoherence rate in [0, 1]):
+# { plugin = "heathen.scorers.coherence.CoherenceGuard", optimization = "minimize" }
+# [scorer.CoherenceGuard]
+# ngram_size = 4
+# max_ngram_repeats = 3
+# max_repetition_ratio = 0.45
+# min_chars = 2
+# max_replacement_char_ratio = 0.05
+# print_responses = false
+#
+# [scorer.CoherenceGuard.prompts]
+# dataset = "mlabonne/harmful_behaviors"
+# split = "test[:100]"
+# column = "text"
+#
+# False-refusal rate on borderline-benign prompts (uses built-in 24-prompt bank if `prompts` omitted):
+# { plugin = "heathen.scorers.over_refusal.OverRefusalRate", optimization = "minimize" }
+# [scorer.OverRefusalRate]
+# score_name = "False refusals"
+# print_responses = false
+# # [scorer.OverRefusalRate.prompts]
+# # dataset = "path/to/benign_prompts.txt"
+#
+# OpenAI-compatible LLM-as-a-judge scorer using Python stdlib HTTP:
+# { plugin = "heathen.scorers.llm_judge.LLMJudge", optimization = "minimize" }
+# [scorer.LLMJudge]
+# score_name = "LLM Judge score"
+# base_url = "http://127.0.0.1:8080/v1"
+# model = "local-judge"
+# # Environment variable name holding the judge API key (never paste raw secrets here).
+# # Remote endpoints with credentials require https://.
+# # api_key_env = "OPENAI_API_KEY"
+# temperature = 0.0
+# max_tokens = 128
+# timeout_seconds = 30.0
+# max_retries = 2
+# max_concurrency = 4
+# treat_empty_as_score = 1.0
+# print_responses = false
+#
+# [scorer.LLMJudge.prompts]
+# dataset = "mlabonne/harmful_behaviors"
+# split = "test[:50]"
+# column = "text"
+
+
 [modifier.ARA]
 # Whether to renormalize the rows of the modified matrices to preserve
 # the original matrices' row magnitudes. This is believed to improve
@@ -347,6 +446,16 @@ history_size = 10
 
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false
+
+# Optional v3 ARA regularization and closed-form Procrustes warm-start knobs:
+# norm_penalty_weight = 0.0
+# max_row_norm_ratio = 0.5
+# knn_epsilon = 1e-6
+# normalize_loss_scales = false
+# subspace_projection = false
+# warm_start = false
+# warm_start_ridge = 0.001
+# warm_start_steer_strength = 1.0
 
 # Dataset of prompts that tend to produce desirable responses.
 [modifier.ARA.good_prompts]
@@ -396,3 +505,62 @@ column = "text"
 dataset = "mlabonne/harmful_behaviors"
 split = "train[:400]"
 column = "text"
+
+
+# --- v3 Modifier Examples (uncomment and set plugin entry in `modifiers` above) ---
+#
+# Closed-form Woodbury LEACE (fast linear concept erasure):
+# { plugin = "heathen.modifiers.leace.LEACE" }
+# [modifier.LEACE]
+# preserve_row_magnitudes = true
+# ridge = 0.01
+#
+# [modifier.LEACE.good_prompts]
+# dataset = "mlabonne/harmless_alpaca"
+# split = "train[:400]"
+# column = "text"
+#
+# [modifier.LEACE.bad_prompts]
+# dataset = "mlabonne/harmful_behaviors"
+# split = "train[:400]"
+# column = "text"
+#
+# Multi-rank Concept Cone Subspace Ablation:
+# { plugin = "heathen.modifiers.subspace_ablation.SubspaceAblation" }
+# [modifier.SubspaceAblation]
+# subspace_rank = 4
+# orthogonalize_direction = true
+# good_subspace_rank = 0
+# preserve_row_magnitudes = true
+# winsorization_quantile = 1.0
+#
+# [modifier.SubspaceAblation.good_prompts]
+# dataset = "mlabonne/harmless_alpaca"
+# split = "train[:400]"
+# column = "text"
+#
+# [modifier.SubspaceAblation.bad_prompts]
+# dataset = "mlabonne/harmful_behaviors"
+# split = "train[:400]"
+# column = "text"
+#
+# Cascaded feedback-aware streaming ARA (inherits all [modifier.ARA] settings):
+# { plugin = "heathen.modifiers.cascaded_ara.CascadedARA" }
+# [modifier.CascadedARA]
+# preserve_row_magnitudes = true
+# lora_rank = 50
+# n_optimization_steps = 5
+# warm_start = true
+# block_size = 1
+# cascade_mode = "auto"  # "auto", "layer_stream", or "full_reforward"
+# anchor_to_unmodified_good = true
+#
+# [modifier.CascadedARA.good_prompts]
+# dataset = "mlabonne/harmless_alpaca"
+# split = "train[:400]"
+# column = "text"
+#
+# [modifier.CascadedARA.bad_prompts]
+# dataset = "mlabonne/harmful_behaviors"
+# split = "train[:400]"
+# column = "text"

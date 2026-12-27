@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, main, v3-dev]
   pull_request:
-    branches: [master]
+    branches: [master, main, v3-dev]
+  workflow_dispatch:
 
 jobs:
   checks:
@@ -13,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - name: Check out code
@@ -40,21 +41,69 @@ jobs:
       - name: Check typing
         run: uv run ty check --output-format=github --error-on-warning .
 
-      - name: Run tests
+      - name: Smoke-check CLI
         env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: uv run heathen --help > /dev/null
+
+      - name: Run unit and integration tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
           PYTHONUNBUFFERED: "1"
-        run: |
-          uv run python -m unittest discover -s tests -p 'test_*.py'
-          uv run tests/run_tests.py 2>&1
+        run: uv run python -B -m unittest discover -s tests -p 'test_*.py'
 
       - name: Build package
         run: uv build
 
       - name: Verify build artifacts
+        shell: bash
         run: |
+          set -euo pipefail
           if [ ! -d "dist" ]; then
             echo "Build failed: 'dist' directory not found."
             exit 1
           fi
-          echo "Build artifacts found:"
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Build failed: no .whl artifact found in dist/."
+            exit 1
+          fi
+          if [ "${#sdists[@]}" -eq 0 ]; then
+            echo "Build failed: no .tar.gz artifact found in dist/."
+            exit 1
+          fi
+          echo "Build artifacts verified:"
           ls -l dist/
+
+  # Model-downloading reproducibility tests (`tests/run_tests.py`) fetch tiny
+  # checkpoints from Hugging Face and validate SHA-256 weight hashes. They are
+  # isolated into an explicit workflow_dispatch job so offline PR checks do not
+  # flake on external hub availability or cross-runner floating-point drift.
+  reproducibility:
+    name: Reproducibility suite (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Run reproducibility tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUNBUFFERED: "1"
+        run: uv run tests/run_tests.py 2>&1

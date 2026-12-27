@@ -1,0 +1,90 @@
+name: Bug Report
+description: Report a crash, numerical mismatch, or unexpected behavior in Heathen.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please fill out the environment and reproduction details below.
+        Remove any API keys, tokens, or private filesystem paths before submitting.
+
+  - type: input
+    id: heathen_version
+    attributes:
+      label: Heathen version / commit
+      description: Output of `python -c "import importlib.metadata as m; print(m.version('heathen-llm'))"` or `git rev-parse --short HEAD`.
+      placeholder: "3.0.0.dev0 (commit 2562d5e)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: package_versions
+    attributes:
+      label: Python & core package versions
+      description: Include OS plus versions of Python, PyTorch, Transformers, and PEFT.
+      placeholder: |
+        OS: Ubuntu 24.04
+        Python: 3.12.13
+        PyTorch: 2.10.0+cu130
+        Transformers: 5.18.0
+        PEFT: 0.21.0
+    validations:
+      required: true
+
+  - type: input
+    id: accelerator
+    attributes:
+      label: GPU / accelerator
+      description: Device model, VRAM, and driver / CUDA / ROCm / MPS version (or CPU-only).
+      placeholder: "NVIDIA RTX 3060 (12 GB), CUDA 13.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: attn_backend
+    attributes:
+      label: Attention backend (`attn_implementation`)
+      description: Select the attention implementation configured for the run.
+      options:
+        - "default (unset)"
+        - "sdpa"
+        - "flash_attention_2"
+        - "eager"
+    validations:
+      required: true
+
+  - type: input
+    id: model_id
+    attributes:
+      label: Model ID, dtype, and quantization
+      description: Hugging Face model ID (plus revision if pinned) or architecture description, dtype, and quantization mode (`none` or `bnb_4bit`).
+      placeholder: "Qwen/Qwen2.5-1.5B-Instruct (bfloat16, quantization = none)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_snippet
+    attributes:
+      label: Configuration snippet and CLI flags
+      description: Paste the relevant `config.toml` section and command invoked. Do not include secrets or API keys.
+      render: toml
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce & expected vs. actual behavior
+      description: Describe the exact steps to trigger the issue, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Full traceback / log output
+      description: Paste the complete traceback or error output (re-run with `print_debug_information = true` if helpful).
+      render: shell
+    validations:
+      required: true
