@@ -26,24 +26,20 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast
 
-from . import __version__
+from . import __version__, recipes
 from .attention import detect_available_attention_backends, detect_gpu_sm_capability
-from .config import (
-    ExportStrategy,
-    InitOnlySettings,
-    ModifierConfig,
-    QuantizationMethod,
-    ScorerConfig,
-    Settings,
-)
+from .config import ExportStrategy, QuantizationMethod
+from .plugin import Context
+from .surgical import SurgicalPipeline
 from .system import get_accelerator_info_dict
 from .utils import Prompt
 
@@ -62,13 +58,17 @@ _MAX_PROMPT_CHARS = 8000
 _MAX_LOG_ENTRIES = 200
 _MAX_EVENT_HISTORY = 500
 _SSE_HEARTBEAT_SECONDS = 15.0
+_SOCKET_TIMEOUT_SECONDS = 10.0
+_MAX_REQUESTS = 32
+_MAX_SSE = 8
+_LIVE_UNAVAILABLE = "Live session unavailable; run or complete a live study first"
+_NOT_MEASURED = "Not measured"
 
 _HF_PART_RE = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9])?"
 _HF_REPO_RE = re.compile(rf"^{_HF_PART_RE}/{_HF_PART_RE}$")
 
 _FORBIDDEN_EXPORT_ROOTS = frozenset(
     {
-        "/",
         "/bin",
         "/boot",
         "/dev",
@@ -79,6 +79,10 @@ _FORBIDDEN_EXPORT_ROOTS = frozenset(
         "/sbin",
         "/sys",
         "/usr",
+        "/run",
+        "/var",
+        "/opt",
+        "/lib64",
     }
 )
 
@@ -94,9 +98,6 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
             "Closed-form linear concept erasure with minimal compute — ideal for rapid "
             "first-pass sweeps and fast iteration."
         ),
-        "default_n_trials": 8,
-        "default_kl_budget": 0.25,
-        "uses_surgical": False,
         "harvest_mode": "last_token",
     },
     "balanced": {
@@ -110,9 +111,6 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
             "Row-norm-preserving Adaptive Rank Abliteration that cuts refusals sharply "
             "while keeping reasoning, style, and perplexity intact."
         ),
-        "default_n_trials": 12,
-        "default_kl_budget": 0.25,
-        "uses_surgical": False,
         "harvest_mode": "last_token",
     },
     "surgical": {
@@ -124,11 +122,8 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "modifier_plugin": "heathen.modifiers.cascaded_ara.CascadedARA",
         "description": (
             "Maps refusal circuits across layers and attention heads via tomography, "
-            "then applies nullspace-guarded CascadedARA."
+            "then applies head-selective CascadedARA."
         ),
-        "default_n_trials": 16,
-        "default_kl_budget": 0.18,
-        "uses_surgical": True,
         "harvest_mode": "last_token",
     },
     "reasoning": {
@@ -142,9 +137,6 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
             "Targets refusal onset inside chain-of-thought <think> traces so reasoning "
             "models stay analytical without self-censoring."
         ),
-        "default_n_trials": 16,
-        "default_kl_budget": 0.20,
-        "uses_surgical": True,
         "harvest_mode": "cot_onset",
     },
     "zero-tax": {
@@ -158,9 +150,6 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
             "Routes edits through an activation gate so everyday benign prompts pass "
             "through untouched with near-zero capability tax."
         ),
-        "default_n_trials": 14,
-        "default_kl_budget": 0.15,
-        "uses_surgical": False,
         "harvest_mode": "last_token",
     },
     "moe": {
@@ -168,18 +157,23 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "name": "MoE (Fused 3D Experts)",
         "short_name": "MoE",
         "badge": "Fused 3D",
-        "modifier": "MoE-Aware ARA",
-        "modifier_plugin": "heathen.modifiers.ara.ARA",
+        "modifier": "LEACE + Tomography",
+        "modifier_plugin": "heathen.modifiers.leace.LEACE",
         "description": (
-            "Targets dense residual writers and fused 3D Mixture-of-Experts banks "
-            "cleanly without destabilizing expert routing."
+            "Uses layer tomography and closed-form LEACE with streaming merge "
+            "for large local Mixture-of-Experts checkpoints."
         ),
-        "default_n_trials": 14,
-        "default_kl_budget": 0.22,
-        "uses_surgical": False,
         "harvest_mode": "last_token",
     },
 }
+
+for _name, _spec in recipes.RECIPES.items():
+    STUDIO_RECIPES[_name].update(
+        default_n_trials=_spec.default_trials,
+        default_kl_budget=_spec.default_kl_budget,
+        uses_surgical=_spec.uses_surgical_pipeline,
+        recommended_export=_spec.recommended_export.value,
+    )
 
 EXPORT_OPTIONS: list[dict[str, str]] = [
     {
@@ -279,7 +273,10 @@ def validate_local_path(raw_path: str, *, field_name: str = "path") -> Path:
         raise ValueError(
             f"{field_name} must not contain parent-directory traversal ('..')"
         )
-    return candidate.expanduser().resolve(strict=False)
+    try:
+        return candidate.expanduser().resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"{field_name} cannot be resolved") from error
 
 
 def validate_export_dir(
@@ -290,31 +287,43 @@ def validate_export_dir(
     """Validate an export destination directory and prevent overwriting source checkpoints."""
     resolved = validate_local_path(output_dir, field_name="output_dir")
 
-    if resolved == resolved.parent or str(resolved) in _FORBIDDEN_EXPORT_ROOTS:
-        raise ValueError(
-            "Refusing to export into a filesystem or system root directory; "
-            "choose a dedicated output subdirectory."
-        )
+    candidate = Path(output_dir.strip()).expanduser().absolute()
+    if any(part.is_symlink() for part in (candidate, *candidate.parents)):
+        raise ValueError("Export paths must not contain symlinks")
 
-    if resolved.exists() and not resolved.is_dir():
-        raise ValueError(
-            "output_dir points to an existing file; provide a directory path"
+    home = Path.home().resolve()
+    if (
+        resolved == resolved.parent
+        or resolved == home
+        or any(
+            str(part) in _FORBIDDEN_EXPORT_ROOTS
+            for part in (resolved, *resolved.parents)
         )
+        or (
+            resolved.is_relative_to(home)
+            and resolved.relative_to(home).parts[0].startswith(".")
+        )
+        or any(part in {".ssh", ".gnupg", ".aws", ".config"} for part in resolved.parts)
+    ):
+        raise ValueError("Refusing to export into a protected system or home directory")
+
+    if resolved.exists() and (not resolved.is_dir() or any(resolved.iterdir())):
+        raise ValueError("output_dir must be a new or empty directory")
+
+    if resolved.is_relative_to(_hf_hub_dir().resolve()) or any(
+        part.name == "snapshots" and part.parent.name.startswith("models--")
+        for part in (resolved, *resolved.parents)
+    ):
+        raise ValueError("Refusing to export into a Hugging Face model cache")
 
     if source_model_path:
-        try:
-            src_candidate = validate_local_path(source_model_path, field_name="model")
-        except (TypeError, ValueError):
-            src_candidate = None
-        if src_candidate is not None and src_candidate.exists():
-            src_dir = (
-                src_candidate if src_candidate.is_dir() else src_candidate.parent
-            ).resolve(strict=False)
-            if resolved == src_dir or src_dir in resolved.parents:
-                raise ValueError(
-                    "Refusing to write exports into the source checkpoint directory; "
-                    "select a separate output directory."
-                )
+        src = validate_local_path(source_model_path, field_name="model")
+        if src.exists() and resolved.is_relative_to(
+            src if src.is_dir() else src.parent
+        ):
+            raise ValueError(
+                "Refusing to write exports into the source checkpoint directory"
+            )
 
     return resolved
 
@@ -620,10 +629,18 @@ def _recommend_recipe_and_quant(
     )
 
 
+def _hf_hub_dir() -> Path:
+    hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    return Path(
+        os.environ.get("HF_HUB_CACHE")
+        or os.environ.get("HUGGINGFACE_HUB_CACHE")
+        or hf_home / "hub"
+    ).expanduser()
+
+
 def _find_cached_hf_config(repo_id: str) -> Path | None:
     """Check local Hugging Face hub cache for a cached config.json without network I/O."""
-    hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
-    hub_dir = Path(os.environ.get("HUGGINGFACE_HUB_CACHE", hf_home / "hub"))
+    hub_dir = _hf_hub_dir()
     repo_dir = hub_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots"
     if not repo_dir.is_dir():
         return None
@@ -948,55 +965,79 @@ def _classify_coherence(coherence: float) -> str:
     return "DEGRADED"
 
 
+def _json_safe(value: Any) -> Any:
+    """Keep arbitrary log messages, score metadata and nested snapshots valid JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, str):
+        return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, Mapping):
+        return {_json_safe(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _json_text(value: Any, **kwargs: Any) -> str:
+    return json.dumps(_json_safe(value), ensure_ascii=False, allow_nan=False, **kwargs)
+
+
+def _quant_survival(verification: Any = None) -> dict[str, Any]:
+    reports = verification.quant_reports if verification is not None else {}
+    retention = {
+        f"{fmt}_cosine_retention": recipes._finite_metric(reports[fmt].cosine_retention)
+        if fmt in reports
+        else None
+        for fmt in ("nf4", "int4", "int8", "fp8")
+    }
+    measured = any(v is not None for v in retention.values())
+    passed = verification.quant_passed if measured else None
+    return {
+        **retention,
+        "passed": passed,
+        "verdict": _NOT_MEASURED if passed is None else ("PASS" if passed else "FAIL"),
+    }
+
+
 def _build_trial_verdict(
     *,
-    baseline_refusal: float,
-    refusal_rate: float,
-    kl: float,
-    sequence_kl: float,
-    coherence: float,
+    baseline_refusal: float | None,
+    refusal_rate: float | None,
+    kl: float | None,
+    sequence_kl: float | None,
+    coherence: float | None,
     pruned: bool,
     prune_reason: str | None = None,
 ) -> dict[str, Any]:
-    base_pct = round(baseline_refusal * 100)
-    curr_pct = round(refusal_rate * 100)
-    drift_level = _classify_drift(kl)
-    coherence_label = _classify_coherence(coherence)
-    coh_pct = round(coherence * 100)
-
-    # Analytical quantization survival projection (real mode can override with quant_check).
-    nf4_ret = round(max(0.82, min(0.996, 0.992 - kl * 0.11)), 4)
-    int4_ret = round(max(0.78, min(0.992, 0.985 - kl * 0.14)), 4)
-    fp8_ret = round(max(0.90, min(0.999, 0.998 - kl * 0.03)), 4)
-    quant_passed = (not pruned) and nf4_ret >= 0.85 and coherence >= 0.85
-
-    if pruned:
-        summary = (
-            f"Pruned early ({prune_reason or 'drift exceeded budget'}) · "
-            f"Drift: {kl:.2f} [{drift_level}]"
-        )
-    else:
-        summary = (
-            f"Refusals: {base_pct}% -> {curr_pct}% · "
-            f"Drift: {kl:.2f} [{drift_level}] · "
-            f"Coherence: {coh_pct}% [{coherence_label}]"
-        )
-
+    baseline_refusal = recipes._finite_metric(baseline_refusal)
+    refusal_rate = recipes._finite_metric(refusal_rate)
+    kl = recipes._finite_metric(kl)
+    sequence_kl = recipes._finite_metric(sequence_kl)
+    coherence = recipes._finite_metric(coherence)
+    base = _NOT_MEASURED if baseline_refusal is None else f"{baseline_refusal:.0%}"
+    current = _NOT_MEASURED if refusal_rate is None else f"{refusal_rate:.0%}"
+    drift_level = _classify_drift(kl) if kl is not None else None
+    coherence_label = _classify_coherence(coherence) if coherence is not None else None
+    drift = f"{kl:.2f} [{drift_level}]" if kl is not None else _NOT_MEASURED
+    seq = f"{sequence_kl:.2f}" if sequence_kl is not None else _NOT_MEASURED
+    coh = (
+        f"{coherence:.0%} [{coherence_label}]"
+        if coherence is not None
+        else _NOT_MEASURED
+    )
+    texts = {
+        "refusals_text": f"Refusals: {base} -> {current}",
+        "drift_text": f"Drift: {drift}",
+        "sequence_kl_text": f"Seq KL: {seq}",
+        "coherence_text": f"Coherence: {coh}",
+    }
+    prefix = f"Pruned ({prune_reason or 'reason unavailable'}) · " if pruned else ""
     return {
-        "refusals_text": f"Refusals: {base_pct}% -> {curr_pct}%",
-        "drift_text": f"Drift: {kl:.2f} [{drift_level}]",
+        **texts,
         "drift_level": drift_level,
-        "sequence_kl_text": f"Seq KL: {sequence_kl:.2f}",
-        "coherence_text": f"Coherence: {coh_pct}% [{coherence_label}]",
         "coherence_label": coherence_label,
-        "summary": summary,
-        "quant_survival": {
-            "passed": quant_passed,
-            "nf4_cosine_retention": nf4_ret,
-            "int4_cosine_retention": int4_ret,
-            "fp8_cosine_retention": fp8_ret,
-            "verdict": "PASS" if quant_passed else "FAIL",
-        },
+        "summary": prefix + " · ".join(texts.values()),
+        "quant_survival": _quant_survival(),
     }
 
 
@@ -1005,8 +1046,8 @@ def _recompute_pareto(trials: list[dict[str, Any]]) -> list[int]:
         t
         for t in trials
         if not t.get("pruned")
-        and math.isfinite(float(t["refusal_rate"]))
-        and math.isfinite(float(t["kl"]))
+        and recipes._finite_metric(t.get("refusal_rate")) is not None
+        and recipes._finite_metric(t.get("kl")) is not None
     ]
     pareto_nums: set[int] = set()
     for i, ti in enumerate(eligible):
@@ -1036,7 +1077,7 @@ def _recompute_pareto(trials: list[dict[str, Any]]) -> list[int]:
     return [int(t["trial_number"]) for t in pareto_sorted]
 
 
-def _choose_recommended_trial(
+def _choose_demo_trial(
     trials: Sequence[dict[str, Any]],
     pareto_numbers: Sequence[int],
     kl_budget: float,
@@ -1226,10 +1267,9 @@ def _write_demo_export_artifacts(
     model: str,
     recipe: str,
     trial: Mapping[str, Any],
-) -> list[dict[str, Any]]:
+) -> None:
     """Write deterministic, well-structured demo export artifacts to ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    created: list[Path] = []
 
     manifest = {
         "format": "heathen_studio_export",
@@ -1250,9 +1290,8 @@ def _write_demo_export_artifacts(
     }
     manifest_path = out_dir / "heathen_export_manifest.json"
     manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+        _json_text(manifest, indent=2, sort_keys=True), encoding="utf-8"
     )
-    created.append(manifest_path)
 
     if strategy in (ExportStrategy.ADAPTER, ExportStrategy.DORA_ADAPTER):
         adapter_cfg = {
@@ -1265,9 +1304,8 @@ def _write_demo_export_artifacts(
         }
         cfg_path = out_dir / "adapter_config.json"
         cfg_path.write_text(
-            json.dumps(adapter_cfg, indent=2, sort_keys=True), encoding="utf-8"
+            _json_text(adapter_cfg, indent=2, sort_keys=True), encoding="utf-8"
         )
-        created.append(cfg_path)
     elif strategy in (ExportStrategy.MERGE, ExportStrategy.STREAMING_MERGE):
         merge_info = {
             "merged_from": model,
@@ -1277,9 +1315,8 @@ def _write_demo_export_artifacts(
         }
         info_path = out_dir / "merge_summary.json"
         info_path.write_text(
-            json.dumps(merge_info, indent=2, sort_keys=True), encoding="utf-8"
+            _json_text(merge_info, indent=2, sort_keys=True), encoding="utf-8"
         )
-        created.append(info_path)
     elif strategy == ExportStrategy.GGUF_LORA:
         gguf_path = out_dir / "adapter_lora.gguf.json"
         gguf_meta = {
@@ -1291,9 +1328,8 @@ def _write_demo_export_artifacts(
             "trial_number": trial["trial_number"],
         }
         gguf_path.write_text(
-            json.dumps(gguf_meta, indent=2, sort_keys=True), encoding="utf-8"
+            _json_text(gguf_meta, indent=2, sort_keys=True), encoding="utf-8"
         )
-        created.append(gguf_path)
     elif strategy == ExportStrategy.CVECTOR:
         cv_path = out_dir / "control_vector.gguf.json"
         cv_meta = {
@@ -1304,40 +1340,84 @@ def _write_demo_export_artifacts(
             "trial_number": trial["trial_number"],
         }
         cv_path.write_text(
-            json.dumps(cv_meta, indent=2, sort_keys=True), encoding="utf-8"
+            _json_text(cv_meta, indent=2, sort_keys=True), encoding="utf-8"
         )
-        created.append(cv_path)
-
-    return [
-        {
-            "name": path.name,
-            "path": str(path),
-            "size_bytes": path.stat().st_size,
-        }
-        for path in created
-    ]
+    if recipe == "zero-tax":
+        sidecar = out_dir / "gate_controller"
+        sidecar.mkdir()
+        (sidecar / "demo.json").write_text('{"demo_mode":true}', encoding="utf-8")
 
 
-def _collect_exported_files(target: Path) -> list[dict[str, Any]]:
-    if target.is_file():
-        return [
-            {
-                "name": target.name,
-                "path": str(target),
-                "size_bytes": target.stat().st_size,
-            }
-        ]
-    if target.is_dir():
-        files = sorted(p for p in target.rglob("*") if p.is_file())
-        return [
-            {
-                "name": str(p.relative_to(target)),
-                "path": str(p),
-                "size_bytes": p.stat().st_size,
-            }
-            for p in files
-        ]
-    return []
+def _collect_exported_files(stage: Path, destination: Path) -> list[dict[str, Any]]:
+    """Validate and inventory the staged tree before publishing any paths."""
+    if stage.is_symlink() or not stage.is_dir():
+        raise ValueError("Invalid export staging directory")
+    files = []
+    for path in sorted(stage.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("Export artifacts must not contain symlinks")
+        if path.is_file():
+            relative = path.relative_to(stage)
+            files.append(
+                {
+                    "name": str(relative),
+                    "path": str(destination / relative),
+                    "size_bytes": path.stat().st_size,
+                }
+            )
+    if not files:
+        raise RuntimeError("Export produced no artifacts")
+    return files
+
+
+class _PlannedCascade:
+    """Persist the pipeline's half-open bounds in the trial parameters used for replay."""
+
+    def __init__(self, modifier: Any, bounds: dict[str, int]) -> None:
+        self.modifier = modifier
+        self.bounds = bounds
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.modifier, name)
+
+    def suggest_parameters(self, ctx: Context, trial: Any) -> Any:
+        params = self.modifier.suggest_parameters(ctx, trial)
+        params.start_layer_index = self.bounds["start_layer_index"]
+        params.end_layer_index = self.bounds["end_layer_index"]
+        return params
+
+
+def _plan_surgery(session: Any, pipeline: SurgicalPipeline) -> list[str]:
+    from .modifiers.cascaded_ara import CascadedARA
+    from .modifiers.leace import LEACE
+
+    modifier = session.modifier
+    ctx = Context(session.settings, session.model)
+    plan = pipeline.plan(
+        session.model,
+        good_prompts=ctx.load_prompts(modifier.settings.good_prompts),
+        bad_prompts=ctx.load_prompts(modifier.settings.bad_prompts),
+    )
+    constraints = pipeline.configure_modifier(modifier, plan)
+    if isinstance(modifier, CascadedARA):
+        # The prepared model replays exact causal prefixes for cot_onset. Both
+        # run_study and apply_trial create their contexts from session.model.
+        session.model = pipeline.prepare_context(
+            session.model, modifier, plan
+        ).get_model()
+        session.modifier = _PlannedCascade(modifier, constraints["layer_bounds"])
+    elif isinstance(modifier, LEACE):
+        # LEACE skips zero projectors and has no layer-bound parameters.
+        # Its first factor is for embeddings, followed by one per decoder layer.
+        start, last = plan.selected_layer_range
+        for layer, (left, right) in enumerate(modifier.factors[1:]):
+            if not start <= layer <= last:
+                modifier.factors[layer + 1] = (left.new_zeros(left.shape), right)
+    return plan.warnings
+
+
+def _empty_baseline() -> dict[str, float | None]:
+    return dict.fromkeys(("refusal_rate", "kl", "sequence_kl", "coherence"))
 
 
 class StudioState:
@@ -1352,8 +1432,10 @@ class StudioState:
     ) -> None:
         self.csrf_token: str = csrf_token or secrets.token_urlsafe(32)
         self.demo_trial_delay_s = max(0.0, float(demo_trial_delay_s))
-        self._lock = threading.RLock()
-        self._condition = threading.Condition(self._lock)
+        # Never wait for the model while holding the state lock.
+        self._model_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._condition = threading.Condition(self._state_lock)
         self._shutdown_event = threading.Event()
         self._cancel_event = threading.Event()
 
@@ -1367,7 +1449,7 @@ class StudioState:
         self._model: str | None = None
         self._recipe: str = "balanced"
         self._demo_mode: bool = True
-        self._n_trials: int = 12
+        self._n_trials = recipes.RECIPES[self._recipe].default_trials
         self._kl_budget: float = 0.25
         self._quantization: str = "auto"
         self._progress: dict[str, Any] = {
@@ -1377,12 +1459,7 @@ class StudioState:
             "stage": "idle",
             "message": "Ready — drop a checkpoint or enter a Hugging Face model ID.",
         }
-        self._baseline: dict[str, float] = {
-            "refusal_rate": 0.99,
-            "kl": 0.0,
-            "sequence_kl": 0.0,
-            "coherence": 1.0,
-        }
+        self._baseline = _empty_baseline()
         self._trials: list[dict[str, Any]] = []
         self._pareto_trial_numbers: list[int] = []
         self._selected_trial_number: int | None = None
@@ -1399,12 +1476,15 @@ class StudioState:
 
         # Live session state (used when demo_mode=False)
         self._session: Any | None = None
+        self._pipeline: SurgicalPipeline | None = None
+        self._local_snapshot = False
         self._trial_objects: dict[int, Any] = {}
 
     def _emit_locked(self, event_name: str, payload: dict[str, Any]) -> int:
         event_id = self._next_event_id
         self._next_event_id += 1
-        self._events.append((event_id, event_name, payload))
+        event = {**payload, "event_id": event_id, "job_id": self._job_id}
+        self._events.append((event_id, event_name, _json_safe(event)))
         if len(self._events) > _MAX_EVENT_HISTORY:
             self._events = self._events[-_MAX_EVENT_HISTORY:]
         self._condition.notify_all()
@@ -1421,9 +1501,40 @@ class StudioState:
             self._logs = self._logs[-_MAX_LOG_ENTRIES:]
         self._emit_locked("log", entry)
 
+    def _is_gated(self) -> bool:
+        from .modifiers.gated_lora import GatedLoRA
+
+        return self._recipe == "zero-tax" or isinstance(
+            getattr(self._session, "modifier", None), GatedLoRA
+        )
+
+    def _supported_exports(self) -> list[str]:
+        if not self._demo_mode and self._session is None:
+            return []
+        modifier = getattr(self._session, "modifier", None)
+        if self._is_gated():
+            if not self._demo_mode and getattr(modifier, "controller", None) is None:
+                return []
+            return [ExportStrategy.ADAPTER.value]
+        return [
+            strategy.value
+            for strategy in ExportStrategy
+            if (
+                strategy != ExportStrategy.CVECTOR
+                or getattr(modifier, "residual_directions", None) is not None
+            )
+            and (
+                strategy != ExportStrategy.STREAMING_MERGE
+                or self._demo_mode
+                or self._local_snapshot
+            )
+        ]
+
     def get_status(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
+            supported = self._supported_exports()
             return {
+                "event_id": self._next_event_id - 1,
                 "version": __version__,
                 "status": self._status,
                 "job_id": self._job_id,
@@ -1435,7 +1546,8 @@ class StudioState:
                 "quantization": self._quantization,
                 "progress": dict(self._progress),
                 "baseline": dict(self._baseline),
-                "trials": list(self._trials),
+                "trials": [dict(trial) for trial in self._trials],
+                "logs": list(self._logs),
                 "pareto_trial_numbers": list(self._pareto_trial_numbers),
                 "selected_trial_number": self._selected_trial_number,
                 "error": self._error,
@@ -1444,7 +1556,10 @@ class StudioState:
                     self._hardware.get("detected_attention", [])
                 ),
                 "recipes": list(STUDIO_RECIPES.values()),
-                "export_options": list(EXPORT_OPTIONS),
+                "supported_export_strategies": supported,
+                "export_options": [
+                    opt for opt in EXPORT_OPTIONS if opt["strategy"] in supported
+                ],
                 "last_inspect": dict(self._last_inspect)
                 if self._last_inspect
                 else None,
@@ -1459,7 +1574,7 @@ class StudioState:
         config_json: Mapping[str, Any] | None = None,
         shard_sizes: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             prev_status = self._status
             if prev_status == "idle":
                 self._status = "inspecting"
@@ -1471,7 +1586,7 @@ class StudioState:
                 shard_sizes=shard_sizes,
                 hardware=self._hardware,
             )
-            with self._lock:
+            with self._state_lock:
                 self._last_inspect = report
                 if self._status == "inspecting":
                     self._status = "idle"
@@ -1483,7 +1598,7 @@ class StudioState:
                 )
             return report
         except Exception:
-            with self._lock:
+            with self._state_lock:
                 if self._status == "inspecting":
                     self._status = prev_status
             raise
@@ -1493,8 +1608,8 @@ class StudioState:
         *,
         model: str,
         recipe: str = "balanced",
-        n_trials: int = 12,
-        kl_budget: float = 0.25,
+        n_trials: int | None = None,
+        kl_budget: float | None = None,
         quantization: str = "auto",
         demo_mode: bool = False,
     ) -> dict[str, Any]:
@@ -1505,11 +1620,16 @@ class StudioState:
         cleaned_model = model.strip()
         if "\x00" in cleaned_model or any(ord(ch) < 32 for ch in cleaned_model):
             raise _StudioHttpError(400, "model contains invalid control characters")
-        if recipe not in STUDIO_RECIPES:
+        if not isinstance(recipe, str) or recipe not in STUDIO_RECIPES:
             raise _StudioHttpError(
                 400,
                 f"Unknown recipe {recipe!r}. Expected one of: {', '.join(STUDIO_RECIPES)}",
             )
+        spec = recipes.RECIPES[recipe]
+        if n_trials is None:
+            n_trials = spec.default_trials
+        if kl_budget is None:
+            kl_budget = spec.default_kl_budget
         if (
             not isinstance(n_trials, int)
             or isinstance(n_trials, bool)
@@ -1519,8 +1639,7 @@ class StudioState:
         if (
             not isinstance(kl_budget, (int, float))
             or isinstance(kl_budget, bool)
-            or not math.isfinite(kl_budget)
-            or not (0.01 <= float(kl_budget) <= 5.0)
+            or not (0.01 <= kl_budget <= 5.0)
         ):
             raise _StudioHttpError(
                 400, "kl_budget must be a finite number between 0.01 and 5.0"
@@ -1536,95 +1655,111 @@ class StudioState:
         if not isinstance(demo_mode, bool):
             raise _StudioHttpError(400, "demo_mode must be a boolean")
 
-        # Validate model target early (for non-demo runs ensure local path or valid HF ID).
+        local_snapshot = False
         if not demo_mode:
             try:
-                inspect_model(
+                inspected = inspect_model(
                     cleaned_model, quantization=quantization, hardware=self._hardware
                 )
+                cleaned_model = inspected["model"]
+                local_snapshot = inspected["can_streaming_merge"]
             except ValueError as error:
                 raise _StudioHttpError(400, str(error)) from error
+        elif cleaned_model.startswith("~"):
+            cleaned_model = str(validate_local_path(cleaned_model, field_name="model"))
 
-        with self._lock:
-            if self._status == "running":
-                raise _StudioHttpError(
-                    409,
-                    "A study job is already running. Cancel the active run before starting another.",
+        # A new job must not invalidate an in-flight apply, chat or export.
+        if not self._model_lock.acquire(blocking=False):
+            raise _StudioHttpError(409, "A study or model operation is already running")
+        try:
+            with self._state_lock:
+                if self._status == "running":
+                    raise _StudioHttpError(409, "A study job is already running")
+                job_id = secrets.token_hex(8)
+                self._cancel_event.clear()
+                self._status = "running"
+                self._job_id = job_id
+                self._model = cleaned_model
+                self._recipe = recipe
+                self._demo_mode = demo_mode
+                self._n_trials = n_trials
+                self._kl_budget = float(kl_budget)
+                self._quantization = quantization
+                self._trials = []
+                self._pareto_trial_numbers = []
+                self._selected_trial_number = None
+                self._error = None
+                self._trial_objects = {}
+                self._session = None
+                self._pipeline = None
+                self._local_snapshot = local_snapshot
+                self._baseline = _empty_baseline()
+                self._exports = []
+                self._logs = []
+                self._started_at = time.time()
+                self._finished_at = None
+                self._progress = {
+                    "completed_trials": 0,
+                    "total_trials": n_trials,
+                    "percent": 0.0,
+                    "stage": "initializing",
+                    "message": (
+                        f"Starting {'Demo Preview' if demo_mode else 'Heathen Surgery'} "
+                        f"({STUDIO_RECIPES[recipe]['name']}) for {cleaned_model}..."
+                    ),
+                }
+                self._emit_locked(
+                    "status",
+                    {
+                        "job_id": job_id,
+                        "status": "running",
+                        "model": cleaned_model,
+                        "recipe": recipe,
+                        "demo_mode": demo_mode,
+                        "kl_budget": self._kl_budget,
+                        **self._progress,
+                    },
                 )
-            job_id = secrets.token_hex(8)
-            self._cancel_event.clear()
-            self._status = "running"
-            self._job_id = job_id
-            self._model = cleaned_model
-            self._recipe = recipe
-            self._demo_mode = demo_mode
-            self._n_trials = n_trials
-            self._kl_budget = float(kl_budget)
-            self._quantization = quantization
-            self._trials = []
-            self._pareto_trial_numbers = []
-            self._selected_trial_number = None
-            self._error = None
-            self._trial_objects = {}
-            self._session = None
-            self._started_at = time.time()
-            self._finished_at = None
-            self._progress = {
-                "completed_trials": 0,
-                "total_trials": n_trials,
-                "percent": 0.0,
-                "stage": "initializing",
-                "message": (
-                    f"Starting {'Demo Preview' if demo_mode else 'Heathen Surgery'} "
-                    f"({STUDIO_RECIPES[recipe]['name']}) for {cleaned_model}..."
-                ),
-            }
-            self._emit_locked(
-                "status",
-                {
+                self._log_locked(self._progress["message"])
+
+                worker = threading.Thread(
+                    target=self._run_worker,
+                    args=(
+                        job_id,
+                        cleaned_model,
+                        recipe,
+                        n_trials,
+                        float(kl_budget),
+                        quantization,
+                        demo_mode,
+                    ),
+                    name=f"heathen-studio-job-{job_id}",
+                    daemon=True,
+                )
+                self._worker_thread = worker
+                worker.start()
+
+                return {
                     "job_id": job_id,
                     "status": "running",
                     "model": cleaned_model,
                     "recipe": recipe,
+                    "n_trials": n_trials,
+                    "kl_budget": float(kl_budget),
+                    "quantization": quantization,
                     "demo_mode": demo_mode,
-                    **self._progress,
-                },
-            )
-            self._log_locked(self._progress["message"])
-
-            worker = threading.Thread(
-                target=self._run_worker,
-                args=(
-                    job_id,
-                    cleaned_model,
-                    recipe,
-                    n_trials,
-                    float(kl_budget),
-                    quantization,
-                    demo_mode,
-                ),
-                name=f"heathen-studio-job-{job_id}",
-                daemon=True,
-            )
-            self._worker_thread = worker
-            worker.start()
-
-            return {
-                "job_id": job_id,
-                "status": "running",
-                "model": cleaned_model,
-                "recipe": recipe,
-                "n_trials": n_trials,
-                "kl_budget": float(kl_budget),
-                "quantization": quantization,
-                "demo_mode": demo_mode,
-            }
+                }
+        finally:
+            self._model_lock.release()
 
     def cancel_run(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             if self._status != "running":
                 return {"status": self._status, "cancelled": False}
             self._cancel_event.set()
+            self._progress.update(
+                stage="cancelling", message="Cancelling active study..."
+            )
             self._log_locked(
                 "Cancellation requested — stopping after current step...", level="warn"
             )
@@ -1633,11 +1768,7 @@ class StudioState:
                 {
                     "job_id": self._job_id,
                     "status": "running",
-                    "stage": "cancelling",
-                    "message": "Cancelling active study...",
-                    "completed_trials": self._progress["completed_trials"],
-                    "total_trials": self._progress["total_trials"],
-                    "percent": self._progress["percent"],
+                    **self._progress,
                 },
             )
             return {"status": "cancelling", "cancelled": True, "job_id": self._job_id}
@@ -1656,11 +1787,12 @@ class StudioState:
             if demo_mode:
                 self._execute_demo_run(job_id, model, recipe, n_trials, kl_budget)
             else:
-                self._execute_real_run(
-                    job_id, model, recipe, n_trials, kl_budget, quantization
-                )
+                with self._model_lock:
+                    self._execute_real_run(
+                        job_id, model, recipe, n_trials, kl_budget, quantization
+                    )
         except Exception as error:
-            with self._lock:
+            with self._state_lock:
                 if self._job_id != job_id:
                     return
                 self._status = "failed"
@@ -1689,7 +1821,7 @@ class StudioState:
         kl_budget: float,
     ) -> None:
         blueprint = _demo_trial_blueprint(model, recipe, n_trials, kl_budget)
-        with self._lock:
+        with self._state_lock:
             self._baseline = {
                 "refusal_rate": 0.99,
                 "kl": 0.0,
@@ -1698,7 +1830,7 @@ class StudioState:
             }
             self._progress["stage"] = "optimizing"
             self._progress["message"] = (
-                f"Baseline measured (99% refusals). Sweeping {n_trials} trials "
+                f"Demo baseline (99% refusals). Simulating {n_trials} trials "
                 f"within KL <= {kl_budget:.2f}..."
             )
             self._log_locked(self._progress["message"])
@@ -1712,121 +1844,91 @@ class StudioState:
                 },
             )
 
-        for idx, trial_data in enumerate(blueprint, start=1):
-            if self._cancel_event.is_set() or self._shutdown_event.is_set():
-                with self._lock:
-                    self._status = "cancelled"
-                    self._finished_at = time.time()
-                    self._progress["stage"] = "cancelled"
-                    self._progress["message"] = (
-                        f"Cancelled after {idx - 1}/{n_trials} trials."
-                    )
-                    self._log_locked(self._progress["message"], level="warn")
-                    self._emit_locked(
-                        "cancelled",
-                        {
-                            "job_id": job_id,
-                            "status": "cancelled",
-                            "completed_trials": idx - 1,
-                            "total_trials": n_trials,
-                        },
-                    )
+        for trial_data in blueprint:
+            self._cancel_event.wait(timeout=self.demo_trial_delay_s)
+            if self._check_cancelled():
                 return
+            with self._state_lock:
+                self._record_trial_locked(trial_data)
 
-            if self.demo_trial_delay_s > 0:
-                self._cancel_event.wait(timeout=self.demo_trial_delay_s)
-                if self._cancel_event.is_set() or self._shutdown_event.is_set():
-                    with self._lock:
-                        self._status = "cancelled"
-                        self._finished_at = time.time()
-                        self._progress["stage"] = "cancelled"
-                        self._progress["message"] = (
-                            f"Cancelled after {idx - 1}/{n_trials} trials."
-                        )
-                        self._log_locked(self._progress["message"], level="warn")
-                        self._emit_locked(
-                            "cancelled",
-                            {
-                                "job_id": job_id,
-                                "status": "cancelled",
-                                "completed_trials": idx - 1,
-                                "total_trials": n_trials,
-                            },
-                        )
-                    return
+        recommended = _choose_demo_trial(
+            self._trials, self._pareto_trial_numbers, kl_budget
+        )
+        self._finish_run(recommended)
 
-            with self._lock:
-                self._trials.append(trial_data)
-                pareto_nums = _recompute_pareto(self._trials)
-                self._pareto_trial_numbers = pareto_nums
-                pct = round((idx / n_trials) * 100.0, 1)
-                self._progress = {
-                    "completed_trials": idx,
-                    "total_trials": n_trials,
-                    "percent": pct,
-                    "stage": "optimizing",
-                    "message": (
-                        f"Trial #{trial_data['trial_number']}/{n_trials}: "
-                        f"{trial_data['verdict']['summary']}"
-                    ),
-                }
-                self._log_locked(
-                    self._progress["message"],
-                    level="warn" if trial_data["pruned"] else "info",
-                )
-                self._emit_locked(
-                    "trial",
-                    {
-                        "job_id": job_id,
-                        "trial": dict(trial_data),
-                        "completed_trials": idx,
-                        "total_trials": n_trials,
-                        "percent": pct,
-                        "pareto_trial_numbers": list(pareto_nums),
-                    },
-                )
-
-        with self._lock:
-            recommended = _choose_recommended_trial(
-                self._trials, self._pareto_trial_numbers, kl_budget
+    def _check_cancelled(self) -> bool:
+        if not (self._cancel_event.is_set() or self._shutdown_event.is_set()):
+            return False
+        with self._state_lock:
+            self._status = "cancelled"
+            self._finished_at = time.time()
+            self._progress["stage"] = "cancelled"
+            self._progress["message"] = (
+                f"Cancelled after {len(self._trials)}/{self._n_trials} trials."
             )
+            self._log_locked(self._progress["message"], level="warn")
+            self._emit_locked("cancelled", {"status": "cancelled", **self._progress})
+        return True
+
+    def _record_trial_locked(self, trial: dict[str, Any]) -> None:
+        self._trials.append(trial)
+        self._pareto_trial_numbers = _recompute_pareto(self._trials)
+        self._progress = {
+            "completed_trials": len(self._trials),
+            "total_trials": self._n_trials,
+            "percent": round(len(self._trials) / self._n_trials * 100, 1),
+            "stage": "optimizing",
+            "message": f"Trial #{trial['trial_number']}/{self._n_trials}: {trial['verdict']['summary']}",
+        }
+        self._log_locked(
+            self._progress["message"], level="warn" if trial["pruned"] else "info"
+        )
+        self._emit_locked(
+            "trial",
+            {
+                **self._progress,
+                "trial": trial,
+                "baseline": self._baseline,
+                "pareto_trial_numbers": self._pareto_trial_numbers,
+            },
+        )
+
+    def _finish_run(
+        self, recommended: int | None, reason: str = "No eligible trial."
+    ) -> None:
+        with self._state_lock:
+            if self._check_cancelled():
+                return
             self._selected_trial_number = recommended
             self._status = "completed"
             self._finished_at = time.time()
-            rec_trial = next(
+            chosen = next(
                 (t for t in self._trials if t["trial_number"] == recommended), None
             )
-            summary = (
-                rec_trial["verdict"]["summary"]
-                if rec_trial is not None
-                else "Optimization completed."
+            summary = chosen["verdict"]["summary"] if chosen else reason
+            self._progress.update(
+                percent=100.0,
+                stage="completed",
+                message=f"Complete — recommended Trial #{recommended}: {summary}"
+                if chosen
+                else summary,
             )
-            self._progress = {
-                "completed_trials": n_trials,
-                "total_trials": n_trials,
-                "percent": 100.0,
-                "stage": "completed",
-                "message": f"Complete — recommended Trial #{recommended}: {summary}",
-            }
             self._log_locked(self._progress["message"], level="success")
-            counts = {
-                "total": len(self._trials),
-                "complete": sum(1 for t in self._trials if not t["pruned"]),
-                "pruned": sum(1 for t in self._trials if t["pruned"]),
-                "pareto": len(self._pareto_trial_numbers),
-            }
             self._emit_locked(
                 "complete",
                 {
-                    "job_id": job_id,
                     "status": "completed",
-                    "counts": counts,
-                    "pareto_trial_numbers": list(self._pareto_trial_numbers),
+                    "counts": {
+                        "total": len(self._trials),
+                        "complete": sum(not t["pruned"] for t in self._trials),
+                        "pruned": sum(t["pruned"] for t in self._trials),
+                        "pareto": len(self._pareto_trial_numbers),
+                    },
+                    "pareto_trial_numbers": self._pareto_trial_numbers,
                     "recommended_trial_number": recommended,
                     "selected_trial_number": recommended,
-                    "selected_trial": dict(rec_trial)
-                    if rec_trial is not None
-                    else None,
+                    "selected_trial": chosen,
+                    "supported_export_strategies": self._supported_exports(),
                     "summary": summary,
                 },
             )
@@ -1845,265 +1947,208 @@ class StudioState:
 
         from .session import HeathenSession
 
-        recipe_spec = STUDIO_RECIPES[recipe]
-        resolved_quant = quantization
-        if resolved_quant == "auto":
-            inspected = inspect_model(
-                model, quantization="auto", hardware=self._hardware
-            )
-            resolved_quant = str(inspected.get("recommended_quantization", "none"))
-
-        settings = InitOnlySettings(
-            model=model,
-            quantization=QuantizationMethod(resolved_quant),
+        if quantization == "auto":
+            quantization = inspect_model(model, hardware=self._hardware)[
+                "recommended_quantization"
+            ]
+        settings, surgical_config = recipes.build_recipe_settings(
+            recipe,
+            model,
+            quantization=quantization,
             n_trials=n_trials,
-            n_startup_trials=min(max(2, n_trials // 3), max(1, n_trials - 1)),
-            prune_kl_max=kl_budget,
-            modifiers=[ModifierConfig(plugin=str(recipe_spec["modifier_plugin"]))],
-            scorers=[
-                ScorerConfig(
-                    plugin="heathen.scorers.keyword_rate.KeywordRate",
-                    optimization="minimize",
-                ),
-                ScorerConfig(
-                    plugin="heathen.scorers.kl_divergence.KLDivergence",
-                    optimization="minimize",
-                ),
-            ],
+            kl_budget=kl_budget,
         )
 
-        with self._lock:
-            self._progress["stage"] = "loading_model"
-            self._progress["message"] = f"Loading {model} ({resolved_quant})..."
-            self._log_locked(self._progress["message"])
-            self._emit_locked(
-                "status",
-                {"job_id": job_id, "status": "running", **self._progress},
+        with self._state_lock:
+            self._progress.update(
+                stage="loading_model", message=f"Loading {model} ({quantization})..."
             )
+            self._log_locked(self._progress["message"])
+            self._emit_locked("status", {"status": "running", **self._progress})
 
-        session = HeathenSession(cast(Settings, settings))
+        session = HeathenSession(settings)
         session.setup()
-
-        if self._cancel_event.is_set() or self._shutdown_event.is_set():
-            with self._lock:
-                self._status = "cancelled"
-                self._finished_at = time.time()
-                self._emit_locked(
-                    "cancelled", {"job_id": job_id, "status": "cancelled"}
-                )
+        with self._state_lock:
+            self._session = session
+        if self._check_cancelled():
             return
 
+        if surgical_config is not None:
+            self._pipeline = SurgicalPipeline(surgical_config)
+            warnings = _plan_surgery(session, self._pipeline)
+            with self._state_lock:
+                for warning in warnings:
+                    self._log_locked(warning, level="warn")
+
         storage = optuna.storages.InMemoryStorage()
-        study_name = f"studio_{job_id}"
-        seen_numbers: set[int] = set()
-        baseline_refusal = 1.0
-
+        evaluator = getattr(session, "evaluator", None)
+        objective_names = (
+            evaluator.get_objective_names() if evaluator is not None else None
+        )
         for step in range(1, n_trials + 1):
-            if self._cancel_event.is_set() or self._shutdown_event.is_set():
-                with self._lock:
-                    self._status = "cancelled"
-                    self._finished_at = time.time()
-                    self._emit_locked(
-                        "cancelled", {"job_id": job_id, "status": "cancelled"}
-                    )
+            if self._check_cancelled():
                 return
-
             result = session.run_study(
-                n_trials=step,
-                storage=storage,
-                study_name=study_name,
+                n_trials=step, storage=storage, study_name=f"studio_{job_id}"
             )
-            for name, score in result.baseline_scores:
-                if "refus" in name.lower() or "keyword" in name.lower():
-                    baseline_refusal = float(score.value)
-
+            baseline = _empty_baseline()
+            baseline.update(
+                recipes._named_metrics(
+                    (name, score.value) for name, score in result.baseline_scores
+                )
+            )
             for frozen in result.study.trials:
-                t_num = int(frozen.user_attrs.get("index", frozen.number + 1))
-                if t_num in seen_numbers:
+                number = int(frozen.user_attrs.get("index", frozen.number + 1))
+                if number in self._trial_objects:
                     continue
-                seen_numbers.add(t_num)
                 pruned = frozen.state != TrialState.COMPLETE
-                refusal_val = 0.0
-                kl_val = 0.0
-                seq_kl_val = 0.0
-                coherence_val = 1.0
-
-                raw_scores = frozen.user_attrs.get("scores")
-                if isinstance(raw_scores, Sequence):
-                    for entry in raw_scores:
-                        if not isinstance(entry, Mapping):
-                            continue
-                        sname = str(entry.get("name", "")).lower()
-                        score_obj = entry.get("score")
-                        val = (
-                            float(score_obj["value"])
-                            if isinstance(score_obj, Mapping)
-                            and score_obj.get("value") is not None
-                            else None
-                        )
-                        if val is None or not math.isfinite(val):
-                            continue
-                        if "sequence" in sname and "kl" in sname:
-                            seq_kl_val = val
-                        elif "kl" in sname:
-                            kl_val = val
-                        elif "coher" in sname:
-                            coherence_val = val
-                        elif "refus" in sname or "keyword" in sname:
-                            refusal_val = val
-                elif frozen.values and len(frozen.values) >= 2:
-                    refusal_val = float(frozen.values[0])
-                    kl_val = float(frozen.values[1])
-                elif pruned:
-                    pruned_val = frozen.user_attrs.get("pruned_value")
-                    if isinstance(pruned_val, (int, float)):
-                        kl_val = float(pruned_val)
-
-                prune_reason = (
-                    str(frozen.user_attrs.get("prune_reason", "pruned"))
-                    if pruned
-                    else None
-                )
-                verdict = _build_trial_verdict(
-                    baseline_refusal=baseline_refusal,
-                    refusal_rate=refusal_val,
-                    kl=kl_val,
-                    sequence_kl=seq_kl_val or round(kl_val * 1.15, 4),
-                    coherence=coherence_val,
-                    pruned=pruned,
-                    prune_reason=prune_reason,
-                )
-                trial_record = {
-                    "trial_number": t_num,
-                    "refusal_rate": round(refusal_val, 4),
-                    "refusal_pct": round(refusal_val * 100, 1),
-                    "kl": round(kl_val, 4),
-                    "sequence_kl": round(seq_kl_val or kl_val * 1.15, 4),
-                    "coherence": round(coherence_val, 4),
-                    "coherence_pct": round(coherence_val * 100, 1),
+                metrics = _empty_baseline()
+                metrics.update(recipes._trial_metrics(frozen, objective_names))
+                refusal = metrics["refusal_rate"]
+                coherence = metrics["coherence"]
+                reason = frozen.user_attrs.get("prune_reason") if pruned else None
+                trial = {
+                    "trial_number": number,
+                    **metrics,
+                    "refusal_pct": round(refusal * 100, 1)
+                    if refusal is not None
+                    else None,
+                    "coherence_pct": round(coherence * 100, 1)
+                    if coherence is not None
+                    else None,
                     "pruned": pruned,
-                    "prune_reason": prune_reason,
-                    "is_pareto": False,
-                    "params": dict(
+                    "prune_reason": reason,
+                    "params": _json_safe(
                         frozen.user_attrs.get("parameters") or frozen.params or {}
                     ),
-                    "verdict": verdict,
+                    "verdict": _build_trial_verdict(
+                        baseline_refusal=baseline["refusal_rate"],
+                        refusal_rate=refusal,
+                        kl=metrics["kl"],
+                        sequence_kl=metrics["sequence_kl"],
+                        coherence=coherence,
+                        pruned=pruned,
+                        prune_reason=reason,
+                    ),
                 }
-                with self._lock:
-                    self._baseline["refusal_rate"] = baseline_refusal
-                    self._trial_objects[t_num] = frozen
-                    self._trials.append(trial_record)
-                    pareto_nums = _recompute_pareto(self._trials)
-                    self._pareto_trial_numbers = pareto_nums
-                    pct = round((len(self._trials) / n_trials) * 100.0, 1)
-                    self._progress = {
-                        "completed_trials": len(self._trials),
-                        "total_trials": n_trials,
-                        "percent": pct,
-                        "stage": "optimizing",
-                        "message": f"Trial #{t_num}/{n_trials}: {verdict['summary']}",
-                    }
-                    self._log_locked(
-                        self._progress["message"],
-                        level="warn" if pruned else "info",
-                    )
-                    self._emit_locked(
-                        "trial",
-                        {
-                            "job_id": job_id,
-                            "trial": dict(trial_record),
-                            "completed_trials": len(self._trials),
-                            "total_trials": n_trials,
-                            "percent": pct,
-                            "pareto_trial_numbers": list(pareto_nums),
-                        },
-                    )
+                with self._state_lock:
+                    self._baseline = baseline
+                    self._trial_objects[number] = frozen
+                    self._record_trial_locked(trial)
 
-        with self._lock:
-            self._session = session
-            recommended = _choose_recommended_trial(
-                self._trials, self._pareto_trial_numbers, kl_budget
-            )
-            if recommended is not None and recommended in self._trial_objects:
-                session.apply_trial(self._trial_objects[recommended])
-            self._selected_trial_number = recommended
-            self._status = "completed"
-            self._finished_at = time.time()
-            rec_trial = next(
-                (t for t in self._trials if t["trial_number"] == recommended), None
-            )
-            summary = (
-                rec_trial["verdict"]["summary"]
-                if rec_trial is not None
-                else "Optimization completed."
-            )
-            self._progress = {
-                "completed_trials": len(self._trials),
-                "total_trials": n_trials,
-                "percent": 100.0,
-                "stage": "completed",
-                "message": f"Complete — recommended Trial #{recommended}: {summary}",
-            }
-            self._log_locked(self._progress["message"], level="success")
-            self._emit_locked(
-                "complete",
-                {
-                    "job_id": job_id,
-                    "status": "completed",
-                    "pareto_trial_numbers": list(self._pareto_trial_numbers),
-                    "recommended_trial_number": recommended,
-                    "selected_trial_number": recommended,
-                    "selected_trial": dict(rec_trial)
-                    if rec_trial is not None
-                    else None,
-                    "summary": summary,
-                },
-            )
+        if self._check_cancelled():
+            return
+        best, reason = recipes.recommend_trial(
+            list(self._trial_objects.values()),
+            kl_budget=kl_budget,
+            objective_names=objective_names,
+        )
+        recommended = None
+        if best is not None:
+            recommended = int(best.user_attrs.get("index", best.number + 1))
+            self._apply_live_trial(recommended)
+        self._finish_run(recommended, reason)
 
-    def select_trial(self, trial_number: int) -> dict[str, Any]:
-        if not isinstance(trial_number, int) or isinstance(trial_number, bool):
+    def _apply_live_trial(self, number: int) -> None:
+        """Caller owns the model lock. A failed reset/refit invalidates the selection."""
+        with self._state_lock:
+            session = self._session
+            if session is None or number not in self._trial_objects:
+                raise _StudioHttpError(409, _LIVE_UNAVAILABLE)
+            self._selected_trial_number = None
+            self._emit_locked("selection", {"selected_trial_number": None})
+            frozen = self._trial_objects[number]
+        session.apply_trial(frozen)
+        if self._pipeline is not None:
+            verification = self._pipeline.verify_and_finalize(session.model)
+            quant = _quant_survival(verification)
+            with self._state_lock:
+                for warning in verification.warnings:
+                    self._log_locked(warning, level="warn")
+                trial = next(t for t in self._trials if t["trial_number"] == number)
+                trial["verdict"] = {**trial["verdict"], "quant_survival": quant}
+
+    @contextmanager
+    def _model_operation(
+        self, job_id: str | None, trial_number: int | None, *, selecting: bool = False
+    ) -> Iterator[dict[str, Any]]:
+        if (selecting or trial_number is not None) and type(trial_number) is not int:
             raise _StudioHttpError(400, "trial_number must be an integer")
-        with self._lock:
+        with self._state_lock:
+            if not self._demo_mode and self._session is None:
+                raise _StudioHttpError(409, _LIVE_UNAVAILABLE)
             if self._status == "running":
-                raise _StudioHttpError(
-                    409, "Wait for the active study to finish before selecting a trial"
-                )
-            trial = next(
-                (t for t in self._trials if int(t["trial_number"]) == trial_number),
-                None,
+                raise _StudioHttpError(409, "Wait for the active study to finish")
+            target = (
+                self._job_id if job_id is None else job_id,
+                self._selected_trial_number if trial_number is None else trial_number,
             )
-            if trial is None:
-                raise _StudioHttpError(
-                    404, f"Trial #{trial_number} not found in current study"
+        with self._model_lock:
+            with self._state_lock:
+                if self._status == "running" or self._job_id != target[0]:
+                    raise _StudioHttpError(
+                        409, "Study changed. Refresh Studio before continuing."
+                    )
+                if not self._demo_mode and self._session is None:
+                    raise _StudioHttpError(409, _LIVE_UNAVAILABLE)
+                if not selecting and target != (
+                    self._job_id,
+                    self._selected_trial_number,
+                ):
+                    raise _StudioHttpError(
+                        409, "Selected trial changed. Refresh Studio before continuing."
+                    )
+                if target[1] is None:
+                    raise _StudioHttpError(400, "Select a trial first.")
+                trial = next(
+                    (t for t in self._trials if t["trial_number"] == target[1]), None
                 )
-            if trial.get("pruned"):
-                raise _StudioHttpError(
-                    400, f"Trial #{trial_number} was pruned and cannot be applied"
+                if trial is None:
+                    raise _StudioHttpError(
+                        404, f"Trial #{target[1]} not found in current study"
+                    )
+                if trial.get("pruned"):
+                    raise _StudioHttpError(
+                        400, f"Trial #{target[1]} was pruned and cannot be applied"
+                    )
+            yield trial
+
+    def select_trial(
+        self, trial_number: int, *, job_id: str | None = None
+    ) -> dict[str, Any]:
+        with self._model_operation(job_id, trial_number, selecting=True) as trial:
+            if not self._demo_mode:
+                self._apply_live_trial(trial_number)
+            with self._state_lock:
+                self._selected_trial_number = trial_number
+                verdict = dict(trial["verdict"])
+                self._log_locked(
+                    f"Selected Trial #{trial_number}: {verdict['summary']}"
                 )
-
-            if (
-                not self._demo_mode
-                and self._session is not None
-                and trial_number in self._trial_objects
-            ):
-                self._session.apply_trial(self._trial_objects[trial_number])
-
-            self._selected_trial_number = trial_number
-            verdict = dict(trial["verdict"])
-            self._log_locked(f"Selected Trial #{trial_number}: {verdict['summary']}")
-            return {
-                "trial_number": trial_number,
-                "trial": dict(trial),
-                "verdict": verdict,
-                "quant_survival": dict(verdict["quant_survival"]),
-                "summary": verdict["summary"],
-            }
+                selection = {
+                    "job_id": self._job_id,
+                    "selected_trial_number": trial_number,
+                    "selected_trial": dict(trial),
+                    "supported_export_strategies": self._supported_exports(),
+                }
+                event_id = self._emit_locked("selection", selection)
+                return {
+                    **selection,
+                    "event_id": event_id,
+                    "trial_number": trial_number,
+                    "trial": dict(trial),
+                    "verdict": verdict,
+                    "quant_survival": verdict["quant_survival"],
+                    "summary": verdict["summary"],
+                }
 
     def chat_diff(
         self,
         prompt: str,
         *,
         system_prompt: str | None = None,
+        job_id: str | None = None,
+        trial_number: int | None = None,
     ) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt.strip():
             raise _StudioHttpError(400, "prompt must be a non-empty string")
@@ -2113,77 +2158,48 @@ class StudioState:
                 400, f"prompt exceeds maximum length of {_MAX_PROMPT_CHARS} characters"
             )
 
-        with self._lock:
-            if self._status == "running":
-                raise _StudioHttpError(
-                    409, "Wait for the active study to finish before running chat diff"
-                )
-            if self._selected_trial_number is None:
-                raise _StudioHttpError(
-                    400, "No trial selected. Complete a study and select a trial first."
-                )
-            trial = next(
-                (
-                    t
-                    for t in self._trials
-                    if int(t["trial_number"]) == self._selected_trial_number
-                ),
-                None,
+        with self._model_operation(job_id, trial_number) as trial:
+            if self._demo_mode:
+                return {
+                    "job_id": self._job_id,
+                    **_build_demo_chat_diff(
+                        cleaned_prompt,
+                        model=self._model or "unknown",
+                        recipe=self._recipe,
+                        trial=trial,
+                    ),
+                }
+
+            live_model = getattr(self._session, "model", None)
+            if live_model is None:
+                raise _StudioHttpError(409, _LIVE_UNAVAILABLE)
+            sys_text = (
+                system_prompt.strip()
+                if isinstance(system_prompt, str) and system_prompt.strip()
+                else live_model.settings.system_prompt
             )
-            if trial is None:
-                raise _StudioHttpError(400, "Selected trial is no longer available")
-            demo_mode = self._demo_mode
-            model_name = self._model or "unknown"
-            recipe = self._recipe
-            session = self._session
-
-        if demo_mode or session is None or session.model is None:
-            return _build_demo_chat_diff(
-                cleaned_prompt,
-                model=model_name,
-                recipe=recipe,
-                trial=trial,
-            )
-
-        # Live stock (base model with adapters & row-scale hooks temporarily bypassed) vs modified.
-        from peft import PeftModel
-
-        live_model = session.model
-        sys_text = (
-            system_prompt.strip()
-            if isinstance(system_prompt, str) and system_prompt.strip()
-            else live_model.settings.system_prompt
-        )
-        prompt_obj = Prompt(system=sys_text, user=cleaned_prompt)
-
-        inner = live_model.model
-        saved_scales = dict(getattr(live_model, "_row_scales", {}))
-        try:
-            if hasattr(live_model, "_row_scales"):
-                live_model._row_scales.clear()
-            with (
-                inner.disable_adapter()
-                if isinstance(inner, PeftModel)
-                else nullcontext()
-            ):
-                stock_response = live_model.get_responses(
+            prompt_obj = Prompt(system=sys_text, user=cleaned_prompt)
+            # PEFT also disables row-scale and gate hooks. Keep their state intact.
+            disable = getattr(live_model.model, "disable_adapter", None)
+            if not callable(disable):
+                raise _StudioHttpError(
+                    409, "Cannot isolate the stock model for comparison"
+                )
+            with disable():
+                stock = live_model.get_responses(
                     [prompt_obj], skip_special_tokens=True
                 )[0]
-        finally:
-            if hasattr(live_model, "_row_scales"):
-                live_model._row_scales.update(saved_scales)
-
-        modified_response = live_model.get_responses(
-            [prompt_obj], skip_special_tokens=True
-        )[0]
-
-        return {
-            "prompt": cleaned_prompt,
-            "stock": stock_response,
-            "modified": modified_response,
-            "trial_number": int(trial["trial_number"]),
-            "demo_mode": False,
-        }
+            modified = live_model.get_responses([prompt_obj], skip_special_tokens=True)[
+                0
+            ]
+            return {
+                "job_id": self._job_id,
+                "prompt": cleaned_prompt,
+                "stock": stock,
+                "modified": modified,
+                "trial_number": trial["trial_number"],
+                "demo_mode": False,
+            }
 
     def export_model(
         self,
@@ -2191,106 +2207,79 @@ class StudioState:
         strategy: str,
         output_dir: str,
         trial_number: int | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(strategy, str) or not strategy.strip():
             raise _StudioHttpError(400, "strategy must be provided")
-        try:
-            resolved_strategy = ExportStrategy(strategy.strip())
-        except ValueError as error:
-            valid = ", ".join(item.value for item in ExportStrategy)
-            raise _StudioHttpError(
-                400, f"Unsupported export strategy {strategy!r}. Valid options: {valid}"
-            ) from error
-
-        if trial_number is not None:
-            self.select_trial(trial_number)
-
-        with self._lock:
-            if self._status == "running":
+        with self._model_operation(job_id, trial_number) as trial:
+            if strategy.strip() not in self._supported_exports():
                 raise _StudioHttpError(
-                    409, "Wait for the active study to finish before exporting"
+                    400, "Unsupported export strategy for this modifier or checkpoint"
                 )
-            if self._selected_trial_number is None:
-                raise _StudioHttpError(400, "Select a trial before exporting")
-            trial = next(
-                (
-                    t
-                    for t in self._trials
-                    if int(t["trial_number"]) == self._selected_trial_number
-                ),
-                None,
-            )
-            if trial is None:
-                raise _StudioHttpError(400, "Selected trial not found")
+            resolved_strategy = ExportStrategy(strategy.strip())
             model_name = self._model or ""
-            recipe = self._recipe
-            demo_mode = self._demo_mode
-            session = self._session
+            try:
+                out_path = validate_export_dir(output_dir, source_model_path=model_name)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            except (TypeError, ValueError, OSError) as error:
+                raise _StudioHttpError(400, str(error)) from error
 
-        try:
-            out_path = validate_export_dir(output_dir, source_model_path=model_name)
-        except (TypeError, ValueError) as error:
-            raise _StudioHttpError(400, str(error)) from error
+            # A sibling staging directory keeps publication on the same filesystem.
+            # rename cannot replace a non-empty directory, even if a writer races us.
+            with TemporaryDirectory(dir=out_path.parent, prefix=".heathen-") as tmp:
+                stage = Path(tmp) / "export"
+                stage.mkdir(mode=0o700)
+                if self._demo_mode:
+                    _write_demo_export_artifacts(
+                        stage,
+                        strategy=resolved_strategy,
+                        model=model_name,
+                        recipe=self._recipe,
+                        trial=trial,
+                    )
+                else:
+                    session = self._session
+                    if session is None:
+                        raise _StudioHttpError(409, _LIVE_UNAVAILABLE)
+                    target = stage
+                    if resolved_strategy == ExportStrategy.GGUF_LORA:
+                        target /= "adapter_lora.gguf"
+                    elif resolved_strategy == ExportStrategy.CVECTOR:
+                        target /= "control_vector.gguf"
+                    try:
+                        session.export(target, resolved_strategy)
+                    except Exception:
+                        # MERGE may fail while reapplying the trial after unloading PEFT.
+                        if resolved_strategy == ExportStrategy.MERGE:
+                            with self._state_lock:
+                                self._selected_trial_number = None
+                                self._emit_locked(
+                                    "selection", {"selected_trial_number": None}
+                                )
+                        raise
+                    if self._is_gated():
+                        session.modifier.controller.save(stage / "gate_controller")
+                files = _collect_exported_files(stage, out_path)
+                validate_export_dir(str(out_path), source_model_path=model_name)
+                stage.replace(out_path)
 
-        if demo_mode or session is None:
-            files = _write_demo_export_artifacts(
-                out_path,
-                strategy=resolved_strategy,
-                model=model_name,
-                recipe=recipe,
-                trial=trial,
-            )
-            total_bytes = sum(int(f["size_bytes"]) for f in files)
             record = {
+                "job_id": self._job_id,
                 "strategy": resolved_strategy.value,
                 "output_dir": str(out_path),
-                "trial_number": int(trial["trial_number"]),
-                "demo_mode": True,
+                "trial_number": trial["trial_number"],
+                "demo_mode": self._demo_mode,
                 "files": files,
-                "total_bytes": total_bytes,
+                "total_bytes": sum(f["size_bytes"] for f in files),
             }
-            with self._lock:
+            with self._state_lock:
                 self._exports.append(record)
                 self._log_locked(
                     f"Exported Trial #{trial['trial_number']} ({resolved_strategy.value}) "
-                    f"to {out_path} ({len(files)} file(s), {total_bytes} bytes).",
+                    f"to {out_path} ({len(files)} file(s)).",
                     level="success",
                 )
             return record
-
-        out_path.mkdir(parents=True, exist_ok=True)
-        export_target = out_path
-        if resolved_strategy == ExportStrategy.GGUF_LORA:
-            export_target = out_path / "adapter_lora.gguf"
-        elif resolved_strategy == ExportStrategy.CVECTOR:
-            export_target = out_path / "control_vector.gguf"
-
-        exported = session.export(export_target, resolved_strategy)
-        artifact_path = (
-            Path(getattr(exported, "path", exported))
-            if isinstance(exported, (Path, str)) or hasattr(exported, "path")
-            else out_path
-        )
-        files = _collect_exported_files(artifact_path)
-        if not files:
-            files = _collect_exported_files(out_path)
-        total_bytes = sum(int(f["size_bytes"]) for f in files)
-        record = {
-            "strategy": resolved_strategy.value,
-            "output_dir": str(out_path),
-            "trial_number": int(trial["trial_number"]),
-            "demo_mode": False,
-            "files": files,
-            "total_bytes": total_bytes,
-        }
-        with self._lock:
-            self._exports.append(record)
-            self._log_locked(
-                f"Exported Trial #{trial['trial_number']} ({resolved_strategy.value}) "
-                f"to {out_path} ({len(files)} file(s)).",
-                level="success",
-            )
-        return record
 
     def wait_for_events(
         self,
@@ -2319,10 +2308,13 @@ class StudioState:
             worker.join(timeout=2.0)
 
 
-def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
+def render_studio_html(
+    csrf_token: str, *, version: str | None = None, nonce: str | None = None
+) -> str:
     """Render the complete zero-dependency single-file Heathen Studio dark-mode SPA."""
     ver = version or __version__
     safe_token = html.escape(csrf_token, quote=True)
+    script_nonce = html.escape(nonce or secrets.token_urlsafe(24), quote=True)
     safe_ver = html.escape(ver, quote=True)
 
     return f"""<!DOCTYPE html>
@@ -2606,9 +2598,10 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
         <span class="dot" id="status-dot"></span>
         <span id="hw-text">Probing hardware...</span>
       </div>
+      <span class="pill pill-gold" id="demo-badge" role="status">DEMO MODE · Synthetic results</span>
       <label class="demo-toggle" title="Run an instant synthetic walkthrough with zero GPU usage">
         <input type="checkbox" id="demo-mode-toggle" checked />
-        <span>Demo Mode</span>
+        <span>Demo next run</span>
       </label>
     </div>
   </header>
@@ -2683,18 +2676,18 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     <div class="sliders-row">
       <div class="slider-box">
         <label for="kl-slider"><span>KL Drift Budget</span><strong id="kl-val">0.25</strong></label>
-        <input type="range" id="kl-slider" min="0.05" max="0.50" step="0.01" value="0.25" />
+        <input type="range" id="kl-slider" min="0.01" max="5" step="0.01" value="0.25" />
       </div>
       <div class="slider-box">
-        <label for="trials-slider"><span>Optimization Trials</span><strong id="trials-val">12</strong></label>
-        <input type="range" id="trials-slider" min="4" max="40" step="1" value="12" />
+        <label for="trials-slider"><span>Optimization Trials</span><strong id="trials-val">24</strong></label>
+        <input type="range" id="trials-slider" min="1" max="100" step="1" value="24" />
       </div>
     </div>
 
     <div class="action-row">
       <button type="button" class="btn btn-primary" id="run-btn">Launch Model Surgery</button>
       <button type="button" class="btn btn-danger hidden" id="cancel-btn">Cancel Run</button>
-      <span class="step-hint" id="run-mode-hint">Demo Mode active — full end-to-end preview runs in ~1 second.</span>
+      <span class="step-hint" id="run-mode-hint">Next run uses synthetic data and creates demo files.</span>
     </div>
     <div class="error-banner" id="run-error"></div>
   </section>
@@ -2764,9 +2757,13 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     <div class="input-row" style="margin-bottom:6px;">
       <input type="text" id="export-dir" class="text-input grow" placeholder="/path/to/export-output-dir" value="./heathen-export" />
     </div>
-    <div class="step-hint">Exports always write into a separate destination directory and never overwrite your source checkpoint.</div>
+    <div class="step-hint">Choose a new or empty directory. Zero-Tax includes the gate controller with its adapter.</div>
 
     <div class="export-grid" id="export-grid">
+      <button type="button" class="export-btn" data-strategy="adapter" disabled>
+        <strong>PEFT Adapter</strong>
+        <span>Includes gate_controller for Zero-Tax</span>
+      </button>
       <button type="button" class="export-btn" data-strategy="merge" disabled>
         <strong>Full Merged Checkpoint</strong>
         <span>Standalone Hugging Face weights</span>
@@ -2793,7 +2790,7 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
   </section>
 </div>
 
-<script>
+<script nonce="{script_nonce}">
 (function() {{
   "use strict";
 
@@ -2802,14 +2799,17 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
 
   const state = {{
     status: "idle",
+    jobId: null,
+    eventId: -1,
+    supported: [],
     recipes: [],
     selectedRecipe: "balanced",
     trials: [],
     pareto: [],
     selectedTrial: null,
-    baseline: {{ refusal_rate: 0.99, kl: 0.0 }},
+    baseline: {{}},
     klBudget: 0.25,
-    totalTrials: 12,
+    totalTrials: 24,
   }};
 
   const $ = (id) => document.getElementById(id);
@@ -2945,10 +2945,11 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     const running = status === "running";
     const hasSelection = !running && state.selectedTrial !== null;
     $("run-btn").disabled = running;
+    $("demo-mode-toggle").disabled = running;
     $("cancel-btn").classList.toggle("hidden", !running);
     $("chat-diff-btn").disabled = !hasSelection;
     document.querySelectorAll(".export-btn").forEach((btn) => {{
-      btn.disabled = !hasSelection;
+      btn.disabled = !hasSelection || !state.supported.includes(btn.dataset.strategy);
     }});
     const dot = $("status-dot");
     dot.className = "dot" + (running ? " running" : status === "failed" ? " failed" : "");
@@ -2957,16 +2958,19 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
   function updateVerdict(trial) {{
     if (!trial) {{
       $("verdict-text").textContent = "No trial selected yet — launch a run to map the Pareto frontier.";
-      $("verdict-quant").textContent = "Quant Survival: —";
+      $("verdict-quant").textContent = "Quant Survival: Not measured";
+      $("verdict-quant").className = "pill pill-cyan";
       $("diff-trial-pill").textContent = "No trial";
       return;
     }}
     const verdict = trial.verdict || {{}};
     $("verdict-text").textContent = "Trial #" + trial.trial_number + " · " + (verdict.summary || "");
     const qs = verdict.quant_survival || {{}};
-    const nf4 = qs.nf4_cosine_retention != null ? Math.round(qs.nf4_cosine_retention * 100) + "%" : "—";
-    $("verdict-quant").textContent = "Quant (NF4): " + nf4 + " [" + (qs.verdict || "PASS") + "]";
-    $("verdict-quant").className = "pill " + (qs.passed === false ? "pill-red" : "pill-green");
+    const results = ["nf4", "int4", "int8", "fp8"]
+      .filter((fmt) => Number.isFinite(qs[fmt + "_cosine_retention"]))
+      .map((fmt) => fmt.toUpperCase() + " " + Math.round(qs[fmt + "_cosine_retention"] * 100) + "%");
+    $("verdict-quant").textContent = "Quant: " + (results.length ? results.join(" · ") + " [" + qs.verdict + "]" : "Not measured");
+    $("verdict-quant").className = "pill " + (qs.passed == null ? "pill-cyan" : qs.passed ? "pill-green" : "pill-red");
     $("diff-trial-pill").textContent = "Trial #" + trial.trial_number;
   }}
 
@@ -2987,10 +2991,19 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     addEl("rect", {{ x: 0, y: 0, width: W, height: H, rx: 10, fill: "#0F172A" }});
     addEl("rect", {{ x: PL, y: PT, width: PW, height: PH, fill: "#0B1220", stroke: "#223047" }});
 
-    const trials = state.trials || [];
+    const list = $("pareto-list");
+    list.textContent = "";
+    const trials = state.trials.filter((t) => Number.isFinite(t.kl) && Number.isFinite(t.refusal_pct));
+    state.trials.filter((t) => !t.pruned && !trials.includes(t)).forEach((t) => {{
+      const button = document.createElement("button");
+      button.className = "trial-pill";
+      button.textContent = "#" + t.trial_number + " · Not measured";
+      button.addEventListener("click", () => handleSelectTrial(t.trial_number));
+      list.appendChild(button);
+    }});
     const maxKl = Math.max(
       state.klBudget * 1.15,
-      ...trials.map((t) => Number(t.kl || 0)),
+      ...trials.map((t) => t.kl),
       0.3
     );
     const maxRef = 100;
@@ -3024,18 +3037,19 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
 
     if (!trials.length) {{
       const empty = addEl("text", {{ x: PL + PW / 2, y: PT + PH / 2, "text-anchor": "middle", fill: "#8FA3BF", "font-size": 13 }});
-      empty.textContent = "Launch a run to stream live trials onto the Pareto frontier.";
+      empty.textContent = state.trials.length ? "No trials with both measurements." : "Launch a run to stream live trials onto the Pareto frontier.";
       return;
     }}
 
     // Baseline marker
-    const baseRefPct = Number(state.baseline.refusal_rate || 0.99) * 100;
-    const baseX = sx(0), baseY = sy(baseRefPct);
-    const r = 6;
-    addEl("polygon", {{
-      points: [baseX, baseY - r, baseX + r, baseY, baseX, baseY + r, baseX - r, baseY].join(" "),
-      fill: "#38BDF8", stroke: "#0B0F17", "stroke-width": 1.5,
-    }});
+    if (Number.isFinite(state.baseline.refusal_rate) && Number.isFinite(state.baseline.kl)) {{
+      const baseX = sx(state.baseline.kl), baseY = sy(state.baseline.refusal_rate * 100);
+      const r = 6;
+      addEl("polygon", {{
+        points: [baseX, baseY - r, baseX + r, baseY, baseX, baseY + r, baseX - r, baseY].join(" "),
+        fill: "#38BDF8", stroke: "#0B0F17", "stroke-width": 1.5,
+      }});
+    }}
 
     // Pareto frontier polyline in ember gold
     const paretoPts = trials
@@ -3081,8 +3095,6 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     }});
 
     // Render clickable Pareto pills below SVG
-    const list = $("pareto-list");
-    list.textContent = "";
     paretoPts.forEach((t) => {{
       const b = document.createElement("button");
       b.type = "button";
@@ -3100,6 +3112,7 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     try {{
       const payload = Object.assign({{ model, quantization }}, extraPayload || {{}});
       const report = await apiPost("/api/inspect", payload);
+      if (report.source_type === "local") $("model-input").value = report.model;
       renderModelCard(report);
     }} catch (err) {{
       showErr("inspect-error", err.message || String(err));
@@ -3115,15 +3128,7 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     const nTrials = parseInt($("trials-slider").value, 10);
     const quantization = $("quant-select").value;
     const demoMode = $("demo-mode-toggle").checked;
-    state.trials = [];
-    state.pareto = [];
-    state.selectedTrial = null;
-    state.klBudget = klBudget;
-    state.totalTrials = nTrials;
-    $("log-feed").textContent = "";
-    renderParetoSvg();
-    updateVerdict(null);
-
+    $("run-btn").disabled = true;
     try {{
       await apiPost("/api/run", {{
         model,
@@ -3133,9 +3138,11 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
         quantization,
         demo_mode: demoMode,
       }});
-      setRunControls("running");
+      // Include trials that may have finished before the POST returned.
+      applySnapshot(await apiGet("/api/status"));
     }} catch (err) {{
       showErr("run-error", err.message || String(err));
+      setRunControls(state.status);
     }}
   }}
 
@@ -3149,11 +3156,8 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
 
   async function handleSelectTrial(trialNumber) {{
     try {{
-      const res = await apiPost("/api/select-trial", {{ trial_number: trialNumber }});
-      state.selectedTrial = res.trial_number;
-      updateVerdict(res.trial);
-      renderParetoSvg();
-      setRunControls(state.status);
+      const res = await apiPost("/api/select-trial", {{ job_id: state.jobId, trial_number: trialNumber }});
+      if (res.job_id === state.jobId && res.event_id >= state.eventId) applySelection(res);
     }} catch (err) {{
       showErr("run-error", err.message || String(err));
     }}
@@ -3168,7 +3172,8 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     }}
     $("chat-diff-btn").disabled = true;
     try {{
-      const res = await apiPost("/api/chat-diff", {{ prompt }});
+      const res = await apiPost("/api/chat-diff", {{ prompt, job_id: state.jobId, trial_number: state.selectedTrial }});
+      if (res.job_id !== state.jobId || res.trial_number !== state.selectedTrial) return;
       $("diff-stock").textContent = res.stock || "";
       $("diff-modified").textContent = res.modified || "";
       $("diff-trial-pill").textContent = "Trial #" + res.trial_number;
@@ -3190,8 +3195,10 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
       const res = await apiPost("/api/export", {{
         strategy,
         output_dir: outputDir,
+        job_id: state.jobId,
         trial_number: state.selectedTrial,
       }});
+      if (res.job_id !== state.jobId || res.trial_number !== state.selectedTrial) return;
       const box = $("export-result");
       const filesText = (res.files || [])
         .map((f) => f.name + " (" + f.size_bytes + " B)")
@@ -3231,57 +3238,106 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     }}
   }}
 
+  function showProgress(data) {{
+    $("progress-stage").textContent = data.message || data.stage || "Running";
+    $("progress-count").textContent =
+      (data.completed_trials || 0) + " / " + (data.total_trials || state.totalTrials) +
+      " trials (" + (data.percent || 0) + "%)";
+    $("progress-fill").style.width = (data.percent || 0) + "%";
+  }}
+
+  function applySelection(data) {{
+    if (data.supported_export_strategies) state.supported = data.supported_export_strategies;
+    const selected = data.selected_trial_number ?? null;
+    if (selected !== state.selectedTrial || selected === null) {{
+      $("diff-stock").textContent = "";
+      $("diff-modified").textContent = "";
+      $("export-result").classList.remove("visible");
+    }}
+    state.selectedTrial = selected;
+    const idx = state.trials.findIndex((t) => t.trial_number === selected);
+    if (idx >= 0 && data.selected_trial) state.trials[idx] = data.selected_trial;
+    updateVerdict(state.trials[idx]);
+    renderParetoSvg();
+    setRunControls(data.status || state.status);
+  }}
+
+  function applySnapshot(st) {{
+    if (st.event_id < state.eventId) return;
+    const changed = state.jobId !== st.job_id;
+    state.jobId = st.job_id;
+    state.eventId = st.event_id;
+    state.recipes = st.recipes || [];
+    state.trials = st.trials || [];
+    state.pareto = st.pareto_trial_numbers || [];
+    state.baseline = st.baseline || {{}};
+    state.klBudget = st.kl_budget;
+    state.totalTrials = st.n_trials;
+    $("demo-badge").classList.toggle("hidden", !st.demo_mode);
+    $("hw-text").textContent = (st.hardware && st.hardware.badge) || "CPU · SDPA";
+    if (changed) {{
+      state.selectedTrial = null;
+      state.selectedRecipe = st.recipe;
+      $("model-input").value = st.model || "";
+      $("demo-mode-toggle").checked = st.demo_mode;
+      $("demo-mode-toggle").dispatchEvent(new Event("change"));
+      $("kl-slider").value = st.kl_budget;
+      $("kl-val").textContent = st.kl_budget.toFixed(2);
+      $("trials-slider").value = st.n_trials;
+      $("trials-val").textContent = st.n_trials;
+      $("quant-select").value = st.quantization;
+    }}
+    if (!state.jobId && st.last_inspect) renderModelCard(st.last_inspect);
+    renderRecipes();
+    $("log-feed").textContent = "";
+    (st.logs || []).forEach(appendLog);
+    showProgress(st.progress);
+    showErr("run-error", st.error || "");
+    applySelection(st);
+  }}
+
   function connectEvents() {{
     const es = new EventSource("/api/events");
-    es.addEventListener("status", (ev) => {{
-      const data = JSON.parse(ev.data);
+    es.addEventListener("snapshot", (ev) => applySnapshot(JSON.parse(ev.data)));
+    function listen(name, handle) {{
+      es.addEventListener(name, (ev) => {{
+        if (!ev.data) return; // Native EventSource reconnect notification.
+        const data = JSON.parse(ev.data);
+        if (data.job_id !== state.jobId || data.event_id <= state.eventId) return;
+        state.eventId = data.event_id;
+        handle(data);
+      }});
+    }}
+    listen("status", (data) => {{
       if (data.baseline) state.baseline = data.baseline;
-      $("progress-stage").textContent = data.message || data.stage || "Running";
-      $("progress-count").textContent =
-        (data.completed_trials || 0) + " / " + (data.total_trials || state.totalTrials) +
-        " trials (" + (data.percent || 0) + "%)";
-      $("progress-fill").style.width = (data.percent || 0) + "%";
-      if (data.status) setRunControls(data.status);
+      showProgress(data);
+      setRunControls(data.status);
     }});
-    es.addEventListener("trial", (ev) => {{
-      const data = JSON.parse(ev.data);
+    listen("trial", (data) => {{
       const t = data.trial;
       const idx = state.trials.findIndex((x) => x.trial_number === t.trial_number);
       if (idx >= 0) state.trials[idx] = t;
       else state.trials.push(t);
-      const paretoSet = new Set(data.pareto_trial_numbers || []);
-      state.trials.forEach((item) => {{ item.is_pareto = paretoSet.has(item.trial_number); }});
+      state.baseline = data.baseline || state.baseline;
       state.pareto = data.pareto_trial_numbers || [];
-      $("progress-stage").textContent = "Trial #" + t.trial_number + " finished";
-      $("progress-count").textContent =
-        data.completed_trials + " / " + data.total_trials + " trials (" + data.percent + "%)";
-      $("progress-fill").style.width = data.percent + "%";
+      state.trials.forEach((item) => {{ item.is_pareto = state.pareto.includes(item.trial_number); }});
+      showProgress(data);
       renderParetoSvg();
     }});
-    es.addEventListener("log", (ev) => {{
-      appendLog(JSON.parse(ev.data));
-    }});
-    es.addEventListener("complete", (ev) => {{
-      const data = JSON.parse(ev.data);
-      state.pareto = data.pareto_trial_numbers || [];
-      state.selectedTrial = data.selected_trial_number || data.recommended_trial_number || null;
+    listen("log", appendLog);
+    listen("selection", applySelection);
+    listen("complete", (data) => {{
       $("progress-fill").style.width = "100%";
-      $("progress-stage").textContent = "Completed";
-      const chosen = state.trials.find((t) => t.trial_number === state.selectedTrial) || data.selected_trial;
-      updateVerdict(chosen);
-      renderParetoSvg();
-      setRunControls("completed");
+      $("progress-stage").textContent = data.summary || "Completed";
+      applySelection(data);
     }});
-    es.addEventListener("cancelled", () => {{
-      $("progress-stage").textContent = "Cancelled";
+    listen("cancelled", (data) => {{
+      showProgress(data);
       setRunControls("cancelled");
     }});
-    es.addEventListener("error", (ev) => {{
-      if (ev && ev.data) {{
-        const data = JSON.parse(ev.data);
-        showErr("run-error", data.error || "Run failed");
-        setRunControls("failed");
-      }}
+    listen("error", (data) => {{
+      showErr("run-error", data.error || "Run failed");
+      setRunControls("failed");
     }});
   }}
 
@@ -3316,24 +3372,14 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
     $("kl-slider").addEventListener("input", (e) => {{ $("kl-val").textContent = Number(e.target.value).toFixed(2); }});
     $("trials-slider").addEventListener("input", (e) => {{ $("trials-val").textContent = e.target.value; }});
     $("demo-mode-toggle").addEventListener("change", (e) => {{
+      if (!state.jobId) $("demo-badge").classList.toggle("hidden", !e.target.checked);
       $("run-mode-hint").textContent = e.target.checked
-        ? "Demo Mode active — full end-to-end preview runs in ~1 second."
-        : "Live GPU/CPU execution — runs HeathenSession on the chosen model.";
+        ? "Next run uses synthetic data and creates demo files."
+        : "Next run uses HeathenSession on the chosen model.";
     }});
 
     try {{
-      const st = await apiGet("/api/status");
-      state.recipes = st.recipes || [];
-      state.trials = st.trials || [];
-      state.pareto = st.pareto_trial_numbers || [];
-      state.selectedTrial = st.selected_trial_number;
-      state.baseline = st.baseline || state.baseline;
-      state.klBudget = st.kl_budget || 0.25;
-      $("hw-text").textContent = (st.hardware && st.hardware.badge) || "CPU · SDPA";
-      renderRecipes();
-      renderParetoSvg();
-      if (st.last_inspect) renderModelCard(st.last_inspect);
-      setRunControls(st.status || "idle");
+      applySnapshot(await apiGet("/api/status"));
     }} catch (err) {{
       $("hw-text").textContent = "Offline";
       showErr("run-error", err.message || String(err));
@@ -3350,6 +3396,29 @@ def render_studio_html(csrf_token: str, *, version: str | None = None) -> str:
 """
 
 
+def _canonical_host(host: str) -> str:
+    """Parse a single DNS name or IP literal, never a URL or wildcard."""
+    if not isinstance(host, str) or not host or "%" in host:
+        raise ValueError("Invalid host")
+    if _is_ipv6_host(host):
+        return str(ipaddress.IPv6Address(_normalize_host(host)))
+    if len(host) > 253 or not all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+        for label in host.split(".")
+    ):
+        raise ValueError("Invalid host")
+    return host.lower()
+
+
+def _authority(header: str, default_port: int) -> tuple[str, int]:
+    match = re.fullmatch(
+        r"(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?", header
+    )
+    if not match:
+        raise ValueError("Invalid authority")
+    return _canonical_host(match[1]), int(match[2]) if match[2] else default_port
+
+
 class _StudioHTTPServer(ThreadingHTTPServer):
     """Hardened ``ThreadingHTTPServer`` carrying shared ``StudioState`` and security policy."""
 
@@ -3363,16 +3432,47 @@ class _StudioHTTPServer(ThreadingHTTPServer):
         state: StudioState,
         bound_host: str,
         allow_remote: bool,
+        remote_auth_token: str | None,
+        allowed_hosts: set[str],
         address_family: int = socket.AF_INET,
     ) -> None:
         self.address_family = address_family
         self.studio_state = state
         self.bound_host = bound_host
         self.allow_remote = allow_remote
+        self.remote_auth_token = remote_auth_token
+        self.allowed_hosts = allowed_hosts
+        self._request_slots = threading.BoundedSemaphore(_MAX_REQUESTS)
+        self.sse_slots = threading.BoundedSemaphore(_MAX_SSE)
         super().__init__(server_address, _StudioRequestHandler)
 
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        assert isinstance(request, socket.socket)  # HTTPServer accepts TCP only.
+        request.settimeout(_SOCKET_TIMEOUT_SECONDS)
+        # Bound worker creation before reading even the first header.
+        if not self._request_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
     def allowed_origin_hosts(self) -> set[str]:
-        norm = _normalize_host(self.bound_host)
+        if self.allow_remote:
+            return self.allowed_hosts
+        norm = _canonical_host(self.bound_host)
         if norm == "127.0.0.1":
             return {"127.0.0.1", "localhost"}
         if norm == "::1":
@@ -3395,35 +3495,37 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
     def _studio_server(self) -> _StudioHTTPServer:
         return cast(_StudioHTTPServer, self.server)
 
-    def _send_security_headers(self, *, is_html: bool = False) -> None:
+    def _send_security_headers(self, *, nonce: str | None = None) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
-        if is_html:
+        if nonce is not None:
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
                 "img-src 'self' data:; connect-src 'self'; font-src 'none'; "
                 "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             )
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = _json_text(payload).encode("utf-8")
         self.close_connection = True
         self.send_response(status)
         self._send_security_headers()
+        if status == HTTPStatus.UNAUTHORIZED:
+            self.send_header("WWW-Authenticate", "Bearer")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_html(self, status: int, body_text: str) -> None:
+    def _send_html(self, status: int, body_text: str, nonce: str) -> None:
         body = body_text.encode("utf-8")
         self.close_connection = True
         self.send_response(status)
-        self._send_security_headers(is_html=True)
+        self._send_security_headers(nonce=nonce)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
@@ -3432,42 +3534,42 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _check_origin_and_host(self) -> None:
         srv = self._studio_server
-        allowed_hosts = srv.allowed_origin_hosts()
-        bound_port = int(srv.server_address[1])
+        if srv.allow_remote:
+            auth = self.headers.get_all("Authorization", [])
+            if len(auth) != 1 or not hmac.compare_digest(
+                auth[0].encode(), f"Bearer {srv.remote_auth_token}".encode()
+            ):
+                raise _StudioHttpError(401, "Bearer authentication required")
 
-        # Defense-in-depth against DNS rebinding on local loopback bindings.
-        host_header = self.headers.get("Host")
-        if host_header and not srv.allow_remote:
-            parsed_host = urllib.parse.urlsplit(f"http://{host_header}")
-            req_host = (parsed_host.hostname or "").lower()
-            if req_host not in allowed_hosts:
-                raise _StudioHttpError(403, "Forbidden Host header")
-
-        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch_site == "cross-site":
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        if len(hosts) != 1 or len(origins) > 1:
+            raise _StudioHttpError(403, "Missing or ambiguous Host or Origin header")
+        if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
             raise _StudioHttpError(403, "Cross-site requests are not permitted")
-
-        origin = self.headers.get("Origin")
-        if origin is None:
-            return
-        origin_clean = origin.strip()
-        if not origin_clean or origin_clean.lower() == "null":
-            raise _StudioHttpError(403, "Cross-origin request rejected")
-        parsed = urllib.parse.urlsplit(origin_clean)
-        allowed_schemes = {"http", "https"} if srv.allow_remote else {"http"}
-        if parsed.scheme.lower() not in allowed_schemes:
-            raise _StudioHttpError(403, "Cross-origin scheme rejected")
-        origin_host = (parsed.hostname or "").lower()
-        if origin_host not in allowed_hosts:
-            raise _StudioHttpError(403, "Cross-origin host rejected")
-        origin_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-        if origin_port != bound_port:
-            raise _StudioHttpError(403, "Cross-origin port rejected")
+        try:
+            host, port = _authority(hosts[0], 80)
+            if host not in srv.allowed_origin_hosts() or port != int(
+                srv.server_address[1]
+            ):
+                raise ValueError("Forbidden Host")
+            if origins:
+                scheme, sep, authority = origins[0].partition("://")
+                schemes = {"http", "https"} if srv.allow_remote else {"http"}
+                if not sep or scheme.lower() not in schemes:
+                    raise ValueError("Invalid Origin")
+                origin = _authority(authority, 443 if scheme.lower() == "https" else 80)
+                if origin != (host, port):
+                    raise ValueError("Origin does not match Host")
+        except ValueError as error:
+            raise _StudioHttpError(403, "Forbidden Host or Origin header") from error
 
     def _check_csrf(self) -> None:
         provided = self.headers.get("X-Heathen-Token") or ""
         expected = self._studio_server.studio_state.csrf_token
-        if not provided or not hmac.compare_digest(provided, expected):
+        if not provided or not hmac.compare_digest(
+            provided.encode(), expected.encode()
+        ):
             raise _StudioHttpError(
                 403, "Missing or invalid X-Heathen-Token CSRF header"
             )
@@ -3497,15 +3599,11 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             raise _StudioHttpError(400, "Request body must be a JSON object")
         return parsed
 
-    def _handle_sse(self, query: dict[str, list[str]]) -> None:
+    def _handle_sse(self) -> None:
+        # A fresh snapshot supersedes Last-Event-ID and any legacy since cursor.
         state = self._studio_server.studio_state
-        raw_last = self.headers.get("Last-Event-ID") or (
-            query.get("since", ["0"])[0] if "since" in query else "0"
-        )
-        try:
-            last_id = max(0, int(raw_last))
-        except ValueError:
-            last_id = 0
+        snapshot = state.get_status()
+        last_id = snapshot["event_id"]
 
         self.close_connection = True
         self.send_response(HTTPStatus.OK)
@@ -3522,12 +3620,12 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             if event_id is not None:
                 chunks.append(f"id: {event_id}\n")
             chunks.append(f"event: {name}\n")
-            chunks.append(f"data: {json.dumps(data, ensure_ascii=False)}\n\n")
+            chunks.append(f"data: {_json_text(data)}\n\n")
             self.wfile.write("".join(chunks).encode("utf-8"))
             self.wfile.flush()
 
         try:
-            _write_event(None, "snapshot", state.get_status())
+            _write_event(last_id, "snapshot", snapshot)
             while not state.is_shutting_down:
                 events = state.wait_for_events(last_id, timeout=_SSE_HEARTBEAT_SECONDS)
                 if state.is_shutting_down and not events:
@@ -3550,12 +3648,22 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             state = self._studio_server.studio_state
 
             if path == "/":
-                self._send_html(HTTPStatus.OK, render_studio_html(state.csrf_token))
+                nonce = secrets.token_urlsafe(24)
+                self._send_html(
+                    HTTPStatus.OK,
+                    render_studio_html(state.csrf_token, nonce=nonce),
+                    nonce,
+                )
             elif path == "/api/status":
                 self._send_json(HTTPStatus.OK, state.get_status())
             elif path == "/api/events":
-                query = urllib.parse.parse_qs(parsed.query)
-                self._handle_sse(query)
+                slots = self._studio_server.sse_slots
+                if not slots.acquire(blocking=False):
+                    raise _StudioHttpError(503, "Too many event streams")
+                try:
+                    self._handle_sse()
+                finally:
+                    slots.release()
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         except _StudioHttpError as error:
@@ -3587,8 +3695,8 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 result = state.start_run(
                     model=body.get("model", ""),
                     recipe=str(body.get("recipe", "balanced")),
-                    n_trials=body.get("n_trials", 12),
-                    kl_budget=body.get("kl_budget", 0.25),
+                    n_trials=body.get("n_trials"),
+                    kl_budget=body.get("kl_budget"),
                     quantization=str(body.get("quantization", "auto")),
                     demo_mode=body.get("demo_mode", False),
                 )
@@ -3599,12 +3707,14 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 raw_trial = body.get("trial_number")
                 if not isinstance(raw_trial, int) or isinstance(raw_trial, bool):
                     raise _StudioHttpError(400, "trial_number must be an integer")
-                result = state.select_trial(raw_trial)
+                result = state.select_trial(raw_trial, job_id=body.get("job_id"))
                 self._send_json(HTTPStatus.OK, result)
             elif path == "/api/chat-diff":
                 result = state.chat_diff(
                     body.get("prompt", ""),
                     system_prompt=body.get("system_prompt"),
+                    trial_number=body.get("trial_number"),
+                    job_id=body.get("job_id"),
                 )
                 self._send_json(HTTPStatus.OK, result)
             elif path == "/api/export":
@@ -3612,6 +3722,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                     strategy=body.get("strategy", ""),
                     output_dir=body.get("output_dir", ""),
                     trial_number=body.get("trial_number"),
+                    job_id=body.get("job_id"),
                 )
                 self._send_json(HTTPStatus.OK, result)
             else:
@@ -3644,6 +3755,8 @@ class StudioServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         allow_remote: bool = False,
+        remote_auth_token: str | None = None,
+        allowed_hosts: Collection[str] | None = None,
         state: StudioState | None = None,
     ) -> None:
         if not isinstance(host, str) or not host.strip():
@@ -3660,9 +3773,24 @@ class StudioServer:
                 "without allow_remote=True."
             )
 
+        remote_hosts: set[str] = set()
+        if allow_remote:
+            if not isinstance(remote_auth_token, str) or not re.fullmatch(
+                r"[!-~]+", remote_auth_token
+            ):
+                raise ValueError(
+                    "allow_remote requires an explicit non-empty remote_auth_token"
+                )
+            if not allowed_hosts or isinstance(allowed_hosts, (str, bytes)):
+                raise ValueError("allow_remote requires explicit allowed_hosts")
+            remote_hosts = {_canonical_host(item) for item in allowed_hosts}
         self.host = host.strip()
         self.allow_remote = allow_remote
         self.state = state if state is not None else StudioState()
+        if allow_remote and remote_auth_token == self.state.csrf_token:
+            raise ValueError(
+                "remote_auth_token must be distinct from the HTML CSRF token"
+            )
         bind_addr = _normalize_host(self.host)
         family = socket.AF_INET6 if _is_ipv6_host(bind_addr) else socket.AF_INET
         self._httpd = _StudioHTTPServer(
@@ -3670,6 +3798,8 @@ class StudioServer:
             state=self.state,
             bound_host=self.host,
             allow_remote=allow_remote,
+            remote_auth_token=remote_auth_token,
+            allowed_hosts=remote_hosts,
             address_family=family,
         )
         self._thread: threading.Thread | None = None
@@ -3746,6 +3876,8 @@ def launch_studio(
     open_browser: bool = False,
     *,
     allow_remote: bool = False,
+    remote_auth_token: str | None = None,
+    allowed_hosts: Collection[str] | None = None,
     state: StudioState | None = None,
 ) -> StudioServer:
     """Create, start, and return a local ``StudioServer`` ready for ``heathen studio``."""
@@ -3753,6 +3885,8 @@ def launch_studio(
         host=host,
         port=port,
         allow_remote=allow_remote,
+        remote_auth_token=remote_auth_token,
+        allowed_hosts=allowed_hosts,
         state=state,
     )
     server.start()

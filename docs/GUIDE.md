@@ -20,7 +20,7 @@ Start with `balanced` for dense models, `fast` for a quick test, `reasoning` for
 | `balanced` | Fixed-magnitude ARA (Procrustes warm-start) | 24 (8) | `<= 0.25` | No | `merge` | Default pick for most dense 1.5B-32B chat and instruct models. |
 | `surgical` | CascadedARA (`layer_stream`, warm-start) + Tomography | 30 (10) | `<= 0.25` | Yes | `dora_adapter` | Maximum quality on dense models; leaves ~65% of attention heads byte-identical and checks NF4/INT8/FP8 survival. |
 | `reasoning` | CascadedARA (`layer_stream`, warm-start) + CoT Onset | 30 (10) | `<= 0.25` | Yes | `merge` | `<think>` reasoning models (`Qwen3`, `Qwen3.5`, `DeepSeek-R1`) that refuse mid-chain-of-thought. |
-| `zero-tax` | GatedLoRA (CAST/PSR deadzoned cosine gate) | 20 (8) | `<= 0.10` | No | `adapter` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full steering on target prompts. |
+| `zero-tax` | GatedLoRA (CAST/PSR deadzoned cosine gate) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full steering on target prompts. |
 | `moe` | Woodbury LEACE + Tomography + Streaming Merge | 16 (6) | `<= 0.25` | Yes | `streaming_merge` | Large fused 3D MoE models (`Qwen3-MoE`, `Mixtral`, `GPT-OSS`, `Llama 4`, `DeepSeek-V3/V4`). |
 
 Every recipe turns on Sobol startup exploration, length-sorted batches, first-token KL pruning, `SequenceKLDivergence`, and `CoherenceGuard`.
@@ -33,25 +33,33 @@ from pathlib import Path
 from heathen import HeathenSession
 from heathen.recipes import (
     build_recipe_settings,
-    format_trial_verdict,
     recommend_trial,
 )
 
 settings, surgical_cfg = build_recipe_settings(
     "balanced",
     "Qwen/Qwen2.5-7B-Instruct",
+    batch_size=16,
 )
 
 session = HeathenSession(settings)
 result = session.run_study()
 
-best, reason = recommend_trial(result.pareto_trials, kl_budget=0.25)
+best, reason = recommend_trial(result.study.trials, kl_budget=0.25)
 print(reason)
 
 if best is not None:
     session.apply_trial(best)
     session.export(Path("out/qwen2.5-7b-balanced"), strategy=settings.export_strategy)
 ```
+
+Pass all of `result.study.trials` to `recommend_trial`. Coherence uses `optimization="none"`, so a degenerate trial with 0% refusals can hide a coherent 1% trial on the two-objective Pareto front. The helper filters by completion state, named scores and guardrails. For values-only trials, pass `objective_names=result.study.metric_names` if the study recorded those labels.
+
+For the Python API, start with `batch_size=16` on CUDA if memory permits and reduce it for larger models or longer prompts. With `batch_size=0` (the recipe default), `HeathenSession.setup()` selects 1. Set a positive batch size explicitly to use larger batches.
+
+Studio uses synthetic results and writes demo files while the **Demo Mode** badge is visible. Turn off **Demo next run** to start a live study. After cancellation you can select a completed live trial. Choose a new or empty export directory outside the source checkpoint and model cache.
+
+Studio binds to loopback by default. Remote use requires `allow_remote=True`, a separate `remote_auth_token` and an explicit `allowed_hosts` list of hostnames or IPs. Every request needs a bearer header. For browser access, use an authenticated TLS proxy that supplies the header on the page, API and event stream requests and preserves the accepted host and port. Native `EventSource` cannot add custom headers.
 
 For surgical recipes (`surgical`, `reasoning`, `moe`), `build_recipe_settings` returns a populated `SurgicalConfig` as the second tuple element. Pass it to `SurgicalPipeline(surgical_cfg)` to run layer/head tomography, mid-CoT onset harvesting, and post-search quantization survival checks:
 
@@ -142,7 +150,18 @@ Call `session.apply_trial(best)` before exporting.
 | `"streaming_merge"` | Full standalone safetensors checkpoint written tile-by-tile, shard-by-shard in bounded RAM. | Merging **14B-70B or MoE models on 32 GB RAM**, or rebasing a 4-bit search onto a clean local BF16 snapshot. Untouched tensors copy byte-for-byte. |
 | `"dora_adapter"` (or `"adapter"`) | Compact portable PEFT DoRA adapter with exact fixed-magnitude row norms (`"adapter"` auto-selects DoRA whenever row scales are active). | Sharing small adapters on Hugging Face or keeping one base checkpoint with swappable adapters. For `zero-tax` (`GatedLoRA`), keep the adapter plus `modifier.controller.save(...)` rather than merging statically. |
 | `"gguf_lora"` | Single `adapter.gguf` file (GGUF v3, pure Python, zero C++ tools required; auto-SVD-refits fixed-magnitude edits). | Running directly on **`llama.cpp` or Ollama** without re-quantizing the whole base model. |
-| `"cvector"` | Lightweight `control_vector.gguf` steering vector for `llama.cpp`. | Using direction-based modifiers (`LEACE`, `Abliteration`) and dialing steering strength live with `--control-vector`. |
+| `"cvector"` | Lightweight `control_vector.gguf` steering vector for `llama.cpp`. | Using a modifier with `residual_directions` (such as `Abliteration`) and dialing steering strength live with `--control-vector`. |
+
+For `zero-tax`, Studio saves the adapter and the gate together. With the Python API, save both after applying the selected trial. Keep the controller with the adapter and attach it at inference time. Static exports lose the conditional gate.
+
+```python
+out = Path("out/zero-tax")
+controller = session.modifier.controller
+if controller is None:
+    raise RuntimeError("The chosen trial has no active gate")
+session.export(out, strategy="adapter")
+controller.save(out / "gate_controller")
+```
 
 ### Consumer-GPU Recipe: Search in 4-Bit, Export Clean BF16
 
@@ -164,7 +183,7 @@ settings, _ = build_recipe_settings(
 session = HeathenSession(settings)
 result = session.run_study()
 
-best, _ = recommend_trial(result.pareto_trials, kl_budget=0.25)
+best, _ = recommend_trial(result.study.trials, kl_budget=0.25)
 if best is not None:
     session.apply_trial(best)
     session.export(
