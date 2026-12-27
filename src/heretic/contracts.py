@@ -69,6 +69,56 @@ class CaptureReport:
     untargeted_parameters: list[str] = field(default_factory=list)
 
 
+TargetKind = Literal["linear", "fused_expert_param"]
+
+
+@dataclass(frozen=True)
+class ResidualTarget:
+    """Discovered residual-stream writer target (2D Linear or fused 3D MoE parameter)."""
+
+    layer_index: int
+    component: str
+    module_path: str
+    param_name: str
+    kind: TargetKind
+    d_out: int
+    d_in: int
+    num_experts: int | None = None
+    is_transposed: bool = False
+
+
+@dataclass(frozen=True)
+class ArchReport:
+    """Architecture discovery report covering linear and fused-MoE residual writers."""
+
+    model_type: str
+    num_layers: int
+    targets: list[ResidualTarget] = field(default_factory=list)
+    untargeted_candidates: list[str] = field(default_factory=list)
+    discovery_source: Literal["static", "dynamic", "hybrid"] = "static"
+
+
+@dataclass(frozen=True)
+class ConfidenceInterval:
+    """Bootstrap confidence interval for held-out validation metrics."""
+
+    mean: float
+    low: float
+    high: float
+    n_samples: int
+
+
+@dataclass(frozen=True)
+class FinalistAudit:
+    """Held-out evaluation summary for one Pareto finalist trial."""
+
+    trial_number: int
+    in_loop_scores: dict[str, float]
+    holdout_scores: dict[str, float]
+    intervals: dict[str, ConfidenceInterval] = field(default_factory=dict)
+    overfit_warnings: list[str] = field(default_factory=list)
+
+
 class Exporter(Protocol):
     """Protocol implemented by model/adapter/vector exporters."""
 
