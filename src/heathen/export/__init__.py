@@ -2,7 +2,13 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Modifications Copyright (C) 2026  Heathen contributors
 
-"""Model, adapter, and control-vector exporters."""
+"""Model, adapter, and control-vector exporters.
+
+- ``merge_safetensors_streaming``: merge an edit plan into a local safetensors checkpoint.
+- ``export_dora_adapter``: fixed-magnitude edits as a standard PEFT DoRA adapter.
+- ``export_svd_refit_lora``: edits refitted as a plain LoRA adapter.
+- ``write_gguf_cvector`` / ``read_gguf_cvector``: llama.cpp control vectors.
+"""
 
 from __future__ import annotations
 
