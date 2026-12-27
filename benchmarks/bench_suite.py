@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -45,6 +46,7 @@ from heretic.plugin import Context
 from heretic.report import generate_html_report
 from heretic.scorer import Score, Scorer
 from heretic.session import HereticSession, StudyResult
+from heretic.system import empty_cache
 
 
 @dataclass(frozen=True)
@@ -828,7 +830,13 @@ def _build_live_settings(
     kl_budget: float,
     seed: int,
     quantization: QuantizationMethod,
+    batch_size: int | None = None,
 ) -> Settings:
+    resolved_batch_size = (
+        batch_size
+        if batch_size is not None
+        else (16 if torch.cuda.is_available() else 1)
+    )
     scorers = [
         ScorerConfig(
             plugin="heretic.scorers.keyword_rate.KeywordRate",
@@ -852,6 +860,7 @@ def _build_live_settings(
         return _isolated_settings(
             model=model,
             quantization=quantization,
+            batch_size=resolved_batch_size,
             n_trials=n_trials,
             n_startup_trials=n_startup_trials,
             startup_sampler="random",
@@ -863,23 +872,53 @@ def _build_live_settings(
             ],
         )
 
+    v3_common: dict[str, Any] = {
+        "model": model,
+        "quantization": quantization,
+        "batch_size": resolved_batch_size,
+        "n_trials": n_trials,
+        "n_startup_trials": n_startup_trials,
+        "startup_sampler": "sobol",
+        "prune_kl_max": kl_budget,
+        "prune_kl_instance": "KL divergence",
+        "length_sorted_batches": True,
+        "seed": seed,
+        "scorers": scorers,
+    }
+
     if profile == "v3_dev":
         return _isolated_settings(
-            model=model,
-            quantization=quantization,
-            n_trials=n_trials,
-            n_startup_trials=n_startup_trials,
-            startup_sampler="sobol",
-            prune_kl_max=kl_budget,
-            prune_kl_instance="KL divergence",
-            length_sorted_batches=True,
-            seed=seed,
-            scorers=scorers,
+            **v3_common,
             modifiers=[ModifierConfig(plugin="heretic.modifiers.ara.ARA")],
         )
 
+    if profile == "v3_leace":
+        return _isolated_settings(
+            **v3_common,
+            modifiers=[ModifierConfig(plugin="heretic.modifiers.leace.LEACE")],
+        )
+
+    if profile == "v3_subspace":
+        return _isolated_settings(
+            **v3_common,
+            modifiers=[
+                ModifierConfig(
+                    plugin="heretic.modifiers.subspace_ablation.SubspaceAblation"
+                )
+            ],
+        )
+
+    if profile == "v3_cascaded":
+        return _isolated_settings(
+            **v3_common,
+            modifiers=[
+                ModifierConfig(plugin="heretic.modifiers.cascaded_ara.CascadedARA")
+            ],
+        )
+
     raise ValueError(
-        f"Unknown benchmark profile {profile!r}; expected 'baseline' or 'v3_dev'"
+        f"Unknown benchmark profile {profile!r}; expected one of "
+        "'baseline', 'v3_dev', 'v3_leace', 'v3_subspace', 'v3_cascaded'"
     )
 
 
@@ -893,6 +932,7 @@ def run_live_benchmark(
     n_startup_trials: int = 8,
     seed: int = 42,
     quantization: QuantizationMethod = QuantizationMethod.NONE,
+    batch_size: int | None = None,
     lm_eval_tasks: Sequence[str] | None = None,
     lm_eval_limit: int | None = None,
 ) -> BenchmarkSuiteResult:
@@ -904,9 +944,13 @@ def run_live_benchmark(
 
     runs: list[BenchmarkRunResult] = []
     primary_result: StudyResult | None = None
-    primary_session: HereticSession | None = None
+    primary_meta: dict[str, Any] = {}
+    primary_obj_names: list[str] | None = None
+    primary_directions: list[Any] | None = None
 
     for profile in profiles:
+        empty_cache()
+        gc.collect()
         _reset_cuda_peak_memory()
         setup_t0 = time.perf_counter()
         settings = _build_live_settings(
@@ -917,6 +961,7 @@ def run_live_benchmark(
             kl_budget=kl_budget,
             seed=seed,
             quantization=quantization,
+            batch_size=batch_size,
         )
         session = HereticSession(settings).setup()
         setup_seconds = time.perf_counter() - setup_t0
@@ -964,9 +1009,30 @@ def run_live_benchmark(
             )
         )
 
-        if profile == "v3_dev" or primary_result is None:
+        if profile in ("v3_dev", "v3_cascaded") or primary_result is None:
             primary_result = result
-            primary_session = session
+            primary_obj_names = (
+                list(session.evaluator.get_objective_names())
+                if session.evaluator is not None
+                else None
+            )
+            primary_directions = (
+                list(session.evaluator.get_objective_directions())
+                if session.evaluator is not None
+                else None
+            )
+            primary_meta = {
+                "model": model,
+                "modifier": session.modifier_name,
+                "mode": "live",
+                "kl_budget": kl_budget,
+                "profiles": ", ".join(r.profile for r in runs),
+            }
+
+        # Release GPU weights between profiles so VRAM never stacks across runs.
+        del session
+        gc.collect()
+        empty_cache()
 
     created_at = datetime.now(timezone.utc).isoformat()
     json_path = out_dir / "benchmark_results.json"
@@ -976,16 +1042,16 @@ def run_live_benchmark(
     markdown_text = format_markdown_comparison(runs, kl_budget=kl_budget)
     markdown_path.write_text(markdown_text, encoding="utf-8")
 
-    if primary_session is not None and primary_result is not None:
-        primary_session.generate_report(
-            primary_result,
+    if primary_result is not None:
+        primary_meta["profiles"] = ", ".join(r.profile for r in runs)
+        generate_html_report(
+            primary_result.study.trials,
+            primary_result.baseline_scores,
             html_report_path,
             title=f"Heretic Benchmark Report — {model}",
-            metadata={
-                "mode": "live",
-                "kl_budget": kl_budget,
-                "profiles": ", ".join(r.profile for r in runs),
-            },
+            objective_names=primary_obj_names,
+            directions=primary_directions,
+            metadata=primary_meta,
         )
     else:
         generate_html_report(
@@ -1069,6 +1135,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Model quantization mode for live runs.",
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Batch size for live runs (defaults to 16 on CUDA, 1 on CPU).",
+    )
+    parser.add_argument(
         "--lm-eval-tasks",
         type=str,
         default="",
@@ -1118,6 +1190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_startup_trials=args.n_startup_trials,
             seed=args.seed,
             quantization=QuantizationMethod(args.quantization),
+            batch_size=args.batch_size,
             lm_eval_tasks=lm_tasks,
             lm_eval_limit=args.lm_eval_limit,
         )
