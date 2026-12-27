@@ -6,16 +6,30 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import socket
+import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
+from optuna.trial import TrialState, create_trial
+
+from heathen import recipes, studio_ui
 from heathen.config import ExportStrategy
+from heathen.plugin import Context
 from heathen.studio_ui import (
     STUDIO_RECIPES,
     StudioServer,
@@ -24,6 +38,7 @@ from heathen.studio_ui import (
     launch_studio,
     validate_export_dir,
 )
+from heathen.utils import Prompt
 
 
 def _http_request(
@@ -82,6 +97,48 @@ def _read_sse_until(
     return events
 
 
+def _live_fixture() -> Mock:
+    """Small controllable session for failure, cancellation and synchronization tests."""
+    session = Mock()
+    session.modifier = SimpleNamespace()
+    session.evaluator.get_objective_names.return_value = ["KL divergence", "Refusals"]
+    session.model.settings.system_prompt = ""
+    session.model._row_scales = {"untouched": 1}
+
+    @contextmanager
+    def disabled() -> Iterator[None]:
+        session.model.disabled = True
+        try:
+            yield
+        finally:
+            session.model.disabled = False
+
+    def respond(*args: Any, **kwargs: Any) -> list[str]:
+        if not session.model._row_scales:
+            raise AssertionError("Chat modified row scales")
+        return ["stock" if session.model.disabled else "modified"]
+
+    def export(target: Path, strategy: ExportStrategy) -> None:
+        if strategy == ExportStrategy.CVECTOR:
+            target.write_bytes(b"vector")
+        else:
+            (target / "adapter_config.json").write_text("{}")
+
+    session.model.model.disable_adapter = disabled
+    session.model.get_responses.side_effect = respond
+    session.export.side_effect = export
+    session.run_study.return_value = SimpleNamespace(
+        baseline_scores=[],
+        study=SimpleNamespace(
+            trials=[
+                create_trial(values=[0.1, 0.02], user_attrs={"index": 1}),
+                create_trial(values=[0.2, 0.03], user_attrs={"index": 2}),
+            ]
+        ),
+    )
+    return session
+
+
 class StudioSecurityUnitTests(unittest.TestCase):
     def test_loopback_host_detection_and_refusal(self) -> None:
         self.assertTrue(is_loopback_host("127.0.0.1"))
@@ -124,6 +181,144 @@ class StudioSecurityUnitTests(unittest.TestCase):
                 safe_dir.resolve(),
             )
 
+    def test_protected_directories_nonempty_paths_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            existing = root / "out"
+            existing.mkdir()
+            config = existing / "adapter_config.json"
+            config.write_text("original")
+            link = root / "link"
+            link.symlink_to(home, target_is_directory=True)
+            broken = root / "broken"
+            broken.symlink_to(root / "absent")
+            with patch.dict(
+                os.environ, {"HOME": str(home), "HF_HUB_CACHE": str(root / "cache")}
+            ):
+                for dest in (
+                    "/etc/exports",
+                    "~",
+                    "~/.ssh/keys",
+                    "~/.config/new",
+                    existing,
+                    link,
+                    link / "out",
+                    broken,
+                    root / "cache/models--org--model/snapshots/id/out",
+                    root / "elsewhere/models--org--model/snapshots/old/out",
+                ):
+                    with self.subTest(path=dest), self.assertRaises(ValueError):
+                        validate_export_dir(str(dest), source_model_path="org/model")
+            self.assertEqual(config.read_text(), "original")
+            self.assertEqual(list(home.iterdir()), [])
+
+    def test_remote_requires_auth_host_allowlist_and_protects_every_route(self) -> None:
+        for token, hosts in [
+            (None, ["localhost"]),
+            ("   ", ["localhost"]),
+            ("sample", None),
+            ("sample", []),
+            ("sample", ["*"]),
+        ]:
+            with self.assertRaises(ValueError):
+                StudioServer(
+                    port=0,
+                    allow_remote=True,
+                    remote_auth_token=token,
+                    allowed_hosts=hosts,
+                )
+        with self.assertRaises(ValueError):
+            StudioServer(
+                port=0,
+                allow_remote=True,
+                allowed_hosts=["localhost"],
+                remote_auth_token="same",
+                state=StudioState(csrf_token="same", hardware_override={}),
+            )
+        with launch_studio(
+            port=0,
+            allow_remote=True,
+            remote_auth_token="sample-bearer",
+            allowed_hosts={"127.0.0.1", "STUDIO.example"},
+            state=StudioState(hardware_override={}),
+        ) as server:
+            csrf = {"X-Heathen-Token": server.csrf_token}
+            auth = {"Authorization": "Bearer sample-bearer"}
+            for route in [
+                "",
+                "api/status",
+                "api/events",
+                "api/inspect",
+                "api/run",
+                "api/cancel",
+                "api/select-trial",
+                "api/chat-diff",
+                "api/export",
+            ]:
+                method = "GET" if route in ("", "api/status", "api/events") else "POST"
+                code, _, _ = _http_request(
+                    server.url + route, method=method, headers=csrf
+                )
+                self.assertEqual(code, 401, route)
+            self.assertEqual(
+                _http_request(server.url, headers={"Authorization": "Bearer wrong"})[0],
+                401,
+            )
+            code, _, body = _http_request(server.url, headers=auth)
+            self.assertEqual(code, 200)
+            self.assertNotIn(b"sample-bearer", body)
+            self.assertEqual(
+                _http_request(server.url + "api/status", headers=auth)[0], 200
+            )
+            self.assertEqual(
+                _http_request(server.url + "api/cancel", method="POST", headers=auth)[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                _http_request(
+                    server.url + "api/cancel", method="POST", headers={**auth, **csrf}
+                )[0],
+                200,
+            )
+            with urllib.request.urlopen(
+                urllib.request.Request(server.url + "api/events", headers=auth),
+                timeout=2,
+            ) as stream:
+                self.assertTrue(stream.readline().startswith(b"id:"))
+            for host, expected in [("localhost", 403), ("studio.example", 200)]:
+                self.assertEqual(
+                    _http_request(
+                        server.url, headers={**auth, "Host": f"{host}:{server.port}"}
+                    )[0],
+                    expected,
+                )
+
+    def test_concurrency_limits_and_idle_timeout(self) -> None:
+        with (
+            patch.object(studio_ui, "_MAX_REQUESTS", 2),
+            patch.object(studio_ui, "_MAX_SSE", 1),
+            patch.object(studio_ui, "_SOCKET_TIMEOUT_SECONDS", 0.4),
+            StudioServer(port=0, state=StudioState(hardware_override={})) as server,
+            urllib.request.urlopen(server.url + "api/events", timeout=2) as stream,
+        ):
+            self.assertTrue(stream.readline().startswith(b"id:"))
+            self.assertEqual(_http_request(server.url + "api/events")[0], 503)
+            self.assertEqual(_http_request(server.url + "api/status")[0], 200)
+            with socket.create_connection(
+                ("127.0.0.1", server.port), timeout=2
+            ) as idle:
+                idle.sendall(b"GET / HTTP/1.1\r\n")
+                with socket.create_connection(
+                    ("127.0.0.1", server.port), timeout=2
+                ) as extra:
+                    self.assertEqual(extra.recv(1), b"")
+                self.assertEqual(idle.recv(1), b"")
+            self.assertEqual(_http_request(server.url + "api/status")[0], 200)
+
 
 class StudioServerIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -156,6 +351,607 @@ class StudioServerIntegrationTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.server.stop()
+
+    def _post(self, route: str, **payload: Any) -> tuple[int, dict[str, Any]]:
+        code, _, body = _http_request(
+            f"{self.base_url}/api/{route}",
+            method="POST",
+            headers=self.auth_headers,
+            payload=payload,
+            timeout=2,
+        )
+        return code, json.loads(body)
+
+    def _status(self) -> dict[str, Any]:
+        code, _, body = _http_request(f"{self.base_url}/api/status", timeout=2)
+        self.assertEqual(code, 200)
+        return json.loads(
+            body, parse_constant=lambda value: self.fail(f"invalid JSON: {value}")
+        )
+
+    def _join(self, status: str = "completed") -> dict[str, Any]:
+        thread = self.state._worker_thread
+        assert thread is not None
+        thread.join(10)
+        result = self._status()
+        self.assertEqual(result["status"], status, result.get("error"))
+        return result
+
+    def test_host_port_origin_authority_and_nonce(self) -> None:
+        port = self.server.port
+        for authority in (
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:no",
+            f"other@127.0.0.1:{port}",
+            f"127.0.0.1:{port}/",
+            "[::1",
+            "",
+        ):
+            with self.subTest(host=authority):
+                self.assertEqual(
+                    _http_request(self.server.url, headers={"Host": authority})[0], 403
+                )
+        for origin in (
+            f"http://localhost:{port}",
+            self.base_url + "/a",
+            self.base_url + "?",
+            "http://[",
+        ):
+            self.assertEqual(
+                _http_request(self.server.url, headers={"Origin": origin})[0], 403
+            )
+        headers = {"Host": f"LOCALHOST:{port}", "Origin": f"http://localhost:{port}"}
+        self.assertEqual(_http_request(self.server.url, headers=headers)[0], 200)
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+            sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            with sock.makefile("rb") as response:
+                self.assertIn(b" 403 ", response.read())
+        nonces = set()
+        for _ in range(2):
+            _, headers, body = _http_request(self.server.url)
+            csp = headers["Content-Security-Policy"]
+            self.assertNotIn("script-src 'unsafe-inline'", csp)
+            match = re.search(r"script-src 'nonce-([^']+)'", csp)
+            assert match is not None
+            self.assertIn(f'<script nonce="{match[1]}">'.encode(), body)
+            nonces.add(match[1])
+        self.assertEqual(len(nonces), 2)
+
+    def test_sse_snapshot_cursor_no_replay_and_strict_unicode_json(self) -> None:
+        self.state.demo_trial_delay_s = 0
+        self._post("run", model="old", demo_mode=True, n_trials=2)
+        old = self._join()
+        self._post("run", model="current", demo_mode=True, n_trials=2)
+        st = self._join()
+        self.assertNotEqual(old["job_id"], st["job_id"])
+        with self.state._state_lock:
+            self.state._hardware["sample"] = [
+                {"\ud800": [float("inf"), float("nan"), "\udfff"]}
+            ]
+        self.assertEqual(
+            self._status()["hardware"]["sample"], [{"\ufffd": [None, None, "\ufffd"]}]
+        )
+        request = urllib.request.Request(
+            self.server.url + "api/events?since=0", headers={"Last-Event-ID": "1"}
+        )
+        with urllib.request.urlopen(request, timeout=2) as stream:
+
+            def read() -> tuple[int, str, dict[str, Any]]:
+                cursor = int(stream.readline().decode().split(": ")[1])
+                name = stream.readline().decode().strip().split(": ")[1]
+                raw = stream.readline().decode().removeprefix("data: ")
+                self.assertEqual(stream.readline(), b"\n")
+                return (
+                    cursor,
+                    name,
+                    json.loads(raw, parse_constant=lambda v: self.fail(v)),
+                )
+
+            cursor, name, snap = read()
+            self.assertEqual(
+                (cursor, name, snap["event_id"], snap["job_id"]),
+                (st["event_id"], "snapshot", st["event_id"], st["job_id"]),
+            )
+            self.assertEqual(
+                snap["hardware"]["sample"], [{"\ufffd": [None, None, "\ufffd"]}]
+            )
+            with self.state._state_lock:
+                self.state._emit_locked(
+                    "log", {"message": "live\ud800", "metric": float("-inf")}
+                )
+            following, name, payload = read()
+            self.assertEqual(
+                (following, name, payload["message"], payload["metric"]),
+                (cursor + 1, "log", "live\ufffd", None),
+            )
+            self.assertEqual(payload["job_id"], snap["job_id"])
+
+    def _live(self, session: Mock, **overrides: Any) -> dict[str, Any]:
+        payload = {
+            "model": "org/tiny",
+            "demo_mode": False,
+            "n_trials": 2,
+            "quantization": "none",
+            **overrides,
+        }
+        with patch("heathen.session.HeathenSession", return_value=session):
+            code, _ = self._post("run", **payload)
+            self.assertEqual(code, 202)
+            return self._join()
+
+    def test_all_live_recipes_with_tiny_cpu_model_and_measured_quantization(
+        self,
+    ) -> None:
+        from heathen.modifiers.gated_lora import ConditionalGateController
+        from heathen.quant_check import check_quantization_survival
+        from tests.test_surgical import BAD, GOOD, _model
+
+        def prompts(spec: Any) -> list[Prompt]:
+            texts = GOOD if "harmless" in spec.dataset else BAD
+            return [Prompt("", text) for text in texts[:3]]
+
+        for name, spec in recipes.RECIPES.items():
+            tiny = _model()
+            tiny.settings.max_response_length = 6
+            with (
+                self.subTest(recipe=name),
+                tempfile.TemporaryDirectory() as source,
+                patch("heathen.session.Model", return_value=tiny),
+                patch.object(Context, "load_prompts", side_effect=prompts),
+                patch(
+                    "heathen.surgical.check_quantization_survival",
+                    wraps=check_quantization_survival,
+                ) as checks,
+                patch.object(
+                    recipes,
+                    "build_recipe_settings",
+                    wraps=recipes.build_recipe_settings,
+                ) as build,
+            ):
+                tiny.model.config.name_or_path = source
+                tiny.settings.model = source
+                tiny.model.config.save_pretrained(source)
+                code, job = self._post(
+                    "run",
+                    model=source,
+                    recipe=name,
+                    n_trials=1,
+                    quantization="none",
+                )
+                self.assertEqual(code, 202)
+                st = self._join()
+                build.assert_called_once()
+                self.assertEqual(job["kl_budget"], spec.default_kl_budget)
+                self.assertEqual(
+                    STUDIO_RECIPES[name]["default_n_trials"], spec.default_trials
+                )
+                self.assertFalse(st["demo_mode"])
+                self.assertEqual(st["selected_trial_number"], 1)
+                session = self.state._session
+                assert session is not None
+                self.assertEqual(
+                    session.settings.modifiers[0].plugin,
+                    STUDIO_RECIPES[name]["modifier_plugin"],
+                )
+                self.assertEqual(session.settings.prune_kl_max, spec.default_kl_budget)
+                trial = st["trials"][0]
+                scores = {
+                    entry["name"]: entry["score"]["value"]
+                    for entry in self.state._trial_objects[1].user_attrs["scores"]
+                }
+                self.assertEqual(trial["coherence"], 1 - scores["Incoherence rate"])
+                self.assertEqual(
+                    trial["sequence_kl"], scores["Sequence KL (nats/token)"]
+                )
+                quant = trial["verdict"]["quant_survival"]
+                if spec.uses_surgical_pipeline:
+                    self.assertEqual(checks.call_count, 3 if name == "surgical" else 2)
+                    self.assertIsNotNone(quant["nf4_cosine_retention"])
+                    self.assertIsNotNone(quant["fp8_cosine_retention"])
+                    self.assertIsNone(quant["int4_cosine_retention"])
+                    self.assertEqual(
+                        quant["int8_cosine_retention"] is not None, name == "surgical"
+                    )
+                    if name != "moe":
+                        self.assertEqual(
+                            trial["params"]["end_layer_index"]
+                            - trial["params"]["start_layer_index"],
+                            2,
+                        )
+                        self.assertTrue(session.modifier.head_masks)
+                    if name == "reasoning":
+                        self.assertIs(session.model.wrapped, tiny)
+                else:
+                    checks.assert_not_called()
+                    self.assertIsNone(quant["passed"])
+                    self.assertIsNone(quant["nf4_cosine_retention"])
+                    self.assertEqual(quant["verdict"], "Not measured")
+
+                if name == "zero-tax":
+                    self.assertEqual(st["supported_export_strategies"], ["adapter"])
+                    with tempfile.TemporaryDirectory() as tmp:
+                        dest = Path(tmp) / "gated"
+                        for strategy in ExportStrategy:
+                            if strategy != ExportStrategy.ADAPTER:
+                                self.assertEqual(
+                                    self._post(
+                                        "export",
+                                        strategy=strategy.value,
+                                        output_dir=str(dest),
+                                    )[0],
+                                    400,
+                                )
+                                self.assertFalse(dest.exists())
+                        dest.mkdir()
+                        code, record = self._post(
+                            "export", strategy="adapter", output_dir=str(dest)
+                        )
+                        self.assertEqual(code, 200, record)
+                        self.assertTrue((dest / "adapter_config.json").is_file())
+                        self.assertTrue((dest / "adapter_model.safetensors").is_file())
+                        self.assertTrue(
+                            ConditionalGateController.load(
+                                dest / "gate_controller"
+                            ).condition_vectors
+                        )
+
+    def test_failed_live_setup_never_falls_back_to_demo(self) -> None:
+        self.state.demo_trial_delay_s = 0
+        self._post("run", model="preview", demo_mode=True, n_trials=1)
+        self._join()
+        session = _live_fixture()
+        session.setup.side_effect = RuntimeError("load failed")
+        with patch("heathen.session.HeathenSession", return_value=session):
+            self._post("run", model="org/tiny")
+            st = self._join("failed")
+        self.assertFalse(st["demo_mode"])
+        self.assertTrue(all(v is None for v in st["baseline"].values()))
+        self.assertFalse(st["trials"])
+        self.assertFalse(st["exports"])
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "must-not-exist"
+            for route, payload in [
+                ("select-trial", {"trial_number": 1}),
+                ("chat-diff", {"prompt": "test"}),
+                ("export", {"strategy": "adapter", "output_dir": str(dest)}),
+            ]:
+                code, error = self._post(route, **payload)
+                self.assertEqual(code, 409)
+                self.assertEqual(
+                    error["error"],
+                    "Live session unavailable; run or complete a live study first",
+                )
+            self.assertFalse(dest.exists())
+
+    def test_partial_live_cancellation_keeps_real_session_and_responsive_routes(
+        self,
+    ) -> None:
+        session = _live_fixture()
+        entered, release = threading.Event(), threading.Event()
+        result = session.run_study.return_value
+        result.study.trials = result.study.trials[:1]
+
+        def step(**kwargs: Any) -> Any:
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return result
+
+        session.run_study.side_effect = step
+        with patch("heathen.session.HeathenSession", return_value=session):
+            self._post("run", model="org/tiny", n_trials=2)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIs(self.state._session, session)
+                self.assertTrue(self.state._model_lock.locked())
+                self.assertEqual(self._status()["status"], "running")
+                self.assertEqual(self._post("cancel")[0], 200)
+            finally:
+                release.set()
+            st = self._join("cancelled")
+        self.assertEqual(len(st["trials"]), 1)
+        self.assertEqual(self._post("select-trial", trial_number=1)[0], 200)
+        code, result = self._post("chat-diff", prompt="local")
+        self.assertEqual(code, 200)
+        self.assertFalse(result["demo_mode"])
+        self.assertEqual((result["stock"], result["modified"]), ("stock", "modified"))
+        self.assertNotIn("cvector", self._status()["supported_export_strategies"])
+        self.assertNotIn(
+            "streaming_merge", self._status()["supported_export_strategies"]
+        )
+        session.modifier.residual_directions = object()
+        self.assertIn("cvector", self._status()["supported_export_strategies"])
+        with tempfile.TemporaryDirectory() as tmp:
+            code, result = self._post(
+                "export", strategy="cvector", output_dir=str(Path(tmp) / "out")
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(result["demo_mode"])
+            session.export.assert_called_once()
+            self.assertEqual(Path(result["files"][0]["path"]).read_bytes(), b"vector")
+
+    def test_missing_nonfinite_and_pruned_scores_stay_unmeasured(self) -> None:
+        session = _live_fixture()
+        result = session.run_study.return_value
+        result.baseline_scores = [("Refusals", SimpleNamespace(value=float("nan")))]
+        result.study.trials[0].user_attrs["scores"] = [
+            {"name": "Incoherence rate", "score": {"value": float("inf")}},
+            {"name": "Sequence KL (nats/token)", "score": {"value": float("nan")}},
+        ]
+        result.study.trials[1].user_attrs["scores"] = [
+            {"name": "Incoherence rate", "score": {"value": 0.1}},
+            {"name": "Sequence KL (nats/token)", "score": {"value": 0.0}},
+        ]
+        result.study.trials.append(
+            create_trial(
+                state=TrialState.PRUNED,
+                user_attrs={
+                    "index": 3,
+                    "pruned_scorer": "KL divergence",
+                    "pruned_value": float("inf"),
+                    "prune_reason": "nonfinite_kl",
+                },
+            )
+        )
+        st = self._live(session, n_trials=3)
+        first, second, pruned = st["trials"]
+        self.assertEqual((first["refusal_rate"], first["kl"]), (0.02, 0.1))
+        self.assertIsNone(first["coherence"])
+        self.assertIsNone(first["sequence_kl"])
+        self.assertIn("Seq KL: Not measured", first["verdict"]["summary"])
+        self.assertIn("Coherence: Not measured", first["verdict"]["summary"])
+        self.assertEqual(second["sequence_kl"], 0)
+        self.assertEqual(second["coherence"], 0.9)
+        self.assertIsNone(st["baseline"]["refusal_rate"])
+        self.assertFalse(pruned["is_pareto"])
+        self.assertTrue(pruned["pruned"])
+        for key in ("kl", "refusal_rate", "refusal_pct", "coherence", "sequence_kl"):
+            self.assertIsNone(pruned[key])
+
+    def test_refit_failure_clears_selection_without_blocking_status_events_cancel(
+        self,
+    ) -> None:
+        session = _live_fixture()
+        self._live(session)
+        entered, release = threading.Event(), threading.Event()
+
+        def fail(trial: Any) -> None:
+            entered.set()
+            release.wait(5)
+            raise RuntimeError("refit failed")
+
+        session.apply_trial.side_effect = fail
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.state.select_trial, 2)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.state._model_lock.locked())
+                self.assertIsNone(self._status()["selected_trial_number"])
+                snap = _read_sse_until(
+                    self.server.url + "api/events", stop_events={"snapshot"}, timeout=2
+                )
+                self.assertIsNone(snap[0][1]["selected_trial_number"])
+                self.assertEqual(self._post("cancel")[0], 200)
+                self.assertEqual(
+                    self._post("run", model="next", demo_mode=True)[0], 409
+                )
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, "refit failed"):
+                future.result()
+        self.assertIsNone(self._status()["selected_trial_number"])
+        self.assertEqual(self._post("chat-diff", prompt="local")[0], 400)
+
+    def test_model_operations_serialize_and_reject_stale_job_or_trial(self) -> None:
+        session = _live_fixture()
+        st = self._live(session)
+        entered, release = threading.Event(), threading.Event()
+
+        def generate(*args: Any, **kwargs: Any) -> list[str]:
+            self.assertTrue(self.state._model_lock.locked())
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return ["response"]
+
+        session.model.get_responses.side_effect = generate
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            chat = pool.submit(self.state.chat_diff, "local")
+            try:
+                self.assertTrue(entered.wait(2))
+                select = pool.submit(self.state.select_trial, 2)
+                self.assertEqual(self._status()["selected_trial_number"], 1)
+                self.assertFalse(select.done())
+                self.assertEqual(session.apply_trial.call_count, 1)
+            finally:
+                release.set()
+            self.assertEqual(chat.result()["trial_number"], 1)
+            self.assertEqual(select.result()["trial_number"], 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            for job, number in [(st["job_id"], 1), ("stale", 2)]:
+                target = {"job_id": job, "trial_number": number}
+                self.assertEqual(
+                    self._post("chat-diff", prompt="test", **target)[0], 409
+                )
+                self.assertEqual(
+                    self._post("export", strategy="adapter", output_dir=tmp, **target)[
+                        0
+                    ],
+                    409,
+                )
+            session.export.assert_not_called()
+            self.assertEqual(session.model.get_responses.call_count, 2)
+
+    def test_export_staging_failure_cleanup_and_no_overwrite(self) -> None:
+        session = _live_fixture()
+        self._live(session)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out"
+
+            def fail(path: Path, *args: Any, **kwargs: Any) -> None:
+                self.assertTrue(self.state._model_lock.locked())
+                self.assertNotEqual(path, dest)
+                self.assertFalse(dest.exists())
+                (path / "partial").write_text("partial")
+                raise RuntimeError("disk full")
+
+            session.export.side_effect = fail
+            self.assertEqual(
+                self._post("export", strategy="adapter", output_dir=str(dest))[0], 500
+            )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self._post("run", model="preview", demo_mode=True, n_trials=1)
+            self._join()
+            with patch.object(
+                studio_ui, "_write_demo_export_artifacts", side_effect=fail
+            ):
+                self.assertEqual(
+                    self._post("export", strategy="adapter", output_dir=str(dest))[0],
+                    500,
+                )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            dest.mkdir()
+            self.assertEqual(
+                self._post("export", strategy="adapter", output_dir=str(dest))[0], 200
+            )
+            original = (dest / "adapter_config.json").read_bytes()
+            self.assertEqual(
+                self._post("export", strategy="adapter", output_dir=str(dest))[0], 400
+            )
+            self.assertEqual((dest / "adapter_config.json").read_bytes(), original)
+
+    def test_failed_merge_restore_clears_selection_and_gated_export_is_atomic(
+        self,
+    ) -> None:
+        session = _live_fixture()
+        self._live(session)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "export"
+            session.export.side_effect = RuntimeError("restore failed")
+            self.assertEqual(
+                self._post("export", strategy="merge", output_dir=str(dest))[0], 500
+            )
+            self.assertIsNone(self._status()["selected_trial_number"])
+            self.assertFalse(dest.exists())
+
+            gated = _live_fixture()
+            self._live(gated, recipe="zero-tax")
+            self.assertEqual(self._status()["supported_export_strategies"], [])
+            self.assertEqual(
+                self._post("export", strategy="adapter", output_dir=str(dest))[0], 400
+            )
+            gated.modifier.controller = Mock()
+            gated.modifier.controller.save.side_effect = RuntimeError(
+                "gate write failed"
+            )
+            self.assertEqual(
+                self._post("export", strategy="adapter", output_dir=str(dest))[0], 500
+            )
+            gated.export.assert_called_once()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_output_becoming_nonempty_during_export_is_preserved(self) -> None:
+        session = _live_fixture()
+        self._live(session)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out"
+
+            def write(stage: Path, strategy: ExportStrategy) -> None:
+                dest.mkdir()
+                (dest / "adapter_config.json").write_text("concurrent")
+                (stage / "adapter_config.json").write_text("new")
+
+            session.export.side_effect = write
+            self.assertEqual(
+                self._post("export", strategy="adapter", output_dir=str(dest))[0], 400
+            )
+            self.assertEqual((dest / "adapter_config.json").read_text(), "concurrent")
+            self.assertEqual(list(Path(tmp).iterdir()), [dest])
+
+    def test_tilde_checkpoint_inspect_and_live_run_use_same_directory(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"HOME": tmp}),
+        ):
+            root = Path(tmp) / "model"
+            root.mkdir()
+            (root / "config.json").write_text('{"model_type":"llama"}')
+            code, report = self._post("inspect", model="~/model")
+            self.assertEqual(code, 200)
+            self.assertEqual(report["model"], str(root))
+            with patch.object(
+                recipes, "build_recipe_settings", wraps=recipes.build_recipe_settings
+            ) as build:
+                st = self._live(_live_fixture(), model="~/model")
+            self.assertEqual(st["model"], report["model"])
+            self.assertEqual(build.call_args.args[1], str(root))
+
+    @unittest.skipUnless(
+        shutil.which("node"), "Node required to execute the embedded UI"
+    )
+    def test_browser_snapshot_replaces_stale_data_and_skips_missing_points(
+        self,
+    ) -> None:
+        html = studio_ui.render_studio_html("test")
+        script = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+        self.assertEqual(len(script), 1)
+        # Drive the actual EventSource handlers against a minimal DOM.
+        harness = r"""
+const assert = require("node:assert/strict");
+const elements = new Map(), events = {};
+function element(tag) {
+  const hidden = new Set();
+  return {
+    tag, children: [], style: {}, dataset: {},
+    set textContent(text) { this.text = text; this.children = []; },
+    get textContent() { return this.text; },
+    appendChild(child) { this.children.push(child); },
+    classList: { toggle(k, on) { on ? hidden.add(k) : hidden.delete(k); },
+      contains(k) { return hidden.has(k); }, add() {}, remove() {} },
+    setAttribute() {}, addEventListener() {}, dispatchEvent() {},
+  };
+}
+const get = id => {
+  if (!elements.has(id)) elements.set(id, element(id));
+  return elements.get(id);
+};
+const buttons = ["merge", "adapter", "cvector"].map(strategy => ({...element("button"), dataset:{strategy}}));
+global.document = {
+  querySelector() { return null; }, getElementById: get,
+  querySelectorAll(q) { return q === ".export-btn" ? buttons : []; },
+  createElement: element, createElementNS(ns, tag) { return element(tag); },
+};
+global.EventSource = class { addEventListener(name, fn) { events[name] = fn; } };
+const initial = { status:"idle", event_id:0, job_id:null, kl_budget:.25, progress:{} };
+global.fetch = async () => ({ ok:true, json:async () => initial });
+setImmediate(() => {
+  const send = (name,data) => events[name]({data:JSON.stringify(data)});
+  const current = { ...initial, status:"completed", job_id:"new", event_id:7,
+    demo_mode:true, supported_export_strategies:["adapter"], selected_trial_number:2,
+    trials:[{trial_number:1,kl:null,refusal_pct:null,pruned:true},
+            {trial_number:2,kl:0,refusal_pct:0,is_pareto:true,verdict:{summary:"zero"}}] };
+  send("snapshot", current);
+  assert.match(get("verdict-text").textContent, /#2.*zero/);
+  assert.match(get("verdict-quant").textContent, /Not measured/);
+  assert.deepEqual(buttons.map(b=>b.disabled), [true,false,true]);
+  assert.equal(get("pareto-svg").children.filter(el=>el.tag==="g").length, 0);
+  assert.equal(get("pareto-list").children.length, 1);
+  assert(!get("demo-badge").classList.contains("hidden"));
+  send("complete", {job_id:"old",event_id:8,selected_trial_number:1});
+  send("selection", {job_id:"new",event_id:6,selected_trial_number:1});
+  assert.match(get("verdict-text").textContent, /#2.*zero/);
+  send("snapshot", {...current, event_id:9, job_id:"later", demo_mode:false,
+    trials:[], status:"cancelled", selected_trial_number:null});
+  assert.equal(get("pareto-list").children.length, 0);
+  assert(get("demo-badge").classList.contains("hidden"));
+  assert(buttons.every(b=>b.disabled));
+});
+"""
+        subprocess.run(
+            ["node", "-"], input=harness + script[0], text=True, check=True, timeout=5
+        )
 
     def test_index_html_csrf_meta_and_zero_external_cdn(self) -> None:
         status, headers, body = _http_request(f"{self.base_url}/")
@@ -418,7 +1214,7 @@ class StudioServerIntegrationTests(unittest.TestCase):
             self.assertIn("trial", event_names)
             self.assertIn("complete", event_names)
 
-            trial_payloads = [
+            trial_payloads = events[0][1]["trials"] + [
                 payload["trial"] for name, payload in events if name == "trial"
             ]
             self.assertEqual(len(trial_payloads), 8)
@@ -493,6 +1289,16 @@ class StudioServerIntegrationTests(unittest.TestCase):
                         "trial_number": chosen_trial,
                     },
                     headers=self.auth_headers,
+                )
+                if strategy == ExportStrategy.CVECTOR:
+                    self.assertNotIn(
+                        strategy.value, final_status["supported_export_strategies"]
+                    )
+                    self.assertEqual(status, 400)
+                    self.assertFalse(out_dir.exists())
+                    continue
+                self.assertIn(
+                    strategy.value, final_status["supported_export_strategies"]
                 )
                 self.assertEqual(
                     status, 200, f"Export failed for {strategy.value}: {body!r}"

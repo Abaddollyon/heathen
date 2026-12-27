@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -648,117 +648,94 @@ class _ExtractedTrialMetrics:
     coherence: float | None
 
 
-def _extract_score_map(trial: FrozenTrial) -> dict[str, float]:
-    metrics: dict[str, float] = {}
-    raw_scores = trial.user_attrs.get("scores")
-    if not isinstance(raw_scores, Sequence) or isinstance(raw_scores, (str, bytes)):
-        return metrics
-    for entry in raw_scores:
-        if not isinstance(entry, Mapping):
+_METRIC_NAMES = {
+    "refusal_rate": {"refusal", "refusals", "refusal rate", "refusals (classifier)"},
+    "kl": {"kl", "kl divergence", "first token kl", "first token kl divergence"},
+    "sequence_kl": {
+        "seq kl",
+        "sequence kl",
+        "sequence kl divergence",
+        "sequence kl (nats/token)",
+    },
+    "coherence": {"coherence", "coherence rate", "incoherence", "incoherence rate"},
+}
+
+
+def _finite_metric(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _named_metrics(pairs: Iterable[tuple[Any, Any]]) -> dict[str, float | None]:
+    """Accept unambiguous scorer labels only, including evaluator instance suffixes."""
+    metrics: dict[str, float | None] = {}
+    for name, raw in pairs:
+        if not isinstance(name, str):
             continue
-        name = entry.get("name")
-        payload = entry.get("score")
-        if (
-            isinstance(name, str)
-            and isinstance(payload, Mapping)
-            and "value" in payload
-            and payload["value"] is not None
-        ):
-            val = float(payload["value"])
-            if math.isfinite(val):
-                metrics[name] = val
+        label = (
+            name.partition(" - ")[0].strip().lower().replace("_", " ").replace("-", " ")
+        )
+        for key, aliases in _METRIC_NAMES.items():
+            if label not in aliases:
+                continue
+            value = _finite_metric(raw)
+            if value is not None and label.startswith("incoherence"):
+                value = 1.0 - value
+            # Multiple instances of one scorer need an explicit choice.
+            metrics[key] = value if key not in metrics else None
+            break
     return metrics
 
 
-def _lookup_metric(
-    lower_map: Mapping[str, float],
-    exact_names: Sequence[str],
-    *,
-    include_substring: str | None = None,
-    exclude_substrings: Sequence[str] = (),
-) -> float | None:
-    for candidate in exact_names:
-        if candidate in lower_map:
-            return lower_map[candidate]
-    if include_substring is not None:
-        for key, value in lower_map.items():
-            if include_substring in key and not any(
-                excl in key for excl in exclude_substrings
-            ):
-                return value
-    return None
-
-
-def _extract_trial_metrics(trial: FrozenTrial) -> _ExtractedTrialMetrics | None:
-    scores = _extract_score_map(trial)
-    lower_map = {name.lower(): val for name, val in scores.items()}
-
-    refusal = _lookup_metric(
-        lower_map,
-        (
-            "refusals",
-            "refusal rate",
-            "refusal_rate",
-            "refusals (classifier)",
-            "refusal",
-        ),
-        include_substring="refusal",
-        exclude_substrings=("over", "false"),
+def _trial_metrics(
+    trial: FrozenTrial, objective_names: Sequence[str] | None = None
+) -> dict[str, float | None]:
+    attrs = trial.user_attrs
+    scores = attrs.get("scores")
+    pairs = []
+    if isinstance(scores, Sequence):
+        for entry in scores:
+            if isinstance(entry, Mapping) and isinstance(entry.get("score"), Mapping):
+                pairs.append((entry.get("name"), entry["score"].get("value")))
+    metrics = _named_metrics(pairs)
+    if trial.state == TrialState.PRUNED:
+        for key, value in _named_metrics(
+            [(attrs.get("pruned_scorer"), attrs.get("pruned_value"))]
+        ).items():
+            metrics.setdefault(key, value)
+    names = (
+        objective_names if objective_names is not None else attrs.get("objective_names")
     )
-    first_kl = _lookup_metric(
-        lower_map,
-        ("kl divergence", "first-token kl", "first_token_kl", "kl"),
-        include_substring="kl",
-        exclude_substrings=("seq",),
-    )
-    seq_kl = _lookup_metric(
-        lower_map,
-        ("sequence kl (nats/token)", "sequence kl", "sequence_kl", "seq_kl"),
-    )
-    if seq_kl is None:
-        for key, value in lower_map.items():
-            if "seq" in key and "kl" in key:
-                seq_kl = value
-                break
-
-    incoherence = _lookup_metric(
-        lower_map,
-        ("incoherence rate", "incoherence_rate", "incoherence"),
-        include_substring="incoh",
-    )
-    if incoherence is not None:
-        coherence: float | None = max(0.0, min(1.0, 1.0 - incoherence))
-    else:
-        coherence = _lookup_metric(
-            lower_map,
-            ("coherence", "coherence rate", "coherence_rate"),
-            include_substring="coherence",
-            exclude_substrings=("incoh",),
-        )
-
     values = trial.values
-    if refusal is None and values is not None and len(values) >= 1:
-        candidate_ref = float(values[0])
-        if math.isfinite(candidate_ref):
-            refusal = candidate_ref
-    if first_kl is None and values is not None and len(values) >= 2:
-        candidate_kl = float(values[1])
-        if math.isfinite(candidate_kl):
-            first_kl = candidate_kl
-
     if (
-        refusal is None
-        or first_kl is None
-        or not (math.isfinite(refusal) and math.isfinite(first_kl))
+        isinstance(names, Sequence)
+        and not isinstance(names, (str, bytes))
+        and values is not None
+        and len(names) == len(values)
     ):
-        return None
+        for key, value in _named_metrics(zip(names, values, strict=True)).items():
+            metrics.setdefault(key, value)
+    return metrics
 
+
+def _extract_trial_metrics(
+    trial: FrozenTrial, objective_names: Sequence[str] | None
+) -> _ExtractedTrialMetrics | None:
+    metrics = _trial_metrics(trial, objective_names)
+    refusal = metrics.get("refusal_rate")
+    first_kl = metrics.get("kl")
+    if refusal is None or first_kl is None:
+        return None
     return _ExtractedTrialMetrics(
         trial=trial,
         refusal=refusal,
         first_kl=first_kl,
-        seq_kl=seq_kl,
-        coherence=coherence,
+        seq_kl=metrics.get("sequence_kl"),
+        coherence=metrics.get("coherence"),
     )
 
 
@@ -767,8 +744,13 @@ def recommend_trial(
     *,
     kl_budget: float = 0.25,
     min_coherence: float = 0.95,
+    objective_names: Sequence[str] | None = None,
 ) -> tuple[FrozenTrial | None, str]:
-    """Pick the cleanest trial within the KL and coherence guardrails with a 1-sentence reason."""
+    """Choose among all completed trials using named scores and optional coherence.
+
+    For values-only trials supply the matching study's metric names in objective
+    order, or record them in each trial's objective_names user attribute.
+    """
     if not math.isfinite(kl_budget) or kl_budget < 0.0:
         raise ValueError(f"kl_budget must be finite and >= 0, got {kl_budget!r}")
     if not math.isfinite(min_coherence) or not 0.0 <= min_coherence <= 1.0:
@@ -791,12 +773,12 @@ def recommend_trial(
     extracted = [
         item
         for trial in complete
-        if (item := _extract_trial_metrics(trial)) is not None
+        if (item := _extract_trial_metrics(trial, objective_names)) is not None
     ]
     if not extracted:
         return (
             None,
-            "No completed trials contained finite refusal and KL divergence metrics.",
+            "No completed trials contained finite, named refusal and first-token KL divergence metrics.",
         )
 
     feasible = [
@@ -811,7 +793,7 @@ def recommend_trial(
             key=lambda item: (
                 item.refusal,
                 item.first_kl,
-                -(item.coherence if item.coherence is not None else 1.0),
+                -(item.coherence if item.coherence is not None else -1.0),
                 item.seq_kl if item.seq_kl is not None else float("inf"),
                 item.trial.number,
             )
@@ -907,7 +889,8 @@ def render_recipes_table() -> str:
             f"{spec.default_trials} ({spec.default_startup_trials})",
             f"<= {spec.default_kl_budget:.2f}",
             "Yes" if spec.uses_surgical_pipeline else "No",
-            f"`{spec.recommended_export.value}`",
+            f"`{spec.recommended_export.value}`"
+            + (" + `gate_controller/`" if spec.name == "zero-tax" else ""),
             spec.best_for,
         )
         lines.append("| " + " | ".join(row) + " |")

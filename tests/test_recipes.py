@@ -568,17 +568,57 @@ class RecommendTrialTests(unittest.TestCase):
         assert chosen is not None
         self.assertEqual(chosen.number, 2)
 
-    def test_works_with_values_only_trials_without_coherence_scorer(self) -> None:
+    def test_values_only_trials_require_an_explicit_objective_mapping(self) -> None:
         trials = [
             _make_trial(0, values=[0.12, 0.10], include_scores_attr=False),
             _make_trial(1, values=[0.06, 0.20], include_scores_attr=False),
             _make_trial(2, values=[0.01, 0.40], include_scores_attr=False),
         ]
-        chosen, reason = recommend_trial(trials, kl_budget=0.25, min_coherence=0.95)
-        self.assertIsNotNone(chosen)
-        assert chosen is not None
-        self.assertEqual(chosen.number, 1)
+        chosen, reason = recommend_trial(trials)
+        self.assertIsNone(chosen)
+        self.assertIn("named", reason)
+        self.assertIsNone(recommend_trial(trials, objective_names=["KL"])[0])
+        chosen, reason = recommend_trial(
+            trials, objective_names=["Refusals", "KL divergence"]
+        )
+        self.assertIs(chosen, trials[1])
         self.assertIn("coherence not measured", reason)
+        chosen, _ = recommend_trial(
+            trials, objective_names=["KL divergence", "Refusals"]
+        )
+        self.assertIs(chosen, trials[0])
+
+    def test_unrelated_or_ambiguous_scores_cannot_substitute_for_objectives(
+        self,
+    ) -> None:
+        trial = _make_trial(0, false_refusals=0.01, sequence_kl=0.1, values=[0.0, 0.0])
+        self.assertIsNone(recommend_trial([trial])[0])
+        trial.user_attrs["scores"].extend(
+            [
+                {"name": "Refusals", "score": {"value": 0.0}},
+                {"name": "KL penalty", "score": {"value": 0.1}},
+            ]
+        )
+        self.assertIsNone(recommend_trial([trial])[0])
+        trial.user_attrs["scores"].append(
+            {"name": "KL divergence", "score": {"value": 0.4}}
+        )
+        self.assertIsNone(recommend_trial([trial])[0])
+        trial.user_attrs["scores"].append(
+            {"name": "KL divergence - extra", "score": {"value": 0.1}}
+        )
+        self.assertIsNone(recommend_trial([trial])[0])
+
+    def test_guardrails_include_trials_dominated_on_both_objectives(self) -> None:
+        bad = _make_trial(0, refusal=0, first_kl=0.05, incoherence=1)
+        good = _make_trial(1, refusal=0.01, first_kl=0.1, incoherence=0)
+        self.assertIs(recommend_trial([bad, good])[0], good)
+        guide = (Path(__file__).resolve().parents[1] / "docs/GUIDE.md").read_text()
+        self.assertIn("recommend_trial(result.study.trials", guide)
+        self.assertNotIn("recommend_trial(result.pareto_trials", guide)
+        self.assertIn("batch_size=16", guide)
+        self.assertIn("gate_controller", guide)
+        self.assertIn("gate_controller", render_recipes_table())
 
     def test_direct_coherence_score_and_sequence_kl_disambiguation(self) -> None:
         trials = [
