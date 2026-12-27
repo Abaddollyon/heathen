@@ -10,10 +10,43 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar, cast
 
+try:
+    import torch
+
+    _TORCH_OOM_ERROR: type[BaseException] | None = getattr(
+        torch, "OutOfMemoryError", None
+    )
+except ImportError:
+    _TORCH_OOM_ERROR = None
+
 T = TypeVar("T")
 R = TypeVar("R")
 
 BatchSortMode = Literal["none", "length"]
+
+_OOM_ERROR_SUBSTRINGS: tuple[str, ...] = (
+    "out of memory",
+    "out of device memory",
+    "out_of_memory",
+    "out_of_device_memory",
+    "mps backend out of memory",
+    "xpu out of memory",
+    "cuda out of memory",
+    "hip out of memory",
+    "not enough memory",
+    "can't allocate memory",
+    "cannot allocate memory",
+    "cublas_status_alloc_failed",
+)
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if _TORCH_OOM_ERROR is not None and isinstance(exc, _TORCH_OOM_ERROR):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _OOM_ERROR_SUBSTRINGS)
 
 
 @dataclass(frozen=True)
@@ -36,17 +69,23 @@ def plan_batches(
         raise ValueError(f"batch_size must be positive, got {batch_size}")
     if max_padded_tokens is not None and max_padded_tokens <= 0:
         raise ValueError(f"max_padded_tokens must be positive, got {max_padded_tokens}")
+    if mode not in ("none", "length"):
+        raise ValueError(f"Unsupported batching mode: {mode!r}")
 
     n = len(lengths)
     if n == 0:
         return BatchPlan(batches=[], order=[], mode=mode)
 
+    for idx, length in enumerate(lengths):
+        if length < 0:
+            raise ValueError(
+                f"Prompt length at index {idx} must be non-negative, got {length}"
+            )
+
     if mode == "length":
         order = sorted(range(n), key=lambda idx: (lengths[idx], idx))
-    elif mode == "none":
-        order = list(range(n))
     else:
-        raise ValueError(f"Unsupported batching mode: {mode!r}")
+        order = list(range(n))
 
     batches: list[list[int]] = []
     if max_padded_tokens is None:
@@ -78,11 +117,38 @@ def plan_batches(
     return BatchPlan(batches=batches, order=order, mode=mode)
 
 
+def padding_waste_ratio(lengths: Sequence[int], plan: BatchPlan) -> float:
+    """Compute the fraction of padded token slots wasted by padding across planned batches."""
+    if not lengths or not plan.batches:
+        return 0.0
+    if len(plan.order) != len(lengths):
+        raise ValueError(
+            f"BatchPlan order length ({len(plan.order)}) does not match lengths ({len(lengths)})"
+        )
+    for idx, length in enumerate(lengths):
+        if length < 0:
+            raise ValueError(
+                f"Prompt length at index {idx} must be non-negative, got {length}"
+            )
+
+    total_padded = sum(
+        len(batch) * max(lengths[i] for i in batch) for batch in plan.batches if batch
+    )
+    if total_padded <= 0:
+        return 0.0
+    total_actual = sum(lengths)
+    return max(0.0, 1.0 - (total_actual / total_padded))
+
+
 def scatter_results(
     batched_results: Sequence[Sequence[R]],
     plan: BatchPlan,
 ) -> list[R]:
     """Restore batch outputs to their original input order."""
+    if len(plan.batches) != len(batched_results):
+        raise ValueError(
+            f"Batch count mismatch: expected {len(plan.batches)}, got {len(batched_results)}"
+        )
     total = len(plan.order)
     if total == 0:
         return []
@@ -94,6 +160,12 @@ def scatter_results(
                 f"Batch result length mismatch: expected {len(batch_indices)}, got {len(batch_values)}"
             )
         for idx, value in zip(batch_indices, batch_values, strict=True):
+            if idx < 0 or idx >= total:
+                raise ValueError(
+                    f"BatchPlan index {idx} out of bounds for length {total}"
+                )
+            if out[idx] is not sentinel:
+                raise ValueError(f"BatchPlan contains duplicate index {idx}")
             out[idx] = value
     if any(value is sentinel for value in out):
         raise ValueError("BatchPlan did not cover all output indices")
@@ -106,9 +178,16 @@ def run_with_oom_retry(
     batch_size: int,
     on_oom: Callable[[], None] | None = None,
 ) -> list[R]:
-    """Run `fn` over `items` in chunks, halving batch_size on accelerator OOM."""
+    """Run `fn` over `items` in chunks, halving batch_size on accelerator/CPU OOM."""
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    catch_types: tuple[type[BaseException], ...] = (
+        (_TORCH_OOM_ERROR, RuntimeError)
+        if _TORCH_OOM_ERROR is not None
+        else (RuntimeError,)
+    )
+
     results: list[R] = []
     current_bs = batch_size
     pos = 0
@@ -117,12 +196,11 @@ def run_with_oom_retry(
         try:
             results.append(fn(chunk))
             pos += len(chunk)
-        except RuntimeError as exc:
-            message = str(exc).lower()
-            is_oom = "out of memory" in message or "mps backend out of memory" in message
-            if not is_oom or current_bs == 1:
+        except catch_types as exc:
+            effective_bs = len(chunk)
+            if not _is_oom_error(exc) or current_bs == 1 or effective_bs <= 1:
                 raise
             if on_oom is not None:
                 on_oom()
-            current_bs = max(1, current_bs // 2)
+            current_bs = max(1, min(current_bs, effective_bs) // 2)
     return results
