@@ -21,6 +21,8 @@ from pydantic_settings import (
     TomlConfigSettingsSource,
 )
 
+from .attention import validate_attn_implementation
+
 # !!!IMPORTANT!!!
 #
 # Any settings added to the classes defined in this module
@@ -285,13 +287,19 @@ class Settings(BaseSettings):
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
     )
 
-    attn_implementation: Literal["eager", "sdpa", "flash_attention_2"] | None = Field(
+    attn_implementation: str | None = Field(
         default=None,
         description=(
-            "Optional attention backend passed to transformers.from_pretrained "
-            '("eager", "sdpa", or "flash_attention_2"). Omitted when unset.'
+            "Leave unset for the Transformers default, or use auto to probe Flash "
+            "Attention 4/3/2, SDPA and eager. Also accepts explicit Transformers "
+            "backends, paged|<backend> and Hub kernel IDs (org/repo[:attr])."
         ),
     )
+
+    @field_validator("attn_implementation")
+    @classmethod
+    def validate_attention(cls, value: str | None) -> str | None:
+        return validate_attn_implementation(value)
 
     length_sorted_batches: bool = Field(
         default=False,
