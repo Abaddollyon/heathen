@@ -33,6 +33,7 @@ from heretic.modifiers.ara_math import (
     prepare_update,
     row_scale,
 )
+from heretic.modifiers.warm_start import compute_procrustes_warm_start
 from heretic.utils import format_dataset_specification, print
 
 
@@ -147,6 +148,21 @@ class Settings(BaseModel):
     subspace_projection: bool = Field(
         default=False,
         description="Constrain the rows of LoRA A to the span of the observed module inputs.",
+    )
+    warm_start: bool = Field(
+        default=False,
+        description="Initialize LoRA (A, B) with closed-form Procrustes reduced-rank regression before L-BFGS.",
+    )
+    warm_start_ridge: float = Field(
+        default=1e-3,
+        ge=0,
+        allow_inf_nan=False,
+        description="Relative ridge regularization used by Procrustes warm start.",
+    )
+    warm_start_steer_strength: float = Field(
+        default=1.0,
+        allow_inf_nan=False,
+        description="Target steering strength used by Procrustes warm start.",
     )
 
 
@@ -383,18 +399,37 @@ class ARA(Modifier[Parameters]):
         if bias is not None:
             bias = bias.detach().to(device, torch.float32)
 
-        # A separate CPU stream per full PEFT name makes sparse skips and
-        # traversal order irrelevant, even when two modules have equal shapes.
-        key = f"{self.heretic_settings.seed}:{name}".encode()
-        seed = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "little")
-        generator = torch.Generator(device="cpu").manual_seed(seed)
-        initial = torch.empty(weight_A.shape, device="cpu", dtype=torch.float32)
-        torch.nn.init.kaiming_uniform_(initial, a=math.sqrt(5), generator=generator)
-        initial = initial.to(device)
+        if self.settings.warm_start:
+            init_A, init_B = compute_procrustes_warm_start(
+                W,
+                good_input,
+                bad_input,
+                good_output,
+                bad_output,
+                rank=weight_A.shape[0],
+                scaling=scaling,
+                ridge=self.settings.warm_start_ridge,
+                steer_strength=self.settings.warm_start_steer_strength,
+            )
+            initial = init_A.to(device, torch.float32)
+            B = init_B.to(device, torch.float32).clone().requires_grad_(True)
+        else:
+            # A separate CPU stream per full PEFT name makes sparse skips and
+            # traversal order irrelevant, even when two modules have equal shapes.
+            key = f"{self.heretic_settings.seed}:{name}".encode()
+            seed = int.from_bytes(
+                hashlib.blake2b(key, digest_size=8).digest(), "little"
+            )
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+            initial = torch.empty(weight_A.shape, device="cpu", dtype=torch.float32)
+            torch.nn.init.kaiming_uniform_(
+                initial, a=math.sqrt(5), generator=generator
+            )
+            initial = initial.to(device)
+            B = torch.zeros_like(weight_B, dtype=torch.float32, requires_grad=True)
         # Local leaves keep optimizer/gradient state off the model and avoid
         # low-precision line searches if deployment uses half-precision factors.
         coordinates = (initial if basis is None else initial @ basis).requires_grad_()
-        B = torch.zeros_like(weight_B, dtype=torch.float32, requires_grad=True)
 
         def factors(
             *, final: bool = False

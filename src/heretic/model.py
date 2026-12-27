@@ -28,9 +28,10 @@ from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
 
+from .arch import discover_architecture
 from .batching import plan_batches, run_with_oom_retry, scatter_results
 from .config import QuantizationMethod, Settings
-from .contracts import CompletionRecord, EditPlan, TargetEdit
+from .contracts import ArchReport, CompletionRecord, EditPlan, TargetEdit
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -306,6 +307,10 @@ class Model:
                 f"[yellow]* Warning: {len(untargeted)} candidate residual-writer parameter(s) "
                 f"are fused/untargeted (e.g. {preview}{suffix}).[/]"
             )
+
+    def discover_architecture(self) -> ArchReport:
+        """Inspect linear and fused 3-D MoE residual writers across the loaded model."""
+        return discover_architecture(self.model)
 
     def get_untargeted_residual_writers(self) -> list[str]:
         """Identify fused/parameter residual writers (e.g. 3D MoE experts) not wrapped by get_layer_modules."""

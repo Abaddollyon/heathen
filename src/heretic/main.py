@@ -82,6 +82,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from .composite import load_and_init_composite_modifier
 from .config import (
     DatasetSpecification,
     ExportStrategy,
@@ -672,13 +673,22 @@ def run():
 
     print()
     print("Loading and initializing modifiers...")
-    modifier_entries = load_and_init_modifiers(settings, model)
-
-    # `load_and_init_modifiers` currently guarantees that the returned list has exactly one element.
-    # This may change in the future when support for multiple modifiers is implemented.
-    modifier_entry = modifier_entries[0]
-    modifier = modifier_entry.modifier
-    modifier_name = modifier_entry.name
+    if len(settings.modifiers) > 1:
+        composite_modifier = load_and_init_composite_modifier(settings, model)
+        modifier: Any = composite_modifier
+        modifier_name = composite_modifier.modifier_name
+        all_modifiers_builtin = all(
+            is_builtin_plugin(entry.config.plugin)
+            for entry in composite_modifier.entries
+        )
+        modifier_instance_name: str | None = None
+    else:
+        modifier_entries = load_and_init_modifiers(settings, model)
+        modifier_entry = modifier_entries[0]
+        modifier = modifier_entry.modifier
+        modifier_name = modifier_entry.name
+        all_modifiers_builtin = is_builtin_plugin(modifier_entry.config.plugin)
+        modifier_instance_name = modifier_entry.config.instance_name
 
     def write_plugin_settings_to_config() -> None:
         # Plugins may mutate their settings at any time (e.g. pinning dataset
@@ -689,7 +699,7 @@ def run():
         evaluator.write_settings_to_config()
         modifier.write_settings_to_config(
             "modifier",
-            modifier_entry.config.instance_name,
+            modifier_instance_name,
         )
 
     # Clear cache before starting the optimization study.
@@ -1265,7 +1275,7 @@ def run():
                                 and evaluator.all_scorers_reproducible()
                                 and evaluator.all_scorers_builtin()
                                 and modifier.reproducible
-                                and is_builtin_plugin(modifier_entry.config.plugin)
+                                and all_modifiers_builtin
                                 and not reproduction_mode
                             )
 
