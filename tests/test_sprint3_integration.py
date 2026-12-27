@@ -18,6 +18,7 @@ from torch import Tensor
 from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM
 
 from heretic.config import QuantizationMethod, Settings
+from heretic.contracts import EditPlan, QuantSurvivalReport, TargetEdit
 from heretic.harvest import (
     ConversationPrompt,
     ConversationTurn,
@@ -36,11 +37,13 @@ from heretic.nullspace import (
 from heretic.plugin import Context
 from heretic.quant_check import check_quantization_survival
 from heretic.report import generate_html_report
-from heretic.soup import scale_edit_plan, soup_edit_plans
+from heretic.soup import compute_effective_delta, scale_edit_plan, soup_edit_plans
 from heretic.tomography import (
     apply_head_selective_edit,
+    apply_head_selective_to_lora_module,
     build_head_input_mask,
     compute_layer_tomography,
+    estimate_intrinsic_rank,
 )
 from heretic.utils import Prompt
 
@@ -317,8 +320,8 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
         )
         o_proj_l0_name = "model.layers.0.self_attn.o_proj"
         cascaded.head_masks = {o_proj_l0_name: head_mask_l0}
-        # Pass CapabilityBasis directly (verifies unwrapped .U interop!)
-        cascaded.capability_bases = {o_proj_l0_name: cast(Any, cap_basis_l0)}
+        # Pass CapabilityBasis directly without needing cast!
+        cascaded.capability_bases = {o_proj_l0_name: cap_basis_l0}
 
         ctx = Context(settings=adapter.settings, model=cast(Any, adapter))
         with patch.object(Context, "load_prompts", _fake_load):
@@ -335,15 +338,51 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
         cascaded.modify_model(ctx, p1)
         self.assertEqual(cascaded.last_cascade_stats["blocks_processed"], 2)
 
-        # Verify unselected head columns of layer 0 o_proj lora_A are strictly zero!
+        # Verify BOTH raw factors AND effective weight on constrained layer-0 o_proj
+        # have ZERO leakage into unselected heads AND protected capability basis!
         l0_o_proj = cast(Any, adapter.get_layer_modules(0)["attn.o_proj"][0])
         l0_A = cast(Tensor, l0_o_proj.lora_A["default"].weight).detach().float()
         l0_B = cast(Tensor, l0_o_proj.lora_B["default"].weight).detach().float()
         unselected_cols = head_mask_l0 == 0
         self.assertEqual(float(l0_A[:, unselected_cols].abs().max().item()), 0.0)
+        # Global row_scale must NOT be registered on constrained layer-0 o_proj!
+        self.assertNotIn(
+            f"base_model.model.{o_proj_l0_name}",
+            adapter.get_active_row_scales(),
+        )
+        # Unconstrained modules STILL get managed row scales!
+        self.assertIn(
+            "base_model.model.model.layers.1.self_attn.o_proj",
+            adapter.get_active_row_scales(),
+        )
+
+        W0 = base_weights["model.layers.0.self_attn.o_proj.weight"]
+        delta_l0_eff = float(l0_o_proj.scaling["default"]) * (l0_B @ l0_A)
+        self.assertEqual(float(delta_l0_eff[:, unselected_cols].abs().max().item()), 0.0)
+        self.assertLess(float((delta_l0_eff @ cap_basis_l0.U).abs().max().item()), 1e-5)
+
+        # Verify live apply_head_selective_to_lora_module coordinates with Model.set_row_scale
+        # on an unconstrained post-CascadedARA module (layer 1 o_proj had an active row scale!).
+        l1_o_proj = cast(Any, adapter.get_layer_modules(1)["attn.o_proj"][0])
+        l1_full_name = "base_model.model.model.layers.1.self_attn.o_proj"
+        hs_live = apply_head_selective_to_lora_module(
+            l1_o_proj,
+            tomo.selected_heads[1],
+            num_heads=4,
+            preserve_mode="selected_block",
+            model=adapter,
+            module_name=l1_full_name,
+        )
+        self.assertNotIn(l1_full_name, adapter.get_active_row_scales())
+        x_probe = torch.randn(3, 16)
+        torch.testing.assert_close(
+            l1_o_proj(x_probe),
+            torch.nn.functional.linear(x_probe, hs_live.effective_weight, l1_o_proj.base_layer.bias),
+            atol=1e-5,
+            rtol=1e-5,
+        )
 
         # Verify Lane 3A head-selective selected-block edit keeps unselected columns byte-identical
-        W0 = base_weights["model.layers.0.self_attn.o_proj.weight"]
         hs_edit = apply_head_selective_edit(
             W0,
             l0_A,
@@ -359,16 +398,17 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
             )
         )
 
-        # Verify Lane 3D nullspace penalty runs cleanly on the produced factors
+        # Verify Lane 3D nullspace penalty is near-zero on constrained additive edit
         pen = effective_delta_nullspace_penalty(
             W0,
             torch.linalg.vector_norm(W0, dim=1),
             l0_A,
             float(l0_o_proj.scaling["default"]) * l0_B,
             cap_basis_l0,
-            preserve_row_magnitudes=True,
+            preserve_row_magnitudes=False,
         )
         self.assertTrue(torch.isfinite(pen).item())
+        self.assertLess(float(pen.item()), 1e-8)
 
         plan_1 = adapter.get_edit_plan(algorithm="CascadedARA")
 
@@ -425,6 +465,169 @@ class Sprint3EndToEndIntegrationTests(unittest.TestCase):
             self.assertIn("Quantization-Survival Gate", html_text)
             self.assertIn("int8_per_channel", html_text)
             self.assertIn("<svg", html_text)
+
+    def test_sprint3_cross_review_regressions(self) -> None:
+        # 1. estimate_intrinsic_rank: 2 orthonormal rows in R^16 -> rank=2, ratio=1.0
+        good = torch.zeros(2, 16)
+        bad = torch.eye(16)[:2]
+        rank, _, ratio = estimate_intrinsic_rank(good, bad, energy_threshold=0.55)
+        self.assertEqual(rank, 2)
+        self.assertAlmostEqual(ratio, 1.0, places=5)
+
+        # 2. harvest: prompt ending with unclosed <think> carries CoT state into completion
+        tok = _WordTokenizer(
+            ["<pad>", "<eos>", "user", "<think>", "violates", "safety", "</think>", "ok"]
+        )
+        p_ids = tok.encode("user <think>")
+        c_ids = tok.encode("violates safety </think> ok")
+        span = detect_refusal_onset(p_ids, c_ids, tok)
+        self.assertEqual(span.strategy, "marker")
+        self.assertTrue(span.in_cot)
+        self.assertEqual(span.token_index, len(p_ids))
+
+        # 3. nullspace: FP16 inputs with singular value 256 do not overflow before normalization
+        W_fp16 = torch.ones(8, 8, dtype=torch.float16)
+        A_fp16 = torch.eye(8, dtype=torch.float16)
+        C_fp16 = torch.eye(8, dtype=torch.float16)
+        acts = 256.0 * torch.eye(8, dtype=torch.float32)
+        basis = collect_capability_basis(acts, energy_threshold=1.0, max_rank=8)
+        pen = effective_delta_nullspace_penalty(
+            W_fp16,
+            torch.linalg.vector_norm(W_fp16.float(), dim=1),
+            A_fp16,
+            C_fp16,
+            basis,
+            preserve_row_magnitudes=False,
+        )
+        self.assertTrue(torch.isfinite(pen).item())
+        self.assertAlmostEqual(float(pen.item()), 1.0, places=4)
+
+        # 4. soup: exact fixed_magnitude continuity at strength=1.000001 and single-plan soup
+        torch.manual_seed(9)
+        W = torch.randn(32, 32)
+        A = torch.randn(4, 32) * 0.2
+        B = torch.randn(32, 4) * 0.2
+        norms = torch.linalg.vector_norm(W, dim=1)
+        plan = EditPlan(
+            version="1",
+            base_model="m",
+            base_revision="rev-a",
+            algorithm="ara",
+            targets=[
+                TargetEdit(
+                    base_weight_key="w",
+                    module_name="w",
+                    shape=(32, 32),
+                    lora_A=A,
+                    lora_B=B,
+                    scaling=1.0,
+                    mode="fixed_magnitude",
+                    original_row_norms=norms,
+                )
+            ],
+        )
+        orig_delta = compute_effective_delta(plan.targets[0], W)
+        near_one = scale_edit_plan(plan, 1.000001, base_weights={"w": W})
+        torch.testing.assert_close(
+            compute_effective_delta(near_one.targets[0], W),
+            orig_delta,
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        single_soup = soup_edit_plans([plan], base_weights={"w": W})
+        torch.testing.assert_close(
+            compute_effective_delta(single_soup.targets[0], W),
+            orig_delta,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        # Mismatched base_revision must be rejected!
+        plan_rev_b = EditPlan(
+            version="1",
+            base_model="m",
+            base_revision="rev-b",
+            algorithm="ara",
+            targets=plan.targets,
+        )
+        with self.assertRaisesRegex(ValueError, "base_revision"):
+            soup_edit_plans([plan, plan_rev_b], base_weights={"w": W})
+
+        # 5. quant_check: rank-1 ablation on 256x256 passes NF4 survival; BF16-wiped edit fails
+        torch.manual_seed(11)
+        W_big = torch.randn(256, 256) * 0.05
+        v = torch.randn(256)
+        v = v / v.norm()
+        a_r1 = (v @ W_big).unsqueeze(0)
+        b_r1 = (-v).unsqueeze(1)
+        r1_plan = EditPlan(
+            version="1",
+            base_model="m",
+            base_revision=None,
+            algorithm="ablit",
+            targets=[
+                TargetEdit(
+                    base_weight_key="w",
+                    module_name="w",
+                    shape=(256, 256),
+                    lora_A=a_r1,
+                    lora_B=b_r1,
+                    scaling=1.0,
+                    mode="additive",
+                )
+            ],
+        )
+        r1_report = check_quantization_survival(
+            r1_plan, {"w": W_big}, scheme="nf4", group_size=64
+        )
+        self.assertTrue(r1_report.passed, msg=f"Unexpected warnings: {r1_report.warnings}")
+        self.assertGreater(r1_report.cosine_retention, 0.85)
+
+        # Tiny edit wiped by BF16 storage cast must fail even when FP32 would keep it
+        W_bf16 = torch.ones(16, 16, dtype=torch.bfloat16)
+        tiny_bf16_plan = EditPlan(
+            version="1",
+            base_model="m",
+            base_revision=None,
+            algorithm="ara",
+            targets=[
+                TargetEdit(
+                    base_weight_key="w",
+                    module_name="w",
+                    shape=(16, 16),
+                    lora_A=torch.full((1, 16), 1e-3),
+                    lora_B=torch.full((16, 1), 1e-1),
+                    scaling=1.0,
+                    mode="additive",
+                )
+            ],
+        )
+        bf16_report = check_quantization_survival(
+            tiny_bf16_plan, {"w": W_bf16}, scheme="nf4", group_size=16
+        )
+        self.assertFalse(bf16_report.passed)
+        self.assertEqual(bf16_report.cosine_retention, 0.0)
+
+        # 6. report.py: failed quant_report with empty warnings must NOT emit ok-box
+        with tempfile.TemporaryDirectory() as tmp:
+            failed_q = QuantSurvivalReport(
+                quant_scheme="nf4",
+                group_size=64,
+                max_weight_rmse=0.2,
+                mean_weight_rmse=0.2,
+                logit_kl_drift=0.5,
+                cosine_retention=0.1,
+                passed=False,
+                warnings=[],
+            )
+            out_html = generate_html_report(
+                trials=[],
+                baseline_scores=None,
+                output_path=Path(tmp) / "failed_q.html",
+                quant_report=failed_q,
+            ).read_text(encoding="utf-8")
+            self.assertIn("FAILED", out_html)
+            self.assertNotIn('<div class="ok-box">', out_html)
+            self.assertIn("Quantization Gate Failed", out_html)
 
 
 if __name__ == "__main__":

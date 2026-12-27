@@ -276,7 +276,10 @@ def effective_delta_nullspace_penalty(
             f"W_Us must have shape ({d_out}, {k}), got {tuple(W_Us.shape)}"
         )
 
-    work_dtype = torch.result_type(A, C)
+    # Promote low-precision inputs (FP16/BF16) to at least FP32 so squared
+    # singular-value products never overflow before dividing by total_energy.
+    raw_dtype = torch.result_type(A, C)
+    work_dtype = torch.float64 if raw_dtype == torch.float64 else torch.float32
     device = A.device
     U = basis.U.to(device=device, dtype=work_dtype)
     singular_values = basis.singular_values.to(device=device, dtype=work_dtype)
@@ -288,13 +291,16 @@ def effective_delta_nullspace_penalty(
 
     if preserve_row_magnitudes:
         if scale is None:
-            row_scales = row_scale(W, norms, A, C).to(device=device, dtype=work_dtype)
+            row_scales = row_scale(
+                W.to(device=device, dtype=work_dtype),
+                norms.to(device=device, dtype=work_dtype),
+                A_work,
+                C_work,
+            ).to(device=device, dtype=work_dtype)
         else:
             row_scales = scale.to(device=device, dtype=work_dtype)
         if W_Us is None:
-            W_Us_work = (W @ U_s.to(device=W.device, dtype=W.dtype)).to(
-                device=device, dtype=work_dtype
-            )
+            W_Us_work = W.to(device=device, dtype=work_dtype) @ U_s
         else:
             W_Us_work = W_Us.to(device=device, dtype=work_dtype)
         eff_Us = (row_scales.unsqueeze(1) - 1.0) * W_Us_work + (

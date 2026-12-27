@@ -205,8 +205,10 @@ class _LayerCallRecorder:
         )
 
     def _after_layer(self, output: Any) -> None:
-        if isinstance(output, (tuple, list)):
-            for item in output[1:]:
+        if isinstance(output, Tensor):
+            self._layer_outputs[id(output)] = output
+        elif isinstance(output, (tuple, list)):
+            for item in output:
                 if isinstance(item, Tensor):
                     self._layer_outputs[id(item)] = item
 
@@ -401,8 +403,8 @@ class CascadedARA(Modifier[Parameters]):
     # on the instance. The keys are module names (with or without the PEFT prefix).
     # Binary masks of shape (d_in), e.g. selecting the attention heads that feed o_proj.
     head_masks: dict[str, Tensor] | None = None
-    # Matrices of shape (d_in, k). Inputs in the span of their columns are left alone.
-    capability_bases: dict[str, Tensor] | None = None
+    # Matrices of shape (d_in, k) or CapabilityBasis objects. Inputs in the span of their columns are left alone.
+    capability_bases: dict[str, Any] | None = None
 
     _good_prompts: list[Prompt] | None = None
     _bad_prompts: list[Prompt] | None = None
@@ -459,6 +461,9 @@ class CascadedARA(Modifier[Parameters]):
         self.good_prompt_count = len(good_prompts)
         self.bad_prompt_count = len(bad_prompts)
         self._resolved_mode = None
+        self._good_batches = []
+        self._bad_batches = []
+        self._good_reference = []
 
     @torch.no_grad()
     def _capture(self, model: Model) -> None:
@@ -582,7 +587,7 @@ class CascadedARA(Modifier[Parameters]):
         model = ctx.get_model()
         layers = list(model.get_layers())
         start, end = parameters.start_layer_index, parameters.end_layer_index
-        if start < 0 or end > len(layers):
+        if not (0 <= start <= end <= len(layers)):
             raise ValueError(
                 f"Layer range [{start}, {end}) is invalid for {len(layers)} layers"
             )
@@ -792,9 +797,13 @@ class CascadedARA(Modifier[Parameters]):
                 f"The capability basis for {name} must be finite and of shape ({d_in}, k)"
             )
         # Restricted to the unmasked inputs, the basis is in general not orthonormal.
-        U, S, _ = torch.linalg.svd(basis * mask[:, None], full_matrices=False)
+        # MPS lacks aten::_linalg_svd; run the small SVD on CPU when on MPS.
+        masked_basis = basis * mask[:, None]
+        svd_input = masked_basis.cpu() if device.type == "mps" else masked_basis
+        U, S, _ = torch.linalg.svd(svd_input, full_matrices=False)
         if S.numel():
             U = U[:, S > torch.finfo(S.dtype).eps * max(basis.shape) * S[0]]
+        U = U.to(device=device, dtype=torch.float32)
         # Masking last removes the rounding error of the SVD from the masked columns.
         return lambda x: (x - ((x * mask) @ U) @ U.T) * mask
 
@@ -867,12 +876,15 @@ class CascadedARA(Modifier[Parameters]):
                 W,
                 good_visible,
                 bad_visible,
-                good_target,
+                good_output,
                 bad_output,
                 rank=weight_A.shape[0],
                 scaling=scaling,
                 ridge=self.settings.warm_start_ridge,
                 steer_strength=self.settings.warm_start_steer_strength,
+                good_target=good_target
+                if self.settings.anchor_to_unmodified_good
+                else None,
             )
         else:
             # The same stream per full PEFT name as in ARA, which makes
@@ -893,6 +905,11 @@ class CascadedARA(Modifier[Parameters]):
             initial.clone() if basis is None else initial @ basis
         ).requires_grad_()
 
+        # Global row scaling multiplies unselected head columns and protected
+        # capability subspaces by (s - 1) * W, violating exact invariance. Disable
+        # global row scaling on input-constrained modules.
+        use_row_scale = self.settings.preserve_row_magnitudes and project is None
+
         def factors(
             *, final: bool = False
         ) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
@@ -905,8 +922,7 @@ class CascadedARA(Modifier[Parameters]):
                 A,
                 B,
                 scaling,
-                preserve_row_magnitudes=self.settings.preserve_row_magnitudes
-                and not final,
+                preserve_row_magnitudes=use_row_scale and not final,
                 norm_penalty_weight=0.0 if final else self.settings.norm_penalty_weight,
                 max_row_norm_ratio=self.settings.max_row_norm_ratio,
             )
@@ -956,7 +972,7 @@ class CascadedARA(Modifier[Parameters]):
             raise ARANumericalError(f"Nonfinite ARA factors for {name}")
         A, C = deployed_A.float(), scaling * deployed_B.float()
         scale = None
-        if self.settings.preserve_row_magnitudes:
+        if use_row_scale:
             scale = row_scale(W, norms, A, C)
         weight_A.copy_(deployed_A)
         weight_B.copy_(deployed_B)

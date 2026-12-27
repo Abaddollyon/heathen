@@ -3,6 +3,7 @@
 
 import math
 import unittest
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -29,7 +30,7 @@ class WarmStartTests(unittest.TestCase):
         return x @ self.W.T + self.bias
 
     def solve(
-        self, good: Tensor, bad: Tensor, rank: int, **kwargs: float
+        self, good: Tensor, bad: Tensor, rank: int, **kwargs: Any
     ) -> tuple[Tensor, Tensor]:
         A, B = compute_procrustes_warm_start(
             self.W, good, bad, self.output(good), self.output(bad), rank=rank, **kwargs

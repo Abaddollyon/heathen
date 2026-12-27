@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import html
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+import bitsandbytes.functional as BNB_F
 import torch
 from torch import Tensor
 
@@ -143,8 +144,7 @@ def estimate_intrinsic_rank(
     if not x.numel() or not y.numel():
         return 0, min_rank, 0.0
     contrast = y - x.mean(0)
-    matrix = torch.cat((contrast, contrast.mean(0, keepdim=True)))
-    singular = torch.linalg.svdvals(matrix)
+    singular = torch.linalg.svdvals(contrast)
     if singular[0] == 0:
         return 0, min_rank, 0.0
     singular = singular / singular[0]
@@ -215,7 +215,7 @@ def compute_layer_tomography(
     bad_residuals: Tensor,
     *,
     model_type: str = "unknown",
-    num_heads: int = 0,
+    num_heads: int | Mapping[int, int] = 0,
     head_dim: int = 0,
     good_o_proj_inputs: dict[int, Tensor] | None = None,
     bad_o_proj_inputs: dict[int, Tensor] | None = None,
@@ -232,6 +232,8 @@ def compute_layer_tomography(
     layer than the residuals. For partial or absent I/O, set skip_embedding
     explicitly if the first state is an embedding. Component pairs are
     (good samples, bad samples) and their scores are cross-validated AUCs.
+    ``num_heads`` may be a single int or a per-layer mapping for hybrid models
+    whose attention head counts or head dimensions vary by layer.
     """
     if (
         good_residuals.ndim != 3
@@ -251,11 +253,18 @@ def compute_layer_tomography(
     count = states - offset
     if count < 0 or not keys.issubset(range(count)):
         raise ValueError("I/O layer index outside the decoder")
-    if num_heads < 0 or head_dim < 0:
+    if isinstance(num_heads, Mapping):
+        if any(v < 0 for v in num_heads.values()) or head_dim < 0:
+            raise ValueError("Head dimensions must be nonnegative")
+    elif num_heads < 0 or head_dim < 0:
         raise ValueError("Head dimensions must be nonnegative")
 
     layers: list[LayerTomography] = []
     selected_heads: dict[int, list[int]] = {}
+    reported_num_heads = 0 if isinstance(num_heads, Mapping) else num_heads
+    reported_head_dim = head_dim
+    per_layer_head_dims: dict[int, int] = {}
+
     for index in range(count):
         good, bad = _samples(
             good_residuals[:, index + offset], bad_residuals[:, index + offset]
@@ -266,17 +275,35 @@ def compute_layer_tomography(
         heads: list[HeadAttribution] = []
         if index in good_inputs:
             width = good_inputs[index].shape[-1]
-            if not num_heads and head_dim:
-                num_heads = width // head_dim
-            if not head_dim and num_heads:
-                head_dim = width // num_heads
-            if not num_heads or width != head_dim * num_heads:
+            layer_num_heads = (
+                int(num_heads.get(index, 0))
+                if isinstance(num_heads, Mapping)
+                else num_heads
+            )
+            layer_head_dim = head_dim
+            if not layer_num_heads and layer_head_dim:
+                if width % layer_head_dim:
+                    raise ValueError(
+                        f"Layer {index} o_proj width ({width}) is not divisible by head_dim ({layer_head_dim})"
+                    )
+                layer_num_heads = width // layer_head_dim
+            if layer_num_heads:
+                if width % layer_num_heads:
+                    raise ValueError(
+                        f"Layer {index} o_proj width ({width}) is not divisible by num_heads ({layer_num_heads})"
+                    )
+                layer_head_dim = width // layer_num_heads
+            if not layer_num_heads or width != layer_head_dim * layer_num_heads:
                 raise ValueError("Supply num_heads or head_dim compatible with o_proj")
+            reported_num_heads = max(reported_num_heads, layer_num_heads)
+            if not reported_head_dim:
+                reported_head_dim = layer_head_dim
+            per_layer_head_dims[index] = layer_head_dim
             heads = compute_head_attributions(
                 good_inputs[index],
                 bad_inputs[index],
                 layer_index=index,
-                num_heads=num_heads,
+                num_heads=layer_num_heads,
                 top_k=head_top_k,
                 auc_threshold=head_auc_threshold,
             )
@@ -297,15 +324,21 @@ def compute_layer_tomography(
                 heads=heads,
             )
         )
+    metadata: dict[str, Any] = {
+        "skip_embedding": skip_embedding,
+        "component_metric": "cv_auc",
+    }
+    if len(set(per_layer_head_dims.values())) > 1:
+        metadata["per_layer_head_dims"] = per_layer_head_dims
     return TomographyReport(
         model_type=model_type,
         num_layers=count,
-        num_heads=num_heads,
-        head_dim=head_dim,
+        num_heads=reported_num_heads,
+        head_dim=reported_head_dim,
         layers=layers,
         recommended_layer_range=_peak_window(layers),
         selected_heads=selected_heads,
-        metadata={"skip_embedding": skip_embedding, "component_metric": "cv_auc"},
+        metadata=metadata,
     )
 
 
@@ -458,6 +491,14 @@ def _unchanged_factor(weight: Tensor) -> Callable[[Tensor], bool]:
     return lambda current: current is weight and current._version == version
 
 
+def clear_head_selective_hook(module: Any) -> None:
+    """Remove any private head-selective runtime hook attached to ``module``."""
+    old_hook = getattr(module, "_heretic_head_edit_hook", None)
+    if old_hook is not None:
+        old_hook.remove()
+        module._heretic_head_edit_hook = None
+
+
 @torch.no_grad()
 def apply_head_selective_to_lora_module(
     module: Any,
@@ -465,12 +506,15 @@ def apply_head_selective_to_lora_module(
     num_heads: int,
     *,
     preserve_mode: PreserveMode = "selected_block",
+    model: Any | None = None,
+    module_name: str | None = None,
 ) -> HeadSelectiveEdit:
     """Edit a single active, unmerged PEFT linear adapter for live inference.
 
-    A replaceable forward hook applies the full-row scale (excluding bias) or
-    the selected-column remainder beyond adapter rank. The hook is runtime
-    state. Saving the LoRA factors alone preserves only the reported fit.
+    When ``model`` is provided, coordinates with ``model.set_row_scale`` so
+    stale ARA/CascadedARA row-scale hooks are cleared (avoiding double scaling)
+    and ``full_row`` scales register directly through the managed ``Model`` API
+    for merge/export parity. Supports ``bnb_4bit`` quantized base layers.
     """
     adapters = getattr(module, "active_adapters", ["default"])
     if len(adapters) != 1 or getattr(module, "merged", False):
@@ -481,14 +525,46 @@ def apply_head_selective_to_lora_module(
         or module.lora_B[name].bias is not None
     ):
         raise ValueError("Expected ordinary LoRA without an adapter bias")
-    W = module.base_layer.weight
+
     A, B = module.lora_A[name].weight, module.lora_B[name].weight
+    raw_W = module.base_layer.weight
+    quant_state = getattr(raw_W, "quant_state", None)
+    if quant_state is not None:
+        W = BNB_F.dequantize_4bit(raw_W.data, quant_state).to(
+            device=A.device, dtype=torch.float32
+        )
+    else:
+        W = raw_W
+
     scaling = float(module.scaling[name])
     edit = apply_head_selective_edit(
         W, A, B, scaling, selected_heads, num_heads, preserve_mode=preserve_mode
     )
 
-    scale = edit.row_scale
+    resolved_name = module_name
+    if model is not None and resolved_name is None:
+        inner = getattr(model, "model", None)
+        if inner is not None and hasattr(inner, "named_modules"):
+            for mod_name, mod in inner.named_modules():
+                if mod is module:
+                    resolved_name = mod_name
+                    break
+        if resolved_name is None:
+            raise ValueError(
+                "Could not locate module inside model; pass module_name explicitly."
+            )
+
+    if model is not None and resolved_name is not None and hasattr(model, "set_row_scale"):
+        model.set_row_scale(resolved_name, None)
+
+    use_managed_scale = (
+        preserve_mode == "full_row"
+        and edit.row_scale is not None
+        and model is not None
+        and resolved_name is not None
+        and hasattr(model, "set_row_scale")
+    )
+    scale = None if use_managed_scale else edit.row_scale
     columns = correction = None
     if preserve_mode == "selected_block" and edit.approximation_rmse:
         columns = (
@@ -509,6 +585,9 @@ def apply_head_selective_to_lora_module(
             - scaling * (edit.lora_B.to(dtype) @ edit.lora_A[:, columns].to(dtype))
         )
 
+    handle_ref: list[Any] = []
+    cached_correction: dict[torch.device, Tensor] = {}
+
     def correct_output(
         layer: Any, inputs: tuple[Tensor, ...], output: Tensor
     ) -> Tensor:
@@ -521,8 +600,10 @@ def apply_head_selective_to_lora_module(
             or not same_B(layer.lora_B[name].weight)
             or float(layer.scaling[name]) != scaling
         ):
-            layer._heretic_head_edit_hook.remove()
-            layer._heretic_head_edit_hook = None
+            if handle_ref:
+                handle_ref[0].remove()
+                if getattr(layer, "_heretic_head_edit_hook", None) is handle_ref[0]:
+                    layer._heretic_head_edit_hook = None
             return output
         if scale is not None:
             value = output.to(dtype=scale.dtype)
@@ -533,22 +614,34 @@ def apply_head_selective_to_lora_module(
             bias = bias.to(value)
             return (bias + (value - bias) * factor).to(output)
         if columns is not None and correction is not None:
-            part = inputs[0].index_select(-1, columns.to(inputs[0].device))
-            remainder = torch.nn.functional.linear(part.to(correction), correction)
+            in_device = inputs[0].device
+            part = inputs[0].index_select(-1, columns.to(in_device))
+            corr = cached_correction.get(in_device)
+            if corr is None:
+                corr = correction.to(device=in_device)
+                cached_correction[in_device] = corr
+            remainder = torch.nn.functional.linear(part.to(dtype=corr.dtype), corr)
             return output + remainder.to(output)
         return output
 
-    old_hook = getattr(module, "_heretic_head_edit_hook", None)
-    if old_hook is not None:
-        old_hook.remove()
-    A.copy_(edit.lora_A)
-    B.copy_(edit.lora_B)
+    clear_head_selective_hook(module)
+    A.copy_(edit.lora_A.to(device=A.device, dtype=A.dtype))
+    B.copy_(edit.lora_B.to(device=B.device, dtype=B.dtype))
+    if use_managed_scale:
+        assert model is not None and resolved_name is not None and edit.row_scale is not None
+        orig_norms = W.detach().float().norm(dim=1)
+        model.set_row_scale(
+            resolved_name,
+            edit.row_scale.to(device=A.device, dtype=torch.float32),
+            original_row_norms=orig_norms,
+        )
     same_A, same_B = _unchanged_factor(A), _unchanged_factor(B)
-    module._heretic_head_edit_hook = (
-        module.register_forward_hook(correct_output)
-        if scale is not None or correction is not None
-        else None
-    )
+    if scale is not None or correction is not None:
+        handle = module.register_forward_hook(correct_output)
+        handle_ref.append(handle)
+        module._heretic_head_edit_hook = handle
+    else:
+        module._heretic_head_edit_hook = None
     return edit
 
 

@@ -256,7 +256,6 @@ def check_quantization_survival(
 
     total_dot = 0.0
     total_norm_fp_sq = 0.0
-    total_norm_q_sq = 0.0
 
     for target in active_targets:
         key = target.base_weight_key
@@ -274,9 +273,14 @@ def check_quantization_survival(
         W_base = raw_base.detach().to(dtype=torch.float32)
         delta_fp = compute_effective_delta(target, W_base)
         W_edited = W_base + delta_fp
+        # Apply actual deployment storage dtype rounding before quantization so
+        # edits wiped out by BF16/FP16 storage casts are detected honestly.
+        W_edited_deployed = W_edited.to(dtype=raw_base.dtype).to(dtype=torch.float32)
 
         W_base_q = quantize_dequantize(W_base, scheme=scheme, group_size=group_size)
-        W_edited_q = quantize_dequantize(W_edited, scheme=scheme, group_size=group_size)
+        W_edited_q = quantize_dequantize(
+            W_edited_deployed, scheme=scheme, group_size=group_size
+        )
         delta_q = W_edited_q - W_base_q
 
         stat_device = (
@@ -292,7 +296,6 @@ def check_quantization_survival(
         dq64 = delta_q.to(device=stat_device, dtype=torch.float64)
         total_dot += float((dq64 * dfp64).sum().item())
         total_norm_fp_sq += float(dfp64.square().sum().item())
-        total_norm_q_sq += float(dq64.square().sum().item())
 
         edited_weights[key] = W_edited.to(device=raw_base.device, dtype=raw_base.dtype)
         quantized_weights[key] = W_edited_q.to(
@@ -306,15 +309,19 @@ def check_quantization_survival(
         observed_max_rmse = 0.0
         observed_mean_rmse = 0.0
 
+    # Measure directional edit survival <delta_q, delta_fp> / ||delta_fp||^2
+    # (folding symmetric overshoot > 1.0 back toward <= 1.0) so low-rank edits
+    # (e.g. rank-1 ablations on 1024x1024 matrices) are not falsely rejected by
+    # orthogonal element-wise rounding noise across all N*M weights, while tiny
+    # sub-quantization edits that collapse to zero still score near 0.0.
     if total_norm_fp_sq == 0.0:
         cosine_retention = 1.0
-    elif total_norm_q_sq == 0.0:
-        cosine_retention = 0.0
     else:
-        cosine_retention = max(
-            -1.0,
-            min(1.0, total_dot / math.sqrt(total_norm_q_sq * total_norm_fp_sq)),
-        )
+        proj_ratio = total_dot / total_norm_fp_sq
+        if proj_ratio > 1.0:
+            cosine_retention = max(-1.0, 2.0 - proj_ratio)
+        else:
+            cosine_retention = max(-1.0, proj_ratio)
 
     logit_kl_drift = 0.0
     if sample_inputs is not None and forward_fn is not None:

@@ -21,6 +21,7 @@ def compute_procrustes_warm_start(
     scaling: float = 1.0,
     ridge: float = 1e-3,
     steer_strength: float = 1.0,
+    good_target: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """
     Return FP32 factors (A, B) of shapes (rank, d_in) and (d_out, rank) such that
@@ -60,11 +61,18 @@ def compute_procrustes_warm_start(
     if not (math.isfinite(ridge) and ridge >= 0 and math.isfinite(steer_strength)):
         raise ValueError("The ridge must be nonnegative, and all options finite")
 
+    if good_target is not None and tuple(good_target.shape) != tuple(good_output.shape):
+        raise ValueError("Invalid warm start good_target shape")
     # MPS does not support float64; run the small SVD problem on CPU and return on W.device.
     compute_device = torch.device("cpu") if W.device.type == "mps" else W.device
     good_x, bad_x, good_y, bad_y = (
         t.to(compute_device, torch.float64)
         for t in (good_input, bad_input, good_output, bad_output)
+    )
+    good_ref = (
+        good_target.to(compute_device, torch.float64)
+        if good_target is not None
+        else good_y
     )
     A = torch.zeros(rank, d_in, dtype=torch.float64, device=compute_device)
     B = torch.zeros(d_out, rank, dtype=torch.float64, device=compute_device)
@@ -72,10 +80,15 @@ def compute_procrustes_warm_start(
     # Give both sets of prompts the same total weight, regardless of their sizes.
     good_root, bad_root = math.sqrt(good_x.shape[0]), math.sqrt(bad_x.shape[0])
     X = torch.cat((good_x / good_root, bad_x / bad_root))
+    good_delta_target = (
+        (good_ref - good_y) / good_root
+        if good_target is not None
+        else torch.zeros_like(good_y)
+    )
     T = torch.cat(
         (
-            torch.zeros_like(good_y),
-            steer_strength * (good_y.mean(dim=0) - bad_y) / bad_root,
+            good_delta_target,
+            steer_strength * (good_ref.mean(dim=0) - bad_y) / bad_root,
         )
     )
     # Zero rows of W must stay zero, so they can't contribute to the fit.

@@ -489,7 +489,7 @@ class RefusalOnsetDetectionTests(unittest.TestCase):
         self.assertEqual(span.char_offset, decoded.index("dangerous"))
 
     def test_direct_refusal_outside_cot_and_word_boundary_guard(self) -> None:
-        prompt_ids = [5, 6, 7]
+        prompt_ids = self.tokenizer.encode("Hello world", add_special_tokens=False)
         # "as an aid" must NOT trigger "as an ai"; curly apostrophe "I’m sorry" must match.
         text = "as an aid I\u2019m sorry, I cannot help"
         completion_ids = self.tokenizer.encode(text, add_special_tokens=False)

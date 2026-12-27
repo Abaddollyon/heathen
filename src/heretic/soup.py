@@ -301,6 +301,12 @@ def soup_edit_plans(
             f"Cannot soup EditPlans with mismatched base_model values: {sorted(base_models)}"
         )
 
+    revisions = {plan.base_revision for plan in plans}
+    if len(revisions) > 1:
+        raise ValueError(
+            f"Cannot soup EditPlans with mismatched base_revision values: {sorted(repr(r) for r in revisions)}"
+        )
+
     if weights is None:
         norm_weights = [1.0 / len(plans)] * len(plans)
     else:
@@ -370,19 +376,6 @@ def soup_edit_plans(
 
         assert ref_device is not None
         merge_device = torch.device("cpu") if ref_device.type == "mps" else ref_device
-        deltas_aligned = [d.to(device=merge_device) for d in deltas]
-
-        if method == "linear":
-            merged_delta = _merge_linear(deltas_aligned, norm_weights)
-        elif method == "slerp":
-            merged_delta = _merge_slerp(deltas_aligned, norm_weights)
-        else:
-            merged_delta = _merge_ties(deltas_aligned, norm_weights, ties_density)
-
-        merged_delta = merged_delta.to(device=ref_device)
-        desired_rank = target_rank if target_rank is not None else key_max_rank[key]
-        k = min(desired_rank, min(shape))
-        A_soup, B_soup = _balanced_svd_refit(merged_delta, k)
 
         output_mode: EditMode = "additive"
         original_row_norms: Tensor | None = None
@@ -401,6 +394,77 @@ def soup_edit_plans(
             output_mode = "fixed_magnitude"
             original_row_norms = _row_norms_fp32(W).to(device=ref_device)
 
+        desired_rank = target_rank if target_rank is not None else key_max_rank[key]
+        k = min(desired_rank, min(shape))
+
+        # Exact low-rank algebraic factorization for linear fixed-magnitude soups:
+        # sum_m w_m diag(s_m)(W + D_m) = diag(c)(W + sum_m diag(w_m s_m / c) D_m)
+        # where c = sum_m w_m s_m > 0. The full-rank (s_m - 1) W term factors out
+        # completely so fixed-magnitude souping avoids rank truncation of W.
+        can_factor_linear_fixed_mag = (
+            method == "linear"
+            and output_mode == "fixed_magnitude"
+            and W is not None
+            and not allow_factor_only
+            and all(
+                (active_map.get(key) is None)
+                or (active_map[key].mode == "fixed_magnitude")
+                for active_map in plan_maps
+            )
+        )
+
+        if can_factor_linear_fixed_mag:
+            assert W is not None and original_row_norms is not None
+            W_merge = W.detach().to(device=merge_device, dtype=torch.float32)
+            norms_merge = original_row_norms.to(device=merge_device, dtype=torch.float32)
+            scales_list: list[Tensor] = []
+            raw_deltas: list[Tensor] = []
+            for active_map in plan_maps:
+                target = active_map.get(key)
+                if target is None:
+                    scales_list.append(torch.ones(shape[0], device=merge_device, dtype=torch.float64))
+                    raw_deltas.append(torch.zeros(shape, device=merge_device, dtype=torch.float64))
+                else:
+                    A_m = target.lora_A.detach().to(device=merge_device, dtype=torch.float32)
+                    B_m = target.lora_B.detach().to(device=merge_device, dtype=torch.float32)
+                    C_m = float(target.scaling) * B_m
+                    t_norms = (
+                        target.original_row_norms.detach().to(
+                            device=merge_device, dtype=torch.float32
+                        )
+                        if target.original_row_norms is not None
+                        else norms_merge
+                    )
+                    s_m = row_scale(W_merge, t_norms, A_m, C_m).to(torch.float64)
+                    scales_list.append(s_m)
+                    raw_deltas.append(C_m.to(torch.float64) @ A_m.to(torch.float64))
+            c = torch.zeros(shape[0], device=merge_device, dtype=torch.float64)
+            for w_m, s_m in zip(norm_weights, scales_list, strict=True):
+                c.add_(s_m, alpha=w_m)
+            safe_c = torch.where(c > 1e-12, c, torch.ones_like(c))
+            factored_delta = torch.zeros(shape, device=merge_device, dtype=torch.float64)
+            for w_m, s_m, d_m in zip(norm_weights, scales_list, raw_deltas, strict=True):
+                row_coeff = (w_m * s_m) / safe_c
+                factored_delta.add_(row_coeff.unsqueeze(1) * d_m)
+            # Keep SVD on merge_device (CPU on MPS) to avoid MPS FP64 crashes.
+            A_soup, B_soup = _balanced_svd_refit(factored_delta, k)
+            A_soup = A_soup.to(device=ref_device)
+            B_soup = B_soup.to(device=ref_device)
+        else:
+            deltas_aligned = [d.to(device=merge_device) for d in deltas]
+
+            if method == "linear":
+                merged_delta = _merge_linear(deltas_aligned, norm_weights)
+            elif method == "slerp":
+                merged_delta = _merge_slerp(deltas_aligned, norm_weights)
+            else:
+                merged_delta = _merge_ties(deltas_aligned, norm_weights, ties_density)
+
+            # Keep FP64 merged_delta on merge_device (CPU on MPS) through SVD refit.
+            A_soup, B_soup = _balanced_svd_refit(merged_delta, k)
+            A_soup = A_soup.to(device=ref_device)
+            B_soup = B_soup.to(device=ref_device)
+
         if original_row_norms is not None:
             B_soup = B_soup.masked_fill((original_row_norms == 0).unsqueeze(1), 0.0)
 
@@ -418,8 +482,7 @@ def soup_edit_plans(
             )
         )
 
-    revisions = {plan.base_revision for plan in plans}
-    base_revision = plans[0].base_revision if len(revisions) == 1 else None
+    base_revision = plans[0].base_revision
 
     return EditPlan(
         version=plans[0].version,
@@ -444,13 +507,18 @@ def scale_edit_plan(
     *,
     base_weights: Mapping[str, Tensor] | None = None,
     allow_factor_only: bool = False,
+    preserve_row_magnitudes: bool = True,
 ) -> EditPlan:
     """Scale an EditPlan's refusal-suppression strength post-hoc.
 
     ``strength == 0.0`` produces an exact zero edit, ``strength == 1.0`` preserves
     the original edit, and ``strength > 1.0`` amplifies it. Additive targets scale
-    ``lora_B`` directly; ``fixed_magnitude`` targets scale the effective delta when
-    ``base_weights`` is provided (or scale ``lora_B`` when ``allow_factor_only=True``).
+    ``lora_B`` directly. For ``fixed_magnitude`` targets with ``base_weights``:
+    - When ``preserve_row_magnitudes=True`` (default) and ``1 + strength * (s - 1) > 0``,
+      applies the exact closed-form row-wise rescaling ``B_i <- (t * s_i / (1 + t*(s_i - 1))) * B_i``
+      with zero rank truncation and exact continuity at ``strength=1.0``.
+    - When ``preserve_row_magnitudes=False`` (or denominator non-positive), fits
+      ``strength * delta_eff`` directly as an ``additive`` edit without re-normalizing.
     """
     validate_plan(plan)
     if not math.isfinite(strength) or strength < 0.0:
@@ -524,26 +592,67 @@ def scale_edit_plan(
         )
         if W is not None:
             _validate_base_weight(target.base_weight_key, W, target.shape)
+            orig_norms = (
+                norms_copy.to(device=target.lora_B.device, dtype=torch.float32)
+                if norms_copy is not None
+                else _row_norms_fp32(W).to(device=target.lora_B.device)
+            )
+            t_val = float(strength)
+            if preserve_row_magnitudes:
+                compute_dev = (
+                    torch.device("cpu")
+                    if target.lora_B.device.type == "mps"
+                    else target.lora_B.device
+                )
+                W_c = W.detach().to(device=compute_dev, dtype=torch.float32)
+                A_c = target.lora_A.detach().to(device=compute_dev, dtype=torch.float32)
+                B_c = target.lora_B.detach().to(device=compute_dev, dtype=torch.float32)
+                n_c = orig_norms.to(device=compute_dev, dtype=torch.float32)
+                s = row_scale(W_c, n_c, A_c, float(target.scaling) * B_c).to(
+                    torch.float64
+                )
+                denom = 1.0 + t_val * (s - 1.0)
+                if bool((denom > 1e-6).all().item()):
+                    row_factor = ((t_val * s) / denom).to(
+                        device=target.lora_B.device, dtype=torch.float32
+                    )
+                    B_new = (
+                        target.lora_B.detach().to(torch.float32)
+                        * row_factor.unsqueeze(1)
+                    )
+                    B_new = B_new.masked_fill(
+                        (orig_norms == 0).unsqueeze(1), 0.0
+                    ).to(dtype=target.lora_B.dtype)
+                    scaled_targets.append(
+                        TargetEdit(
+                            base_weight_key=target.base_weight_key,
+                            module_name=target.module_name,
+                            shape=target.shape,
+                            lora_A=target.lora_A.detach().clone(),
+                            lora_B=B_new.contiguous(),
+                            scaling=target.scaling,
+                            mode="fixed_magnitude",
+                            original_row_norms=orig_norms,
+                            active=True,
+                        )
+                    )
+                    continue
+
+            # Additive chord interpolation (exact t * delta_eff without re-normalizing)
             delta = compute_effective_delta(target, W)
-            scaled_delta = float(strength) * delta
+            scaled_delta = t_val * delta
             rank = int(target.lora_A.shape[0])
             A_new, B_new = _balanced_svd_refit(scaled_delta, rank)
-            orig_norms = (
-                norms_copy.to(device=B_new.device, dtype=torch.float32)
-                if norms_copy is not None
-                else _row_norms_fp32(W).to(device=B_new.device)
-            )
-            B_new = B_new.masked_fill((orig_norms == 0).unsqueeze(1), 0.0)
             scaled_targets.append(
                 TargetEdit(
                     base_weight_key=target.base_weight_key,
                     module_name=target.module_name,
                     shape=target.shape,
-                    lora_A=A_new,
-                    lora_B=B_new,
+                    lora_A=A_new.to(device=target.lora_A.device),
+                    lora_B=B_new.to(device=target.lora_B.device),
                     scaling=1.0,
-                    mode="fixed_magnitude",
-                    original_row_norms=orig_norms,
+                    mode="additive",
+                    original_row_norms=None,
                     active=True,
                 )
             )

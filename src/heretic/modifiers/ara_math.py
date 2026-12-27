@@ -15,9 +15,15 @@ class ARANumericalError(ValueError):
 
 
 def _direct_squared_norms(W: Tensor, A: Tensor, C: Tensor, rows: Tensor) -> Tensor:
-    effective = (
-        W.index_select(0, rows).double() + C.index_select(0, rows).double() @ A.double()
-    )
+    w_rows = W.index_select(0, rows)
+    c_rows = C.index_select(0, rows)
+    if W.device.type == "mps":
+        effective = (
+            w_rows.to("cpu", torch.float64)
+            + c_rows.to("cpu", torch.float64) @ A.to("cpu", torch.float64)
+        )
+        return effective.square().sum(dim=1)
+    effective = w_rows.double() + c_rows.double() @ A.double()
     return effective.square().sum(dim=1)
 
 
@@ -65,19 +71,28 @@ def lowrank_squared_row_norms(
         pieces.append(direct)
     corrected = torch.cat(pieces)
     with torch.no_grad():
-        base = u[rows].double()
+        base_rows = u[rows]
+        base = (
+            base_rows.to("cpu", torch.float64)
+            if base_rows.device.type == "mps"
+            else base_rows.double()
+        )
         invalid = (
             ~torch.isfinite(corrected)
             | ~torch.isfinite(base)
             | ((base > 0) & (corrected <= 1e-24 * base))
         )
         # A finite FP64 result may still overflow or underflow on return.
-        narrowed = corrected.to(q.dtype)
-        if (invalid | ~torch.isfinite(narrowed) | ((base > 0) & (narrowed == 0))).any():
+        narrowed = corrected.to(device=q.device, dtype=q.dtype)
+        if (
+            invalid.to(q.device)
+            | ~torch.isfinite(narrowed)
+            | ((base.to(q.device) > 0) & (narrowed == 0))
+        ).any():
             raise ARANumericalError("Singular or nonfinite effective weight row")
     if rows.numel() == q.numel():
-        return corrected.to(q.dtype)
-    return q.index_copy(0, rows, corrected.to(q.dtype))
+        return corrected.to(device=q.device, dtype=q.dtype)
+    return q.index_copy(0, rows, corrected.to(device=q.device, dtype=q.dtype))
 
 
 def row_scale(
@@ -176,6 +191,7 @@ def mean_distances_to_knn(
 def input_span_basis(good: Tensor, bad: Tensor) -> Tensor:
     """Return orthonormal columns spanning the numerically independent input rows."""
     inputs = torch.cat((good, bad), dim=0)
-    _, singular, vh = torch.linalg.svd(inputs, full_matrices=False)
-    tolerance = torch.finfo(inputs.dtype).eps * max(inputs.shape) * singular[0]
-    return vh[singular > tolerance].T.contiguous()
+    svd_inputs = inputs.cpu() if inputs.device.type == "mps" else inputs
+    _, singular, vh = torch.linalg.svd(svd_inputs, full_matrices=False)
+    tolerance = torch.finfo(svd_inputs.dtype).eps * max(svd_inputs.shape) * singular[0]
+    return vh[singular > tolerance].T.contiguous().to(device=inputs.device)

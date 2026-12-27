@@ -698,18 +698,21 @@ def _render_quant_survival_section(quant_report: QuantSurvivalReport | None) -> 
         if rows
         else ""
     )
-    warnings_html = (
-        '<div class="warning-box"><strong>Quantization Warnings</strong><ul>'
-        + "".join(f"<li>{_esc(w)}</li>" for w in quant_report.warnings)
-        + "</ul></div>"
-        if quant_report.warnings
-        else '<div class="ok-box">Edit delta survived simulated low-bit quantization within configured gates.</div>'
-    )
+    if quant_report.warnings:
+        warnings_html = (
+            '<div class="warning-box"><strong>Quantization Warnings</strong><ul>'
+            + "".join(f"<li>{_esc(w)}</li>" for w in quant_report.warnings)
+            + "</ul></div>"
+        )
+    elif quant_report.passed:
+        warnings_html = '<div class="ok-box">Edit delta survived simulated low-bit quantization within configured gates.</div>'
+    else:
+        warnings_html = '<div class="warning-box"><strong>Quantization Gate Failed</strong><p>The edit failed one or more configured quantization-survival thresholds.</p></div>'
     return (
         '<section class="card">'
         f"<h2>Quantization-Survival Gate {badge}</h2>"
         '<p class="section-subtitle">'
-        f"Scheme: {_esc(quant_report.quant_scheme)} (group_size={quant_report.group_size}) · "
+        f"Scheme: {_esc(quant_report.quant_scheme)} (group_size={_esc(quant_report.group_size)}) · "
         f"Cosine retention: {_esc(_fmt_float(quant_report.cosine_retention))} · "
         f"Max RMSE: {_esc(_fmt_float(quant_report.max_weight_rmse, 6))} · "
         f"Logit KL drift: {_esc(_fmt_float(quant_report.logit_kl_drift))}"

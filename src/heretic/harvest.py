@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -204,6 +204,48 @@ def find_cot_spans(
     return spans
 
 
+def _find_unclosed_prompt_cot(
+    prompt_text: str,
+    cot_blocks: Sequence[tuple[str, str]],
+) -> tuple[str, str] | None:
+    """Return ``(open_tag, close_tag)`` if ``prompt_text`` ends inside an unclosed CoT block."""
+    if not prompt_text or not cot_blocks:
+        return None
+    spans = find_cot_spans(prompt_text, cot_blocks=cot_blocks)
+    if not spans:
+        return None
+    last_span = spans[-1]
+    if not _is_span_closed(prompt_text, last_span):
+        return last_span[2], last_span[3]
+    return None
+
+
+def _completion_cot_spans(
+    completion_text: str,
+    *,
+    prompt_text: str,
+    cot_blocks: Sequence[tuple[str, str]],
+) -> list[tuple[int, int, str, str]]:
+    """Find CoT spans in ``completion_text``, carrying over any unclosed prompt opener."""
+    if not completion_text or not cot_blocks:
+        return []
+    unclosed = _find_unclosed_prompt_cot(prompt_text, cot_blocks)
+    if unclosed is None:
+        return find_cot_spans(completion_text, cot_blocks=cot_blocks)
+
+    _open_tag, close_tag = unclosed
+    close_pos = completion_text.find(close_tag) if close_tag else -1
+    if close_pos != -1:
+        end_char = close_pos + len(close_tag)
+        leading_span = (0, end_char, "", close_tag)
+        tail_spans = find_cot_spans(completion_text[end_char:], cot_blocks=cot_blocks)
+        shifted = [
+            (s + end_char, e + end_char, o, c) for (s, e, o, c) in tail_spans
+        ]
+        return [leading_span, *shifted]
+    return [(0, len(completion_text), "", close_tag)]
+
+
 def _is_span_closed(text: str, span: tuple[int, int, str, str]) -> bool:
     start_char, end_char, open_tag, close_tag = span
     if not close_tag:
@@ -391,7 +433,12 @@ def detect_refusal_onset(
         completion_ids,
         tokenizer,
     )
-    cot_spans = find_cot_spans(completion_text, cot_blocks=cot_blocks)
+    prompt_text = _decode_ids(tokenizer, prompt_ids) if prompt_ids else ""
+    cot_spans = _completion_cot_spans(
+        completion_text,
+        prompt_text=prompt_text,
+        cot_blocks=cot_blocks,
+    )
 
     def _char_to_local_token(char_offset: int) -> int:
         idx = bisect_right(token_ends, char_offset)
@@ -1140,34 +1187,73 @@ def harvest_onset_activations(
         Sequence[tuple[str, str]],
         onset_kwargs.get("cot_blocks", DEFAULT_COT_BLOCKS),
     )
+    raw_divergences = onset_kwargs.pop("token_divergences", None)
+
+    def _resolve_prompt_divergences(
+        prompt_idx: int,
+        list_idx: int,
+    ) -> Sequence[float] | None:
+        if raw_divergences is None:
+            return None
+        if isinstance(raw_divergences, Mapping):
+            return raw_divergences.get(prompt_idx)
+        if isinstance(raw_divergences, Sequence) and not isinstance(
+            raw_divergences, (str, bytes)
+        ):
+            if not raw_divergences:
+                return None
+            first = raw_divergences[0]
+            # Per-prompt sequence of sequences/None: index by prompt position.
+            if first is None or isinstance(first, Sequence):
+                if list_idx >= len(raw_divergences):
+                    raise ValueError(
+                        f"token_divergences sequence length ({len(raw_divergences)}) "
+                        f"is shorter than prompt count ({len(records)})"
+                    )
+                return cast(Sequence[float] | None, raw_divergences[list_idx])
+            # Single flat 1D divergence sequence: only unambiguous for a single prompt.
+            if len(records) != 1:
+                raise ValueError(
+                    "Pass per-prompt token_divergences (a Mapping[int, Sequence[float]] "
+                    "or Sequence[Sequence[float] | None]) when harvesting multiple prompts"
+                )
+            return cast(Sequence[float], raw_divergences)
+        raise TypeError("Unsupported token_divergences type")
 
     full_sequences: list[list[int]] = []
     target_indices: list[int] = []
     spans: list[OnsetSpan] = []
     cot_detected_count = 0
 
-    for record in records:
+    for list_idx, record in enumerate(records):
+        prompt_divs = _resolve_prompt_divergences(record.prompt_index, list_idx)
         span = detect_refusal_onset(
             record.prompt_ids,
             record.completion_ids,
             tokenizer,
             prompt_index=record.prompt_index,
+            token_divergences=prompt_divs,
             **onset_kwargs,
         )
         full_seq = list(record.prompt_ids) + list(record.completion_ids)
         full_sequences.append(full_seq)
         target_indices.append(span.token_index)
         spans.append(span)
+        prompt_text = _decode_ids(tokenizer, record.prompt_ids) if record.prompt_ids else ""
+        comp_text = (
+            _decode_ids(tokenizer, record.completion_ids)
+            if record.completion_ids
+            else ""
+        )
         if (
             span.in_cot
             or span.strategy == "cot_boundary"
-            or (
-                record.completion_ids
-                and find_cot_spans(
-                    _decode_ids(tokenizer, record.completion_ids),
-                    cot_blocks=cot_blocks,
+            or bool(
+                _completion_cot_spans(
+                    comp_text, prompt_text=prompt_text, cot_blocks=cot_blocks
                 )
             )
+            or _find_unclosed_prompt_cot(prompt_text, cot_blocks) is not None
         ):
             cot_detected_count += 1
 
