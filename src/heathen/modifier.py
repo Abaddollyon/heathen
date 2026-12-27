@@ -54,7 +54,7 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
         """
         The class of the modifier's parameters type.
         """
-        base_class = self.__class__.__orig_bases__[0]  # ty:ignore[unresolved-attribute]
+        base_class = self.__class__.__orig_bases__[0]  # ty:ignore[missing-attribute]
         generic_type = get_args(base_class)[0]
         return generic_type
 

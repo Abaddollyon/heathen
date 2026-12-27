@@ -26,7 +26,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -2071,7 +2071,7 @@ class StudioState:
     @contextmanager
     def _model_operation(
         self, job_id: str | None, trial_number: int | None, *, selecting: bool = False
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any], None, None]:
         if (selecting or trial_number is not None) and type(trial_number) is not int:
             raise _StudioHttpError(400, "trial_number must be an integer")
         with self._state_lock:

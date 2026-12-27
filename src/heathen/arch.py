@@ -188,7 +188,7 @@ def _expert_layout(
 
 
 def discover_architecture(
-    model: PreTrainedModel | PeftModel,
+    model: nn.Module,
     *,
     overrides: Mapping[str, list[str]] | None = None,
     hidden_size: int | None = None,

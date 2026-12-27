@@ -10,7 +10,7 @@ import os
 import threading
 import time
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
@@ -116,7 +116,7 @@ def _loopback_judge_server(
     responder: Callable[
         [str, dict[str, str], dict[str, Any]], tuple[int, dict[str, Any] | str]
     ],
-) -> Iterator[_LoopbackJudgeServer]:
+) -> Generator[_LoopbackJudgeServer, None, None]:
     server = _LoopbackJudgeServer(responder)
     server.start()
     try:

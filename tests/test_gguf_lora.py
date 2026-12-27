@@ -182,13 +182,13 @@ class GGUFLoRAExportTests(unittest.TestCase):
         ):
             with self.subTest(arch=arch):
                 permuted = not arch.startswith(("qwen", "gemma"))
-                counts = {"n_head": 2, "n_kv_head": 1} if permuted else {}
                 write_gguf_lora(
                     {q: (A, B), k: (A, B)},
                     self.path,
                     architecture=arch,
                     dtype="f32",
-                    **counts,
+                    n_head=2 if permuted else None,
+                    n_kv_head=1 if permuted else None,
                 )
                 _, tensors = read_gguf_lora(self.path)
                 for leaf, indices in (

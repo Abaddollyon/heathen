@@ -79,9 +79,14 @@ def collect_reproducibles(path: str):
                 print(" [yellow]no reproduce.json found[/]")
                 continue
 
+            last_commit = paths_info[0].last_commit
+            if last_commit is None:
+                print(" [yellow]no commit metadata found[/]")
+                continue
+
             found += 1
 
-            commit_hash = paths_info[0].last_commit.oid  # ty: ignore[unresolved-attribute]
+            commit_hash = last_commit.oid
 
             file_path = (
                 Path(path)

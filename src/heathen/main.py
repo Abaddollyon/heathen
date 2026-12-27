@@ -1285,13 +1285,15 @@ def run():
             # Per https://github.com/huggingface/peft/issues/868#issuecomment-1820642893
             # once a LoRA is merged it's expected to be empty. Provide a utility function
             # to restore the previous LoRA-ified state.
+            selected_trial = trial
+
             def reset_trial_model():
                 ctx = Context(settings=settings, model=model)
                 print("* Resetting model...")
                 modifier.reset_model(ctx)
                 print(f"* Modifying model using {modifier_name}...")
                 parameters = modifier.parameters_class.from_dict(
-                    trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
+                    selected_trial.user_attrs["parameters"]
                 )
                 modifier.modify_model(ctx, parameters)
 
@@ -1645,7 +1647,7 @@ def run():
                                     else:
                                         print("Uploading LoRA adapter...")
                                         model.model.push_to_hub(
-                                            repo_id,  # ty: ignore[invalid-argument-type]
+                                            repo_id,
                                             private=private,
                                             max_shard_size=settings.max_shard_size,
                                             token=token,
@@ -1692,7 +1694,7 @@ def run():
                                     try:
                                         merged_model = model.get_merged_model()
                                         merged_model.push_to_hub(
-                                            repo_id,  # ty: ignore[invalid-argument-type]
+                                            repo_id,
                                             private=private,
                                             max_shard_size=settings.max_shard_size,
                                             token=token,
@@ -1915,7 +1917,7 @@ def run():
                             benchmark_original_model = scope == "Benchmark both models"
 
                             hflm = HFLM(
-                                pretrained=model.model,
+                                pretrained=model.model,  # ty: ignore[invalid-argument-type]
                                 tokenizer=model.tokenizer,  # ty:ignore[invalid-argument-type]
                                 batch_size="auto",
                             )
@@ -1955,7 +1957,7 @@ def run():
 
                                     results = get_results()
                                     if benchmark_original_model:
-                                        with model.model.disable_adapter():  # ty:ignore[call-non-callable]
+                                        with model.model.disable_adapter():  # ty:ignore[not-callable]
                                             original_results = get_results()
 
                                     first_row = True

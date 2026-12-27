@@ -103,10 +103,10 @@ class _TinyLlamaStackAdapter:
         return cast(ModuleList, inner.model.layers)
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
-        layer = self.get_layers()[layer_index]
+        layer: Any = self.get_layers()[layer_index]
         return {
-            "attn.o_proj": [cast(Module, layer.self_attn.o_proj)],  # ty:ignore[unresolved-attribute]
-            "mlp.down_proj": [cast(Module, layer.mlp.down_proj)],  # ty:ignore[unresolved-attribute]
+            "attn.o_proj": [cast(Module, layer.self_attn.o_proj)],
+            "mlp.down_proj": [cast(Module, layer.mlp.down_proj)],
         }
 
     def get_modifiable_components(self) -> list[str]:
@@ -582,12 +582,12 @@ class Sprint2HardeningRegressionTests(unittest.TestCase):
             ),
         )
         ara._warm_start_cache = {}
-        o_proj = adapter.get_layer_modules(0)["attn.o_proj"][0]
-        down_proj = adapter.get_layer_modules(0)["mlp.down_proj"][0]
+        o_proj: Any = adapter.get_layer_modules(0)["attn.o_proj"][0]
+        down_proj: Any = adapter.get_layer_modules(0)["mlp.down_proj"][0]
         x_o = torch.randn(4, 12)
-        y_o = x_o @ cast(Tensor, o_proj.base_layer.weight).detach().float().T  # ty:ignore[unresolved-attribute]
+        y_o = x_o @ cast(Tensor, o_proj.base_layer.weight).detach().float().T
         x_m = torch.randn(4, 16)
-        y_m = x_m @ cast(Tensor, down_proj.base_layer.weight).detach().float().T  # ty:ignore[unresolved-attribute]
+        y_m = x_m @ cast(Tensor, down_proj.base_layer.weight).detach().float().T
         ara.good_module_io = [
             {"attn.o_proj": {0: (x_o, y_o)}, "mlp.down_proj": {0: (x_m, y_m)}}
         ]

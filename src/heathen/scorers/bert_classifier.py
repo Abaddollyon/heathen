@@ -16,7 +16,7 @@
 # Default classifier model: https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier-V2
 
 import math
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Literal, cast
 
@@ -319,7 +319,7 @@ class BERTClassifier(Scorer):
         return valid
 
     @contextmanager
-    def _inference_device(self) -> Iterator[None]:
+    def _inference_device(self) -> Generator[None, None, None]:
         if not self.settings.offload_to_cpu or self.pipeline is None:
             yield
             return

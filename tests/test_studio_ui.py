@@ -17,7 +17,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -106,7 +106,7 @@ def _live_fixture() -> Mock:
     session.model._row_scales = {"untouched": 1}
 
     @contextmanager
-    def disabled() -> Iterator[None]:
+    def disabled() -> Generator[None, None, None]:
         session.model.disabled = True
         try:
             yield

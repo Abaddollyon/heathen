@@ -13,7 +13,7 @@ already modified blocks actually produce.
 
 import hashlib
 import math
-from collections.abc import Callable, Iterator, MutableMapping
+from collections.abc import Callable, Generator, MutableMapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -213,7 +213,7 @@ class _LayerCallRecorder:
                     self._layer_outputs[id(item)] = item
 
     @contextmanager
-    def attached(self, layers: list[Module]) -> Iterator[None]:
+    def attached(self, layers: list[Module]) -> Generator[None, None, None]:
         def before(index: int) -> Callable[..., None]:
             return lambda _module, args, kwargs: self._before_layer(index, args, kwargs)
 
@@ -275,7 +275,7 @@ def _run_layers(
 @contextmanager
 def _record_module_io(
     model: Model, start: int, end: int, batch_size: int, sequence_length: int
-) -> Iterator[ModuleIO]:
+) -> Generator[ModuleIO, None, None]:
     """
     Record the I/O of all target modules in layers [start, end) at the last position,
     following the same rules as `Model.get_module_io`.

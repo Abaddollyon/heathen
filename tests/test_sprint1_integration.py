@@ -77,10 +77,10 @@ class _TinyLlamaModelAdapter:
         return cast(ModuleList, inner.model.layers)
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
-        layer = self.get_layers()[layer_index]
+        layer: Any = self.get_layers()[layer_index]
         return {
-            "attn.o_proj": [cast(Module, layer.self_attn.o_proj)],  # ty:ignore[unresolved-attribute]
-            "mlp.down_proj": [cast(Module, layer.mlp.down_proj)],  # ty:ignore[unresolved-attribute]
+            "attn.o_proj": [cast(Module, layer.self_attn.o_proj)],
+            "mlp.down_proj": [cast(Module, layer.mlp.down_proj)],
         }
 
     def apply_lora(self, lora_rank: int) -> None:

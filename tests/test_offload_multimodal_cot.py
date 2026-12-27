@@ -75,12 +75,12 @@ class _TinyVLM(nn.Module):
         text_dim: int = 16,
     ) -> None:
         super().__init__()
-        self.vision_tower = nn.Module()
+        vision_tower = nn.Module()
         # Internal vision encoder linear with matching out_features should NOT be discovered.
-        self.vision_tower.encoder = nn.Module()
-        self.vision_tower.encoder.layers = nn.ModuleList(
-            [nn.Linear(vision_dim, text_dim)]
-        )
+        encoder = nn.Module()
+        encoder.layers = nn.ModuleList([nn.Linear(vision_dim, text_dim)])
+        vision_tower.encoder = encoder
+        self.vision_tower = vision_tower
         # Two-stage multimodal projector writing into LM hidden space.
         self.multi_modal_projector = nn.Sequential(
             nn.Linear(vision_dim, text_dim),
@@ -399,14 +399,14 @@ class OffloadPlanTests(SeededTestCase):
                 super().__init__()
                 self.self_attn = nn.Module()
                 self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
-                self.mlp = nn.Module()
-                self.mlp.shared_experts = nn.Module()
-                self.mlp.shared_experts.down_proj = nn.Linear(
-                    hidden * 2, hidden, bias=False
-                )
-                self.mlp.experts = nn.ModuleList(
+                mlp = nn.Module()
+                shared_experts = nn.Module()
+                shared_experts.down_proj = nn.Linear(hidden * 2, hidden, bias=False)
+                mlp.shared_experts = shared_experts
+                mlp.experts = nn.ModuleList(
                     [nn.Linear(hidden * 2, hidden, bias=False) for _ in range(8)]
                 )
+                self.mlp = mlp
 
         class _ToyMoE(nn.Module):
             def __init__(self) -> None:
@@ -487,11 +487,12 @@ class OffloadPlanTests(SeededTestCase):
 
     def test_nf4_ignores_routers_and_raw_parameters(self) -> None:
         model = nn.Module()
-        model.mlp = nn.Module()
-        model.mlp.gate = nn.Linear(8, 8, bias=False)
-        model.mlp.gate_proj = nn.Linear(8, 8, bias=False)
-        model.mlp.projection = nn.Parameter(torch.zeros(8, 8))
-        model.mlp.expert_bank = nn.Parameter(torch.zeros(4, 8, 8))
+        mlp = nn.Module()
+        mlp.gate = nn.Linear(8, 8, bias=False)
+        mlp.gate_proj = nn.Linear(8, 8, bias=False)
+        mlp.projection = nn.Parameter(torch.zeros(8, 8))
+        mlp.expert_bank = nn.Parameter(torch.zeros(4, 8, 8))
+        model.mlp = mlp
         estimate = estimate_model_memory(model)
         self.assertEqual(estimate.total_params, 7 * 64)
         self.assertEqual(estimate.routed_expert_bytes_fp16, 2 * 4 * 64)
@@ -551,14 +552,16 @@ class OffloadPlanTests(SeededTestCase):
                 super().__init__()
                 self.self_attn = nn.Module()
                 self.self_attn.o_proj = nn.Linear(16, 16, bias=False)
-                self.mlp = nn.Module()
+                mlp = nn.Module()
                 # Belongs neither to the experts nor to the shared expert.
-                self.mlp.scale = nn.Parameter(torch.ones(16))
-                self.mlp.shared_experts = nn.Module()
-                self.mlp.shared_experts.down_proj = nn.Linear(32, 16, bias=False)
-                self.mlp.experts = nn.ModuleList(
+                mlp.scale = nn.Parameter(torch.ones(16))
+                shared_experts = nn.Module()
+                shared_experts.down_proj = nn.Linear(32, 16, bias=False)
+                mlp.shared_experts = shared_experts
+                mlp.experts = nn.ModuleList(
                     nn.Linear(32, 16, bias=False) for _ in range(8)
                 )
+                self.mlp = mlp
 
         class Root(nn.Module):
             def __init__(self) -> None:

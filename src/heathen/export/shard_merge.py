@@ -18,7 +18,7 @@ import re
 import shutil
 import struct
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -139,7 +139,7 @@ def parse_size(size: int | str) -> int:
 
 
 @contextmanager
-def staged_output_dir(output_dir: Path) -> Iterator[Path]:
+def staged_output_dir(output_dir: Path) -> Generator[Path, None, None]:
     """Yield a sibling staging directory that replaces output_dir only on success."""
     if output_dir.is_symlink():
         raise FileExistsError(f"Output directory {output_dir} is a symbolic link")
@@ -401,7 +401,7 @@ def _plan_shards(
 
 def _read_exactly(file: BinaryIO, size: int) -> bytearray:
     buffer = bytearray(size)
-    if file.readinto(buffer) != size:  # ty: ignore[unresolved-attribute]
+    if file.readinto(buffer) != size:  # ty: ignore[missing-attribute]
         raise EOFError("Unexpected end of safetensors file")
     return buffer
 

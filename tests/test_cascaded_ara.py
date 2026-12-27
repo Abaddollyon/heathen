@@ -710,6 +710,7 @@ class FallbackTests(unittest.TestCase):
                 {
                     "last_hidden_state": model_forward(input_ids),
                     "past_key_values": None,
+                    "cache": None,
                     "hidden_states": None,
                     "attentions": None,
                 },

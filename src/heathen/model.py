@@ -220,7 +220,7 @@ class Model:
         # into the first user message instead (see _apply_system_role).
         self.supports_system_role = chat_template_supports_system_role(self.tokenizer)
 
-        self.model = None
+        self.model = None  # ty: ignore[invalid-assignment]
         self.max_memory = (
             {int(k) if k.isdigit() else k: v for k, v in settings.max_memory.items()}
             if settings.max_memory
@@ -248,7 +248,7 @@ class Model:
             try:
                 self._load_model(dtype, candidates, probe=True)
             except Exception as error:
-                self.model = None
+                self.model = None  # ty: ignore[invalid-assignment]
                 empty_cache()
 
                 formatted = format_exception(error)
@@ -341,7 +341,7 @@ class Model:
                     f"[yellow]* Warning: attention backend {backend} failed "
                     f"({type(error).__name__}). Falling back to {candidates[index + 1]}.[/]"
                 )
-                self.model = None
+                self.model = None  # ty: ignore[invalid-assignment]
             else:
                 # Transformers can substitute a Hub kernel for a Flash request.
                 active = getattr(self.model.config, "_attn_implementation", None)
@@ -698,7 +698,7 @@ class Model:
 
             # Merge and unload
             print("* Merging LoRA adapters into base model...")
-            merged_model = peft_model.merge_and_unload()
+            merged_model = cast(PreTrainedModel, peft_model.merge_and_unload())
             self._apply_merged_row_scales(
                 merged_model,
                 active_scales,
@@ -745,7 +745,7 @@ class Model:
 
         # Purge existing model object from memory to make space.
         self.clear_row_scales()
-        self.model = None
+        self.model = None  # ty: ignore[invalid-assignment]
         empty_cache()
 
         # Preserve upstream defaults on every load when no backend was requested.
@@ -763,7 +763,7 @@ class Model:
         return False
 
     def get_layers(self) -> ModuleList:
-        model = self.model
+        model: Any = self.model
 
         # Unwrap PeftModel (always true after _apply_lora)
         if isinstance(model, PeftModel):
@@ -771,20 +771,20 @@ class Model:
 
         # Most multimodal models.
         with suppress(Exception):
-            layers = model.model.language_model.layers  # ty: ignore[unresolved-attribute]
+            layers = model.model.language_model.layers
             if isinstance(layers, ModuleList) and len(layers):
                 return layers
 
         # Text-only models.
         with suppress(AttributeError):
-            layers = model.model.layers  # ty: ignore[unresolved-attribute]
+            layers = model.model.layers
             if isinstance(layers, ModuleList) and len(layers):
                 return layers
 
         return get_decoder_layers(self.model)
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
-        layer = self.get_layers()[layer_index]
+        layer: Any = self.get_layers()[layer_index]
 
         modules = {}
 
@@ -802,62 +802,62 @@ class Model:
 
         # Standard self-attention out-projection (most models).
         with suppress(Exception):
-            try_add("attn.o_proj", layer.self_attn.o_proj)  # ty: ignore[unresolved-attribute]
+            try_add("attn.o_proj", layer.self_attn.o_proj)
 
         # Qwen3.5 MoE hybrid layers use GatedDeltaNet (linear attention) instead of
         # standard self-attention, so self_attn.o_proj doesn't exist on those layers.
         with suppress(Exception):
-            try_add("attn.o_proj", layer.linear_attn.out_proj)  # ty: ignore[unresolved-attribute]
+            try_add("attn.o_proj", layer.linear_attn.out_proj)
 
         # DeepSeek V4.
         with suppress(Exception):
-            try_add("attn.o_proj", layer.self_attn.o_b_proj)  # ty: ignore[unresolved-attribute]
+            try_add("attn.o_proj", layer.self_attn.o_b_proj)
 
         # Most dense models.
         with suppress(Exception):
-            try_add("mlp.down_proj", layer.mlp.down_proj)  # ty: ignore[unresolved-attribute]
+            try_add("mlp.down_proj", layer.mlp.down_proj)
 
         # Some MoE models (e.g. Qwen3).
         with suppress(Exception):
-            for expert in layer.mlp.experts:  # ty:ignore[not-iterable, unresolved-attribute]
-                try_add("mlp.down_proj", expert.down_proj)  # ty: ignore[unresolved-attribute]
+            for expert in layer.mlp.experts:
+                try_add("mlp.down_proj", expert.down_proj)
 
         # Shared experts of MoE models (e.g. DeepSeek V4 and GLM 5.3).
         with suppress(Exception):
-            try_add("mlp.down_proj", layer.mlp.shared_experts.down_proj)  # ty: ignore[unresolved-attribute]
+            try_add("mlp.down_proj", layer.mlp.shared_experts.down_proj)
 
         # Shared expert of MoE models (e.g. Qwen4-Exp).
         with suppress(Exception):
-            try_add("mlp.down_proj", layer.mlp.shared_expert.down_proj)  # ty: ignore[unresolved-attribute]
+            try_add("mlp.down_proj", layer.mlp.shared_expert.down_proj)
 
         # Phi-3.5-MoE (and possibly others).
         with suppress(Exception):
-            for expert in layer.block_sparse_moe.experts:  # ty:ignore[not-iterable, unresolved-attribute]
-                try_add("mlp.down_proj", expert.w2)  # ty: ignore[unresolved-attribute]
+            for expert in layer.block_sparse_moe.experts:
+                try_add("mlp.down_proj", expert.w2)
 
         # LFM dense operator blocks.
         with suppress(Exception):
-            try_add("attn.o_proj", layer.conv.out_proj)  # ty: ignore[unresolved-attribute]
+            try_add("attn.o_proj", layer.conv.out_proj)
 
         with suppress(Exception):
-            try_add("mlp.down_proj", layer.feed_forward.w2)  # ty: ignore[unresolved-attribute]
+            try_add("mlp.down_proj", layer.feed_forward.w2)
 
         # LFM transformer blocks.
         with suppress(Exception):
-            try_add("attn.o_proj", layer.self_attn.out_proj)  # ty: ignore[unresolved-attribute]
+            try_add("attn.o_proj", layer.self_attn.out_proj)
 
         with suppress(Exception):
-            for expert in layer.feed_forward.experts:  # ty:ignore[not-iterable, unresolved-attribute]
-                try_add("mlp.down_proj", expert.w2)  # ty: ignore[unresolved-attribute]
+            for expert in layer.feed_forward.experts:
+                try_add("mlp.down_proj", expert.w2)
 
         # Granite MoE Hybrid - attention layers with shared_mlp.
         with suppress(Exception):
-            try_add("mlp.down_proj", layer.shared_mlp.output_linear)  # ty: ignore[unresolved-attribute]
+            try_add("mlp.down_proj", layer.shared_mlp.output_linear)
 
         # Granite MoE Hybrid - MoE layers with experts.
         with suppress(Exception):
-            for expert in layer.moe.experts:  # ty:ignore[not-iterable, unresolved-attribute]
-                try_add("mlp.down_proj", expert.output_linear)  # ty: ignore[unresolved-attribute]
+            for expert in layer.moe.experts:
+                try_add("mlp.down_proj", expert.output_linear)
 
         return modules or get_layer_linear_modules(self.model, layer_index)
 
@@ -947,7 +947,7 @@ class Model:
             **kwargs,
             pad_token_id=self.tokenizer.pad_token_id,
             do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
-        )  # ty:ignore[call-non-callable]
+        )  # ty:ignore[not-callable]
 
         return inputs, outputs
 
@@ -1538,7 +1538,7 @@ class Model:
             **inputs,
             streamer=streamer,
             max_new_tokens=4096,
-        )  # ty:ignore[call-non-callable]
+        )  # ty:ignore[not-callable]
 
         # This cast is valid because str is the return type
         # when passing a sequence of token IDs.

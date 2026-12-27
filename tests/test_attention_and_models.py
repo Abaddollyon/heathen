@@ -17,6 +17,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoModelForMultimodalLM,
+    Mistral4Config,
     Mistral4ForCausalLM,
     PreTrainedConfig,
     PreTrainedModel,
@@ -174,7 +175,9 @@ class AttentionTests(unittest.TestCase):
             with (
                 self.subTest(packages=packages),
                 patch(
-                    "transformers.utils.import_utils.PACKAGE_DISTRIBUTION_MAPPING", {}
+                    "transformers.utils.import_utils.PACKAGE_DISTRIBUTION_MAPPING",
+                    {},
+                    create=True,
                 ),
                 patch(
                     "importlib.util.find_spec",
@@ -209,6 +212,7 @@ class AttentionTests(unittest.TestCase):
             patch(
                 "transformers.utils.import_utils.PACKAGE_DISTRIBUTION_MAPPING",
                 {"flash_attn": ["flash-attn-4"]},
+                create=True,
             ),
             patch(
                 "importlib.util.find_spec",
@@ -222,7 +226,11 @@ class AttentionTests(unittest.TestCase):
 
     def test_missing_package_distribution_mapping_falls_back_to_metadata(self) -> None:
         with (
-            patch("transformers.utils.import_utils.PACKAGE_DISTRIBUTION_MAPPING", None),
+            patch(
+                "transformers.utils.import_utils.PACKAGE_DISTRIBUTION_MAPPING",
+                None,
+                create=True,
+            ),
             patch(
                 "importlib.metadata.packages_distributions",
                 return_value={"flash_attn": ["flash_attn_4"]},
@@ -550,6 +558,7 @@ class ArchitectureTests(unittest.TestCase):
             with self.subTest(family=family), torch.device("cpu"):
                 config = AutoConfig.for_model(family, **(_TINY | kwargs))
                 if family == "mistral4":
+                    assert isinstance(config, Mistral4Config)
                     model = Mistral4ForCausalLM(config)
                 else:
                     model = AutoModelForCausalLM.from_config(config)
@@ -698,9 +707,10 @@ class ArchitectureTests(unittest.TestCase):
                 model.other = nn.ModuleList([nn.Linear(8, 8)])
                 layers = nn.ModuleList([nn.Module(), nn.Module()])
                 for layer in layers:
-                    layer.attention = nn.Module()
-                    layer.attention.finish = nn.Linear(8, 8)
-                    layer.attention.q_proj = nn.Linear(8, 8)
+                    attention = nn.Module()
+                    attention.finish = nn.Linear(8, 8)
+                    attention.q_proj = nn.Linear(8, 8)
+                    layer.attention = attention
                 parent: nn.Module = model
                 for name in path.split(".")[:-1]:
                     child = nn.Module()
@@ -720,13 +730,17 @@ class ArchitectureTests(unittest.TestCase):
         model.config.hidden_size = 8
         layer = nn.Module()
         model.layers = nn.ModuleList([layer])
-        layer.self_attn = nn.Module()
-        layer.self_attn.dense = nn.Linear(8, 8)
-        layer.attn = nn.Module()
-        layer.attn.o_proj = nn.Linear(8, 8)
-        layer.feed_forward = nn.Module()
-        layer.feed_forward.shared_expert = nn.Module()
-        layer.feed_forward.shared_expert.down_proj = nn.Linear(12, 8)
+        self_attn = nn.Module()
+        self_attn.dense = nn.Linear(8, 8)
+        layer.self_attn = self_attn
+        attn = nn.Module()
+        attn.o_proj = nn.Linear(8, 8)
+        layer.attn = attn
+        shared_expert = nn.Module()
+        shared_expert.down_proj = nn.Linear(12, 8)
+        feed_forward = nn.Module()
+        feed_forward.shared_expert = shared_expert
+        layer.feed_forward = feed_forward
         for name in ("mlp", "moe", "block_sparse_moe"):
             group = nn.Module()
             expert = nn.Module()

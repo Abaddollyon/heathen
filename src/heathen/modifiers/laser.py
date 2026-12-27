@@ -13,7 +13,7 @@ LoRA adapter without an approximation. The weights are patched reversibly instea
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, cast
@@ -141,7 +141,7 @@ class ReversibleWeightPatcher:
         return list(self._snapshots)
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Generator[None, None, None]:
         """Restore all parameters if the block raises, and raise its error again."""
         try:
             yield

@@ -36,11 +36,11 @@ def empty_cache():
     elif is_xpu_available():
         torch.xpu.empty_cache()
     elif is_mlu_available():
-        torch.mlu.empty_cache()  # ty:ignore[unresolved-attribute]
+        torch.mlu.empty_cache()  # ty:ignore[missing-attribute]
     elif is_sdaa_available():
-        torch.sdaa.empty_cache()  # ty:ignore[unresolved-attribute]
+        torch.sdaa.empty_cache()  # ty:ignore[missing-attribute]
     elif is_musa_available():
-        torch.musa.empty_cache()  # ty:ignore[unresolved-attribute]
+        torch.musa.empty_cache()  # ty:ignore[missing-attribute]
     elif torch.backends.mps.is_available():
         torch.mps.empty_cache()
 
@@ -274,40 +274,40 @@ def get_accelerator_info_dict() -> dict[str, Any]:
         }
 
     if is_mlu_available():
-        count = torch.mlu.device_count()  # ty:ignore[unresolved-attribute]
+        count = torch.mlu.device_count()  # ty:ignore[missing-attribute]
         return {
             "type": "MLU",
             "api_name": None,
             "api_version": None,
             "driver_version": None,
-            "devices": [{"name": torch.mlu.get_device_name(i)} for i in range(count)],  # ty:ignore[unresolved-attribute]
+            "devices": [{"name": torch.mlu.get_device_name(i)} for i in range(count)],  # ty:ignore[missing-attribute]
         }
 
     if is_sdaa_available():
-        count = torch.sdaa.device_count()  # ty:ignore[unresolved-attribute]
+        count = torch.sdaa.device_count()  # ty:ignore[missing-attribute]
         return {
             "type": "SDAA",
             "api_name": None,
             "api_version": None,
             "driver_version": None,
-            "devices": [{"name": torch.sdaa.get_device_name(i)} for i in range(count)],  # ty:ignore[unresolved-attribute]
+            "devices": [{"name": torch.sdaa.get_device_name(i)} for i in range(count)],  # ty:ignore[missing-attribute]
         }
 
     if is_musa_available():
-        count = torch.musa.device_count()  # ty:ignore[unresolved-attribute]
+        count = torch.musa.device_count()  # ty:ignore[missing-attribute]
         return {
             "type": "MUSA",
             "api_name": None,
             "api_version": None,
             "driver_version": None,
-            "devices": [{"name": torch.musa.get_device_name(i)} for i in range(count)],  # ty:ignore[unresolved-attribute]
+            "devices": [{"name": torch.musa.get_device_name(i)} for i in range(count)],  # ty:ignore[missing-attribute]
         }
 
     if is_npu_available():
         return {
             "type": "NPU",
             "api_name": "CANN Version",
-            "api_version": torch.version.cann,  # ty:ignore[unresolved-attribute]
+            "api_version": torch.version.cann,  # ty:ignore[missing-attribute]
             "driver_version": get_npu_driver_version(),
             "devices": [],  # Multi-NPU is less common.
         }
