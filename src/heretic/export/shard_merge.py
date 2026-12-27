@@ -459,7 +459,12 @@ def _write_edited_tensor(
                 assert planned_norms is not None
                 original_norms = planned_norms[start:end]
             scale = fixed_magnitude_scale(original_norms, row_norms(T), key, start)
-            T = T * scale.to(compute_dtype).unsqueeze(1)
+            scaled = T * scale.to(compute_dtype).unsqueeze(1)
+            T = torch.where(
+                (original_norms > 0).unsqueeze(1),
+                scaled,
+                torch.zeros_like(T),
+            )
 
         # Checked after the cast because the target dtype may have a smaller range.
         result = T.to(dtype)
@@ -517,6 +522,38 @@ def _write_shard(
                 )
 
 
+_PRIVATE_NAME_PATTERNS = (
+    "credential",
+    "secret",
+    "password",
+    "passwd",
+    "id_rsa",
+    "id_ed25519",
+    ".env",
+)
+_PRIVATE_EXACT_NAMES = frozenset(
+    {
+        "token",
+        "token.txt",
+        "token.json",
+        "hf_token",
+        "api_key",
+        "api_key.txt",
+        "netrc",
+    }
+)
+_PRIVATE_EXTRA_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".env")
+
+
+def _is_private_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower in _PRIVATE_EXACT_NAMES:
+        return True
+    if lower.endswith(_PRIVATE_SUFFIXES) or lower.endswith(_PRIVATE_EXTRA_SUFFIXES):
+        return True
+    return any(pattern in lower for pattern in _PRIVATE_NAME_PATTERNS)
+
+
 def _get_exclusion_reason(
     relative_path: Path,
     path: Path,
@@ -525,7 +562,7 @@ def _get_exclusion_reason(
     name = relative_path.name.lower()
     if any(
         part.startswith(".") or part == "__pycache__" for part in relative_path.parts
-    ) or name.endswith(_PRIVATE_SUFFIXES):
+    ) or _is_private_filename(name):
         return "private path"
     if name.startswith(("adapter_config.", "adapter_model.")):
         return "adapter file"
@@ -538,6 +575,8 @@ def _get_exclusion_reason(
     resolved_path = path.resolve()
     if not any(resolved_path.is_relative_to(root) for root in allowed_roots):
         return "links outside of the snapshot"
+    if path.is_symlink() and _is_private_filename(resolved_path.name):
+        return "links to private file"
     return None
 
 

@@ -52,6 +52,7 @@ import logging
 import math
 import random
 import re
+import tempfile
 import time
 import warnings
 from importlib.metadata import version
@@ -87,10 +88,17 @@ from .config import (
     QuantizationMethod,
 )
 from .evaluator import Evaluator
+from .export import export_dora_adapter, merge_safetensors_streaming
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
+from .modifiers.ara_math import ARANumericalError
 from .plugin import Context, is_builtin_plugin
-from .pruning import build_kl_gate, make_study_sampler, sort_pareto_trials
+from .pruning import (
+    build_kl_gate,
+    make_study_sampler,
+    resolve_kl_gate_target,
+    sort_pareto_trials,
+)
 from .reproduce import (
     check_environment,
     collect_reproducibles,
@@ -655,6 +663,13 @@ def run():
         )
         return
 
+    if not reproduction_mode and settings.prune_kl_max is not None:
+        if not math.isfinite(settings.prune_kl_max) or settings.prune_kl_max < 0:
+            raise ValueError(
+                f"prune_kl_max must be finite and >= 0, got {settings.prune_kl_max}"
+            )
+        resolve_kl_gate_target(settings, evaluator)
+
     print()
     print("Loading and initializing modifiers...")
     modifier_entries = load_and_init_modifiers(settings, model)
@@ -733,8 +748,15 @@ def run():
     def objective_wrapper(trial: Trial) -> tuple[float, ...]:
         try:
             return objective(trial)
+        except ARANumericalError as error:
+            print(f"[yellow]* Trial pruned due to numerical instability: {error}[/]")
+            trial.set_user_attr("prune_reason", "ara_numerical_error")
+            trial.set_user_attr("prune_error", str(error))
+            modifier.reset_model(Context(settings=settings, model=model))
+            raise TrialPruned(str(error)) from error
         except KeyboardInterrupt:
             # Stop the study gracefully on Ctrl+C.
+            trial.set_user_attr("prune_reason", "interrupted")
             trial.study.stop()
             raise TrialPruned()
 
@@ -787,14 +809,17 @@ def run():
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
             if not completed_trials:
-                pruned_trials = [
-                    t for t in study.trials if t.state == TrialState.PRUNED
+                policy_pruned_trials = [
+                    t
+                    for t in study.trials
+                    if t.state == TrialState.PRUNED
+                    and t.user_attrs.get("prune_reason") != "interrupted"
                 ]
-                if pruned_trials:
+                if policy_pruned_trials:
                     print()
                     print(
-                        f"[yellow]All {len(pruned_trials)} trial(s) were pruned before completing "
-                        "(e.g. by prune_kl_max). Adjust the threshold or run additional trials.[/]"
+                        f"[yellow]All {len(policy_pruned_trials)} trial(s) were pruned before completing "
+                        "(e.g. by prune_kl_max or numerical instability). Adjust the threshold or run additional trials.[/]"
                     )
                     return
                 raise KeyboardInterrupt
@@ -1071,24 +1096,68 @@ def run():
                             if strategy is None:
                                 continue
 
-                            if strategy == ExportStrategy.ADAPTER:
-                                print("Saving LoRA adapter...")
-                                model.model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
-                            else:
-                                print("Saving merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
-                                del merged_model
-                                empty_cache()
-                                model.tokenizer.save_pretrained(save_directory)
-                                if model.processor is not None:
-                                    model.processor.save_pretrained(save_directory)
+                            match strategy:
+                                case ExportStrategy.ADAPTER:
+                                    if model.get_active_row_scales():
+                                        print(
+                                            "Saving fixed-magnitude DoRA adapter to preserve ARA row scaling..."
+                                        )
+                                        export_dora_adapter(
+                                            model.get_edit_plan(algorithm=modifier_name),
+                                            Path(save_directory),
+                                        )
+                                    else:
+                                        print("Saving LoRA adapter...")
+                                        model.model.save_pretrained(
+                                            save_directory,
+                                            max_shard_size=settings.max_shard_size,
+                                        )
+                                case ExportStrategy.DORA_ADAPTER:
+                                    print("Saving fixed-magnitude DoRA adapter...")
+                                    export_dora_adapter(
+                                        model.get_edit_plan(algorithm=modifier_name),
+                                        Path(save_directory),
+                                    )
+                                case ExportStrategy.STREAMING_MERGE:
+                                    snapshot_path = Path(settings.model)
+                                    if not snapshot_path.is_dir():
+                                        raise ValueError(
+                                            "streaming_merge requires settings.model to be a local safetensors snapshot directory."
+                                        )
+                                    print("Saving merged model via streaming shard merge...")
+                                    merge_safetensors_streaming(
+                                        snapshot_path,
+                                        model.get_edit_plan(algorithm=modifier_name),
+                                        Path(save_directory),
+                                        max_shard_size=settings.max_shard_size,
+                                        rebased=(
+                                            settings.quantization
+                                            == QuantizationMethod.BNB_4BIT
+                                        ),
+                                    )
+                                case ExportStrategy.MERGE:
+                                    print("Saving merged model...")
+                                    try:
+                                        merged_model = model.get_merged_model()
+                                        merged_model.save_pretrained(
+                                            save_directory,
+                                            max_shard_size=settings.max_shard_size,
+                                        )
+                                        del merged_model
+                                        empty_cache()
+                                        model.tokenizer.save_pretrained(save_directory)
+                                        if model.processor is not None:
+                                            model.processor.save_pretrained(
+                                                save_directory
+                                            )
+                                    finally:
+                                        if model.needs_reload:
+                                            reset_trial_model()
+                                case _:
+                                    raise ValueError(
+                                        f"Export strategy {strategy.value!r} is not supported by the interactive save menu; "
+                                        "use the heretic.export Python API directly."
+                                    )
 
                             print(f"Model saved to [bold]{save_directory}[/].")
 
@@ -1116,9 +1185,6 @@ def run():
                                         print(
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
-
-                            if strategy != ExportStrategy.ADAPTER:
-                                reset_trial_model()
 
                         case "upload":
                             # We don't use huggingface_hub.login() because that stores the token on disk,
@@ -1239,35 +1305,90 @@ def run():
                             else:
                                 reproducibility_information = "none"
 
-                            if strategy == ExportStrategy.ADAPTER:
-                                print("Uploading LoRA adapter...")
-                                model.model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
-                                    private=private,
-                                    max_shard_size=settings.max_shard_size,
-                                    token=token,
-                                )
-                            else:
-                                print("Uploading merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
-                                    private=private,
-                                    max_shard_size=settings.max_shard_size,
-                                    token=token,
-                                )
-                                del merged_model
-                                empty_cache()
-                                model.tokenizer.push_to_hub(
-                                    repo_id,
-                                    private=private,
-                                    token=token,
-                                )
-                                if model.processor is not None:
-                                    model.processor.push_to_hub(
+                            match strategy:
+                                case ExportStrategy.ADAPTER:
+                                    if model.get_active_row_scales():
+                                        print(
+                                            "Uploading fixed-magnitude DoRA adapter to preserve ARA row scaling..."
+                                        )
+                                        api = HfApi()
+                                        api.create_repo(
+                                            repo_id,
+                                            private=private,
+                                            exist_ok=True,
+                                            token=token,
+                                        )
+                                        with tempfile.TemporaryDirectory() as tmpdir:
+                                            export_dir = Path(tmpdir) / "dora"
+                                            export_dora_adapter(
+                                                model.get_edit_plan(
+                                                    algorithm=modifier_name
+                                                ),
+                                                export_dir,
+                                            )
+                                            api.upload_folder(
+                                                folder_path=str(export_dir),
+                                                repo_id=repo_id,
+                                                token=token,
+                                            )
+                                    else:
+                                        print("Uploading LoRA adapter...")
+                                        model.model.push_to_hub(
+                                            repo_id,  # ty: ignore[invalid-argument-type]
+                                            private=private,
+                                            max_shard_size=settings.max_shard_size,
+                                            token=token,
+                                        )
+                                case ExportStrategy.DORA_ADAPTER:
+                                    print("Uploading fixed-magnitude DoRA adapter...")
+                                    api = HfApi()
+                                    api.create_repo(
                                         repo_id,
                                         private=private,
+                                        exist_ok=True,
                                         token=token,
+                                    )
+                                    with tempfile.TemporaryDirectory() as tmpdir:
+                                        export_dir = Path(tmpdir) / "dora"
+                                        export_dora_adapter(
+                                            model.get_edit_plan(algorithm=modifier_name),
+                                            export_dir,
+                                        )
+                                        api.upload_folder(
+                                            folder_path=str(export_dir),
+                                            repo_id=repo_id,
+                                            token=token,
+                                        )
+                                case ExportStrategy.MERGE:
+                                    print("Uploading merged model...")
+                                    try:
+                                        merged_model = model.get_merged_model()
+                                        merged_model.push_to_hub(
+                                            repo_id,  # ty: ignore[invalid-argument-type]
+                                            private=private,
+                                            max_shard_size=settings.max_shard_size,
+                                            token=token,
+                                        )
+                                        del merged_model
+                                        empty_cache()
+                                        model.tokenizer.push_to_hub(
+                                            repo_id,
+                                            private=private,
+                                            token=token,
+                                        )
+                                        if model.processor is not None:
+                                            model.processor.push_to_hub(
+                                                repo_id,
+                                                private=private,
+                                                token=token,
+                                            )
+                                    finally:
+                                        if model.needs_reload:
+                                            reset_trial_model()
+                                case _:
+                                    raise ValueError(
+                                        f"Upload strategy {strategy.value!r} is not supported; "
+                                        "use save locally or the heretic.export Python API."
                                     )
 
                             if is_hf_path(settings.model):
@@ -1403,7 +1524,7 @@ def run():
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
 
-                            if strategy != ExportStrategy.ADAPTER:
+                            if model.needs_reload:
                                 reset_trial_model()
 
                         case "chat":
@@ -1550,6 +1671,8 @@ def run():
                         print(f"[red]Error:\n{formatted}[/]")
                     else:
                         print(f"[red]Error: {formatted}[/]")
+                    if settings.model_action is not None:
+                        raise
 
 
 def main():

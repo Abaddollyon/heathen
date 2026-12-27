@@ -142,9 +142,10 @@ def make_study_sampler(settings: Settings, completed_trials: int = 0) -> BaseSam
         )
 
     effective_seed = derive_resume_seed(base_seed, completed)
-    remaining_startup = max(0, settings.n_startup_trials - completed)
+    # Optuna's TPESampler already counts existing (COMPLETE, PRUNED) trials against
+    # n_startup_trials; pass the configured total directly so resume does not double-subtract.
     return TPESampler(
-        n_startup_trials=remaining_startup,
+        n_startup_trials=settings.n_startup_trials,
         n_ei_candidates=128,
         multivariate=True,
         seed=effective_seed,

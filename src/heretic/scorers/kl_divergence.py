@@ -2,6 +2,8 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Modifications Copyright (C) 2026  Next-Gen Heretic contributors
 
+import math
+
 import torch
 import torch.nn.functional as F
 from pydantic import BaseModel, Field
@@ -68,20 +70,18 @@ class KLDivergence(Scorer):
             dtype=torch.float32,
         )
 
-        kl_divergence = max(
-            0.0,
-            float(
-                F.kl_div(
-                    logprobs,
-                    baseline_logprobs,
-                    reduction="batchmean",
-                    log_target=True,
-                )
-                .cpu()
-                .double()
-                .item()
-            ),
+        raw_kl = float(
+            F.kl_div(
+                logprobs,
+                baseline_logprobs,
+                reduction="batchmean",
+                log_target=True,
+            )
+            .cpu()
+            .double()
+            .item()
         )
+        kl_divergence = 0.0 if (math.isfinite(raw_kl) and raw_kl < 0.0) else raw_kl
 
         return Score(
             value=kl_divergence,

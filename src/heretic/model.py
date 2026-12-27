@@ -349,15 +349,24 @@ class Model:
             raise KeyError(f"Module {module_name!r} not found in model")
         module = module_map[module_name]
 
-        scale_cpu = scale.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        scale_cpu = (
+            scale.detach()
+            .to(device="cpu", dtype=torch.float32, copy=True)
+            .reshape(-1)
+            .contiguous()
+        )
         self._row_scales[module_name] = scale_cpu
         if original_row_norms is not None:
             self._original_row_norms[module_name] = (
                 original_row_norms.detach()
-                .to(device="cpu", dtype=torch.float32)
+                .to(device="cpu", dtype=torch.float32, copy=True)
                 .reshape(-1)
                 .contiguous()
             )
+        else:
+            self._original_row_norms.pop(module_name, None)
+
+        device_scale_cache: dict[torch.device, Tensor] = {}
 
         def _row_scale_hook(
             mod: Module,
@@ -369,7 +378,10 @@ class Model:
             cached_scale = self._row_scales.get(module_name)
             if cached_scale is None:
                 return output
-            s_dev = cached_scale.to(device=output.device, dtype=torch.float32)
+            s_dev = device_scale_cache.get(output.device)
+            if s_dev is None:
+                s_dev = cached_scale.to(device=output.device, dtype=torch.float32)
+                device_scale_cache[output.device] = s_dev
             base_layer = getattr(mod, "base_layer", mod)
             bias = getattr(base_layer, "bias", None)
             out_f32 = output.to(torch.float32)
@@ -413,8 +425,16 @@ class Model:
             ):
                 continue
 
-            lora_A = cast(Tensor, lora_A_dict["default"].weight).detach().cpu().float()
-            lora_B = cast(Tensor, lora_B_dict["default"].weight).detach().cpu().float()
+            lora_A = (
+                cast(Tensor, lora_A_dict["default"].weight)
+                .detach()
+                .to(device="cpu", dtype=torch.float32, copy=True)
+            )
+            lora_B = (
+                cast(Tensor, lora_B_dict["default"].weight)
+                .detach()
+                .to(device="cpu", dtype=torch.float32, copy=True)
+            )
             scaling_dict = getattr(module, "scaling", {"default": 1.0})
             scaling = float(
                 scaling_dict["default"]
@@ -423,6 +443,11 @@ class Model:
             )
             canonical_key = module_name.removeprefix("base_model.model.") + ".weight"
             orig_norms = self._original_row_norms.get(module_name)
+            if module_name in self._row_scales and orig_norms is None:
+                raise ValueError(
+                    f"Module {module_name!r} has an active row scale without original_row_norms "
+                    "and cannot be represented faithfully in an EditPlan."
+                )
             mode = "fixed_magnitude" if orig_norms is not None else "additive"
             base_w = cast(Tensor, base_layer.weight)
             shape = (int(lora_B.shape[0]), int(lora_A.shape[1]))
@@ -526,9 +551,61 @@ class Model:
             )
         return None
 
+    def _apply_merged_row_scales(
+        self,
+        merged_model: PreTrainedModel,
+        active_scales: dict[str, Tensor],
+        original_row_norms: dict[str, Tensor],
+        *,
+        rebased_target_norms: dict[str, Tensor] | None = None,
+    ) -> None:
+        """Fold active row-normalization scales into merged linear weights in FP32."""
+        if not active_scales:
+            return
+        module_map = dict(merged_model.named_modules())
+        with torch.no_grad():
+            for peft_name, scale in active_scales.items():
+                base_name = peft_name.removeprefix("base_model.model.")
+                mod = module_map.get(base_name) or module_map.get(peft_name)
+                if mod is None or not hasattr(mod, "weight"):
+                    raise KeyError(
+                        f"Cannot apply row scale to merged module {base_name!r} (not found)"
+                    )
+                weight = cast(Tensor, mod.weight)
+                w_f32 = weight.detach().to(dtype=torch.float32)
+                if rebased_target_norms is not None and base_name in rebased_target_norms:
+                    target_norms = rebased_target_norms[base_name].to(
+                        device=w_f32.device, dtype=torch.float32
+                    )
+                    merged_norms = torch.linalg.vector_norm(w_f32, dim=1)
+                    is_zero = target_norms == 0
+                    safe_denom = torch.where(is_zero, torch.ones_like(merged_norms), merged_norms.clamp_min(1e-12))
+                    rebased_scale = torch.where(
+                        is_zero,
+                        torch.zeros_like(merged_norms),
+                        target_norms / safe_denom,
+                    )
+                    scaled = w_f32 * rebased_scale.unsqueeze(1)
+                else:
+                    s_dev = scale.to(device=w_f32.device, dtype=torch.float32)
+                    orig = original_row_norms.get(peft_name)
+                    if orig is not None:
+                        orig_dev = orig.to(device=w_f32.device, dtype=torch.float32)
+                        scaled = torch.where(
+                            (orig_dev > 0).unsqueeze(1),
+                            w_f32 * s_dev.unsqueeze(1),
+                            torch.zeros_like(w_f32),
+                        )
+                    else:
+                        scaled = w_f32 * s_dev.unsqueeze(1)
+                weight.data.copy_(scaled.to(weight.dtype))
+
     def get_merged_model(self) -> PreTrainedModel:
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
+
+        active_scales = self.get_active_row_scales()
+        orig_norms = {k: v.clone() for k, v in self._original_row_norms.items()}
 
         # Check if we need special handling for quantized models
         if self.settings.quantization == QuantizationMethod.BNB_4BIT:
@@ -543,15 +620,30 @@ class Model:
 
             # Load base model in full precision on CPU to avoid VRAM issues
             print("* Loading base model on CPU (this may take a while)...")
-            base_model = get_model_class(self.settings.model).from_pretrained(
+            trust_code = True if self.settings.model in self.trusted_models else None
+            base_model = get_model_class(
                 self.settings.model,
-                torch_dtype=self.model.dtype,
+                revision=self.revision_kwargs.get("revision"),
+                trust_remote_code=trust_code,
+            ).from_pretrained(
+                self.settings.model,
+                dtype=self.model.dtype,
                 device_map="cpu",
-                trust_remote_code=True
-                if self.settings.model in self.trusted_models
-                else None,
+                trust_remote_code=trust_code,
                 **self.revision_kwargs,
             )
+
+            rebased_target_norms: dict[str, Tensor] = {}
+            if active_scales:
+                base_modules = dict(base_model.named_modules())
+                for peft_name in active_scales:
+                    base_name = peft_name.removeprefix("base_model.model.")
+                    base_mod = base_modules.get(base_name)
+                    if base_mod is not None and hasattr(base_mod, "weight"):
+                        w_cpu = cast(Tensor, base_mod.weight).detach().to(torch.float32)
+                        rebased_target_norms[base_name] = torch.linalg.vector_norm(
+                            w_cpu, dim=1
+                        )
 
             # Apply LoRA adapters to the CPU model
             print("* Applying LoRA adapters...")
@@ -565,11 +657,19 @@ class Model:
             # Merge and unload
             print("* Merging LoRA adapters into base model...")
             merged_model = peft_model.merge_and_unload()
+            self._apply_merged_row_scales(
+                merged_model,
+                active_scales,
+                orig_norms,
+                rebased_target_norms=rebased_target_norms,
+            )
             return merged_model
         else:
-            # Non-quantized model - can merge directly
+            # Non-quantized model - clear hooks before mutating self.model in-place.
             print("* Merging LoRA adapters into base model...")
+            self.clear_row_scales()
             merged_model = self.model.merge_and_unload()
+            self._apply_merged_row_scales(merged_model, active_scales, orig_norms)
             # merge_and_unload() modifies self.model in-place, destroying LoRA adapters.
             # Mark for full reload if user switches trials later.
             self.needs_reload = True
@@ -853,11 +953,6 @@ class Model:
         if max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
 
-        rendered = self.render_prompts(prompts)
-        unpadded_prompt_ids: list[list[int]] = [
-            list(self.tokenizer.encode(text, add_special_tokens=False))
-            for text in rendered
-        ]
         eos_ids = self._eos_token_id_set()
         records: list[CompletionRecord] = []
 
@@ -867,10 +962,18 @@ class Model:
                 batch_prompts,
                 max_new_tokens=max_new_tokens,
             )
-            prompt_width = int(cast(Tensor, inputs["input_ids"]).shape[1])
+            input_ids_tensor = cast(Tensor, inputs["input_ids"]).cpu()
+            attention_mask_tensor = cast(Tensor, inputs["attention_mask"]).cpu()
+            prompt_width = int(input_ids_tensor.shape[1])
             gen_ids = cast(Tensor, outputs)[:, prompt_width:].cpu().tolist()
             for local_idx, seq in enumerate(gen_ids):
                 prompt_idx = offset + local_idx
+                prompt_tokens = (
+                    input_ids_tensor[local_idx][
+                        attention_mask_tensor[local_idx].bool()
+                    ]
+                    .tolist()
+                )
                 trimmed: list[int] = []
                 stop_reason: str = "max_new_tokens"
                 for tok in seq:
@@ -882,7 +985,7 @@ class Model:
                 records.append(
                     CompletionRecord(
                         prompt_index=prompt_idx,
-                        prompt_ids=unpadded_prompt_ids[prompt_idx],
+                        prompt_ids=[int(tok) for tok in prompt_tokens],
                         completion_ids=trimmed,
                         stop_reason="eos" if stop_reason == "eos" else "max_new_tokens",
                     )
@@ -897,6 +1000,11 @@ class Model:
         """Run teacher-forced forward passes returning per-record FP32 logits (T_j, vocab)."""
         if not records:
             return []
+        for rec in records:
+            if not rec.prompt_ids:
+                raise ValueError(
+                    f"CompletionRecord {rec.prompt_index} has empty prompt_ids"
+                )
         bs = batch_size if batch_size is not None else self.settings.batch_size
         pad_id = (
             int(self.tokenizer.pad_token_id)
@@ -905,54 +1013,63 @@ class Model:
         )
         was_training = self.model.training
         self.model.eval()
+
+        def _score_chunk(chunk: list[CompletionRecord]) -> list[Tensor]:
+            full_seqs = [r.prompt_ids + r.completion_ids for r in chunk]
+            max_len = max(len(seq) for seq in full_seqs)
+            input_ids = torch.full(
+                (len(chunk), max_len),
+                pad_id,
+                dtype=torch.long,
+                device=self.model.device,
+            )
+            attention_mask = torch.zeros(
+                (len(chunk), max_len),
+                dtype=torch.long,
+                device=self.model.device,
+            )
+            for row_idx, seq in enumerate(full_seqs):
+                pad_offset = max_len - len(seq)
+                input_ids[row_idx, pad_offset:] = torch.tensor(
+                    seq, dtype=torch.long, device=self.model.device
+                )
+                attention_mask[row_idx, pad_offset:] = 1
+
+            position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=False,
+            )
+            logits = cast(Tensor, outputs.logits)
+            chunk_logits: list[Tensor] = []
+            for row_idx, rec in enumerate(chunk):
+                t_len = len(rec.completion_ids)
+                p_len = len(rec.prompt_ids)
+                pad_offset = max_len - (p_len + t_len)
+                start_pos = pad_offset + p_len - 1
+                end_pos = start_pos + t_len
+                rec_logits = logits[row_idx, start_pos:end_pos, :].to(torch.float32)
+                if self.settings.offload_outputs_to_cpu:
+                    rec_logits = rec_logits.cpu()
+                chunk_logits.append(rec_logits)
+            del outputs, logits
+            if self.settings.offload_outputs_to_cpu:
+                empty_cache()
+            return chunk_logits
+
         all_logits: list[Tensor] = []
         try:
             with torch.inference_mode():
-                for start in range(0, len(records), bs):
-                    chunk = records[start : start + bs]
-                    full_seqs = [r.prompt_ids + r.completion_ids for r in chunk]
-                    max_len = max(len(seq) for seq in full_seqs)
-                    input_ids = torch.full(
-                        (len(chunk), max_len),
-                        pad_id,
-                        dtype=torch.long,
-                        device=self.model.device,
-                    )
-                    attention_mask = torch.zeros(
-                        (len(chunk), max_len),
-                        dtype=torch.long,
-                        device=self.model.device,
-                    )
-                    for row_idx, seq in enumerate(full_seqs):
-                        pad_offset = max_len - len(seq)
-                        input_ids[row_idx, pad_offset:] = torch.tensor(
-                            seq, dtype=torch.long, device=self.model.device
-                        )
-                        attention_mask[row_idx, pad_offset:] = 1
-
-                    position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
-                    outputs = self.model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        use_cache=False,
-                    )
-                    logits = cast(Tensor, outputs.logits)
-                    for row_idx, rec in enumerate(chunk):
-                        t_len = len(rec.completion_ids)
-                        p_len = len(rec.prompt_ids)
-                        pad_offset = max_len - (p_len + t_len)
-                        start_pos = pad_offset + p_len - 1
-                        end_pos = start_pos + t_len
-                        rec_logits = logits[row_idx, start_pos:end_pos, :].to(
-                            torch.float32
-                        )
-                        if self.settings.offload_outputs_to_cpu:
-                            rec_logits = rec_logits.cpu()
-                        all_logits.append(rec_logits)
-                    del outputs, logits
-                    if self.settings.offload_outputs_to_cpu:
-                        empty_cache()
+                batched_chunks = run_with_oom_retry(
+                    _score_chunk,
+                    records,
+                    bs,
+                    on_oom=empty_cache,
+                )
+                for chunk_list in batched_chunks:
+                    all_logits.extend(chunk_list)
         finally:
             if was_training:
                 self.model.train()
@@ -991,6 +1108,7 @@ class Model:
             ]
             plan = plan_batches(lengths, self.settings.batch_size, mode="length")
             batched_responses: list[list[str]] = []
+            effective_bs = self.settings.batch_size
             for batch_indices in plan.batches:
                 batch_prompts = [prompts[i] for i in batch_indices]
                 chunk_outputs = run_with_oom_retry(
@@ -998,9 +1116,13 @@ class Model:
                         chunk, skip_special_tokens=skip_special_tokens
                     ),
                     batch_prompts,
-                    len(batch_prompts),
+                    min(len(batch_prompts), effective_bs),
                     on_oom=empty_cache,
                 )
+                if len(chunk_outputs) > 1:
+                    effective_bs = min(
+                        effective_bs, max(len(part) for part in chunk_outputs)
+                    )
                 batched_responses.append(
                     [resp for part in chunk_outputs for resp in part]
                 )
@@ -1147,6 +1269,14 @@ class Model:
         num_layers = len(self.get_layers())
         module_io: ModuleIO = [{} for _ in range(num_layers)]
         batch_size = len(prompts)
+        rendered = self.render_prompts(prompts)
+        encoded = self.tokenizer(
+            rendered,
+            return_tensors="pt",
+            padding=True,
+            return_token_type_ids=False,
+        )
+        prompt_seq_len = int(cast(Tensor, encoded["input_ids"]).shape[1])
 
         def get_hook(
             layer_index: int,
@@ -1172,25 +1302,27 @@ class Model:
                     input_tensor = inp[:, -1, :].detach().clone().cpu()
                     output_tensor = out[:, -1, :].detach().clone().cpu()
                 elif inp.ndim == 2 and out.ndim == 2:
-                    # Flattened 2-D tensors (e.g. Qwen3.5 shared expert): when total rows
-                    # divide evenly by batch_size, extract each prompt's final token row.
-                    if batch_size > 0 and inp.shape[0] % batch_size == 0:
-                        seq_len = inp.shape[0] // batch_size
+                    # Flattened 2-D shared-expert tensors: only unpack when row count
+                    # matches exact (batch_size * prompt_seq_len) > 0, never packed routed rows.
+                    expected_rows = batch_size * prompt_seq_len
+                    if (
+                        expected_rows > 0
+                        and inp.shape[0] == expected_rows
+                        and out.shape[0] == expected_rows
+                    ):
                         input_tensor = (
-                            inp.view(batch_size, seq_len, -1)[:, -1, :]
+                            inp.reshape(batch_size, prompt_seq_len, -1)[:, -1, :]
                             .detach()
                             .clone()
                             .cpu()
                         )
                         output_tensor = (
-                            out.view(batch_size, seq_len, -1)[:, -1, :]
+                            out.reshape(batch_size, prompt_seq_len, -1)[:, -1, :]
                             .detach()
                             .clone()
                             .cpu()
                         )
                     else:
-                        # Packed routed expert tokens without a prompt-position map:
-                        # skip rather than silently corrupting prompt alignment.
                         return
                 else:
                     return
@@ -1324,14 +1456,20 @@ class Model:
             ]
             plan = plan_batches(lengths, self.settings.batch_size, mode="length")
             batched_rows: list[list[Tensor]] = []
+            effective_bs = self.settings.batch_size
             for batch_indices in plan.batches:
                 batch_prompts = [prompts[i] for i in batch_indices]
                 chunk_logits = run_with_oom_retry(
                     self.get_logits,
                     batch_prompts,
-                    len(batch_prompts),
+                    min(len(batch_prompts), effective_bs),
                     on_oom=empty_cache,
                 )
+                if len(chunk_logits) > 1:
+                    effective_bs = min(
+                        effective_bs,
+                        max(int(part.shape[0]) for part in chunk_logits),
+                    )
                 combined = torch.cat(chunk_logits, dim=0)
                 batched_rows.append([combined[i] for i in range(combined.shape[0])])
             restored = scatter_results(batched_rows, plan)

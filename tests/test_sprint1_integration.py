@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,14 +13,17 @@ from typing import Any, cast
 
 import optuna
 import torch
+from optuna.samplers import TPESampler
 from optuna.study import StudyDirection
 from optuna.trial import TrialState
 from peft import LoraConfig, PeftModel, get_peft_model
+from safetensors.torch import load_file, save_file
 from torch import Tensor
 from torch.nn import Module, ModuleList
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from heretic.config import ScorerConfig, Settings
+from heretic.config import QuantizationMethod, ScorerConfig, Settings
+from heretic.contracts import CompletionRecord, EditPlan, TargetEdit
 from heretic.evaluator import Evaluator, ScorerEntry
 from heretic.export import (
     export_dora_adapter,
@@ -33,6 +37,9 @@ from heretic.modifiers.ara import Parameters as ARAParameters
 from heretic.modifiers.ara import Settings as ARASettings
 from heretic.pruning import build_kl_gate, make_study_sampler, sort_pareto_trials
 from heretic.scorer import Score, Scorer
+from heretic.scorers.kl_divergence import KLDivergence
+from heretic.scorers.sequence_kl import SequenceKLDivergence
+from heretic.utils import Prompt
 
 
 class _TinyLlamaModelAdapter:
@@ -42,6 +49,7 @@ class _TinyLlamaModelAdapter:
         self.settings = Settings.model_construct(
             model=str(snapshot_dir),
             model_commit=None,
+            quantization=QuantizationMethod.NONE,
             seed=7,
             batch_size=2,
             max_response_length=8,
@@ -57,6 +65,8 @@ class _TinyLlamaModelAdapter:
         self._row_scales: dict[str, Tensor] = {}
         self._original_row_norms: dict[str, Tensor] = {}
         self._row_scale_handles: dict[str, Any] = {}
+        self.trusted_models: set[str] = set()
+        self.revision_kwargs: dict[str, Any] = {}
 
     def get_layers(self) -> ModuleList:
         inner = (
@@ -112,6 +122,15 @@ class _TinyLlamaModelAdapter:
 
     def get_edit_plan(self, algorithm: str = "ara"):
         return Model.get_edit_plan(cast(Model, self), algorithm=algorithm)
+
+    def get_active_row_scales(self) -> dict[str, Tensor]:
+        return Model.get_active_row_scales(cast(Model, self))
+
+    def _apply_merged_row_scales(self, *args: Any, **kwargs: Any) -> None:
+        Model._apply_merged_row_scales(cast(Model, self), *args, **kwargs)
+
+    def get_merged_model(self):
+        return Model.get_merged_model(cast(Model, self))
 
     def reset_model(self) -> bool:
         self.clear_row_scales()
@@ -286,12 +305,168 @@ class Sprint1ComposedIntegrationTests(unittest.TestCase):
             self.assertEqual(parsed.tensor_names, ["direction.1"])
             self.assertTrue(torch.allclose(parsed.directions[0], directions[1]))
 
-            # Reset restores exact stock logits and clears all managed row-scale hooks.
+            # Reset restores exact stock logits and clears all managed row-scale hooks,
+            # while previously captured EditPlan tensors remain isolated (no aliasing).
+            saved_b_norm = sum(t.lora_B.abs().sum().item() for t in edit_plan.targets)
+            self.assertGreater(saved_b_norm, 0.0)
             adapter.reset_model()
+            self.assertEqual(
+                sum(t.lora_B.abs().sum().item() for t in edit_plan.targets),
+                saved_b_norm,
+            )
             self.assertEqual(len(adapter._row_scales), 0)
             with torch.no_grad():
                 reset_logits = adapter.model(input_ids=input_ids).logits
             self.assertEqual((reset_logits - stock_logits).abs().max().item(), 0.0)
+
+            # Re-apply ARA and verify Model.get_merged_model() also preserves row scales.
+            ara.modify_model(cast(Any, ctx), params)
+            merged_in_mem = adapter.get_merged_model()
+            self.assertEqual(len(adapter._row_scales), 0)
+            with torch.no_grad():
+                in_mem_merged_logits = merged_in_mem(input_ids=input_ids).logits
+            self.assertLess(
+                (in_mem_merged_logits - live_logits).abs().max().item(),
+                1e-5,
+            )
+
+    def test_nan_kl_is_not_clamped_to_zero_and_triggers_gate(self) -> None:
+        settings = Settings.model_construct(
+            model="dummy",
+            prune_kl_max=0.5,
+            prune_kl_instance=None,
+        )
+        kl = KLDivergence(
+            heretic_settings=settings,
+            settings=KLDivergence.validate_settings({}),
+        )
+        kl.prompts = [Prompt(system="s", user="u")]
+        kl._baseline_logprobs = torch.log_softmax(torch.tensor([[1.0, 2.0, 0.5]]), dim=-1)
+
+        nan_ctx = type(
+            "NanCtx",
+            (),
+            {"get_logits": lambda self, _p: torch.tensor([[float("nan"), 1.0, 0.5]])},
+        )()
+        kl_score = kl.get_score(cast(Any, nan_ctx))
+        self.assertTrue(math.isnan(kl_score.value))
+
+        # SequenceKLDivergence also preserves NaN rather than clamping to 0.0.
+        seq_kl = SequenceKLDivergence(
+            heretic_settings=settings,
+            settings=SequenceKLDivergence.validate_settings({}),
+        )
+        seq_kl._records = [
+            CompletionRecord(
+                prompt_index=0,
+                prompt_ids=[1, 2],
+                completion_ids=[3, 4],
+                stop_reason="eos",
+            )
+        ]
+        seq_kl._total_tokens = 2
+        seq_kl._vocab_size = 5
+        seq_kl._is_truncated = False
+        seq_kl._baseline_full_logprobs = [
+            torch.log_softmax(torch.zeros((2, 5), dtype=torch.float32), dim=-1)
+        ]
+        seq_ctx = type(
+            "SeqNanCtx",
+            (),
+            {
+                "get_model": lambda self: type(
+                    "M",
+                    (),
+                    {
+                        "score_completions_teacher_forced": lambda self, _r, batch_size=None: [
+                            torch.full((2, 5), float("nan"))
+                        ]
+                    },
+                )()
+            },
+        )()
+        seq_score = seq_kl.get_score(cast(Any, seq_ctx))
+        self.assertTrue(math.isnan(seq_score.value))
+
+        # Gate prunes NaN KL with prune_reason="nonfinite_kl".
+        evaluator = Evaluator.__new__(Evaluator)
+        evaluator.settings = settings
+        evaluator._scorer_entries = [
+            ScorerEntry(
+                scorer=kl,
+                name=kl.score_name,
+                config=ScorerConfig(plugin="dummy.KL", optimization="minimize"),
+            )
+        ]
+        study = optuna.create_study(direction="minimize")
+        trial = study.ask()
+        gate = build_kl_gate(settings, evaluator, trial)
+        assert gate is not None
+        with self.assertRaises(optuna.TrialPruned):
+            gate(kl.score_name, kl_score)
+        self.assertEqual(trial.user_attrs["prune_reason"], "nonfinite_kl")
+
+    def test_resume_tpe_does_not_double_subtract_startup_trials(self) -> None:
+        settings = Settings.model_construct(
+            model="dummy",
+            seed=9,
+            n_startup_trials=10,
+            startup_sampler="random",
+        )
+        sampler = make_study_sampler(settings, completed_trials=5)
+        self.assertIsInstance(sampler, TPESampler)
+        self.assertEqual(cast(TPESampler, sampler)._n_startup_trials, 10)
+
+    def test_shard_merge_private_file_filter_and_rebased_zero_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap = root / "snap"
+            out = root / "out"
+            snap.mkdir()
+            W = torch.tensor(
+                [[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+                dtype=torch.float32,
+            )
+            save_file({"model.layers.0.self_attn.o_proj.weight": W}, snap / "model.safetensors")
+            (snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (snap / "credentials.json").write_text("secret", encoding="utf-8")
+            (snap / "token.txt").write_text("hf_secret", encoding="utf-8")
+
+            plan = EditPlan(
+                version="1",
+                base_model=str(snap),
+                base_revision=None,
+                algorithm="ara",
+                targets=[
+                    TargetEdit(
+                        base_weight_key="model.layers.0.self_attn.o_proj.weight",
+                        module_name="base_model.model.model.layers.0.self_attn.o_proj",
+                        shape=(3, 3),
+                        lora_A=torch.ones((1, 3), dtype=torch.float32),
+                        lora_B=torch.ones((3, 1), dtype=torch.float32) * 0.5,
+                        scaling=1.0,
+                        mode="fixed_magnitude",
+                        original_row_norms=None,
+                        active=True,
+                    )
+                ],
+            )
+            manifest = merge_safetensors_streaming(snap, plan, out, rebased=True)
+            self.assertIn("tokenizer.json", manifest.copied_assets)
+            self.assertIn("credentials.json", manifest.excluded_assets)
+            self.assertIn("token.txt", manifest.excluded_assets)
+            self.assertFalse((out / "credentials.json").exists())
+            self.assertFalse((out / "token.txt").exists())
+
+            merged = load_file(out / "model.safetensors")["model.layers.0.self_attn.o_proj.weight"]
+            # Row 1 was zero in the destination base and must remain strictly zero.
+            self.assertTrue(torch.equal(merged[1], torch.zeros(3)))
+            # Non-zero rows preserve their destination norms.
+            self.assertAlmostEqual(
+                torch.linalg.vector_norm(merged[0]).item(),
+                torch.linalg.vector_norm(W[0]).item(),
+                places=5,
+            )
 
     def test_pruning_gate_cost_tier_and_sobol_sampler_integration(self) -> None:
         settings = Settings.model_construct(

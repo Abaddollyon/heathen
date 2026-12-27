@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -277,7 +278,8 @@ class SequenceKLDivergence(Scorer):
                 ).sum(dim=-1)
                 total_kl += float(per_token_kl.cpu().double().sum().item())
 
-        kl_value = max(0.0, total_kl / self._total_tokens)
+        raw_kl = total_kl / self._total_tokens
+        kl_value = 0.0 if (math.isfinite(raw_kl) and raw_kl < 0.0) else raw_kl
 
         if self._is_truncated:
             return Score(

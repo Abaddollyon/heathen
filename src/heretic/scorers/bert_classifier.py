@@ -262,12 +262,27 @@ class BERTClassifier(Scorer):
 
         self._target_device: torch.device | None = None
         if self.settings.offload_to_cpu:
-            model_device = self._get_model_device()
+            model_device = self._get_single_offload_device()
             if model_device is not None and model_device.type != "cpu":
                 self._target_device = model_device
                 classifier_model: Any = self.pipeline.model
                 classifier_model.to(torch.device("cpu"))
                 empty_cache()
+
+    def _get_single_offload_device(self) -> torch.device | None:
+        if self.pipeline is None:
+            return None
+        model = getattr(self.pipeline, "model", None)
+        if model is None:
+            return None
+        device_map = getattr(model, "hf_device_map", None)
+        if isinstance(device_map, dict) and device_map:
+            unique_devices = {str(dev) for dev in device_map.values()}
+            if len(unique_devices) != 1 or any(
+                dev in {"cpu", "disk", "meta"} for dev in unique_devices
+            ):
+                return None
+        return self._get_model_device()
 
     def _get_model_device(self) -> torch.device | None:
         if self.pipeline is None:
@@ -314,17 +329,17 @@ class BERTClassifier(Scorer):
             return
         target = getattr(self, "_target_device", None)
         if target is None:
-            current = self._get_model_device()
+            current = self._get_single_offload_device()
             if current is None or current.type == "cpu":
                 yield
                 return
             target = current
             self._target_device = target
 
-        model.to(target)
-        if hasattr(self.pipeline, "device"):
-            self.pipeline.device = target
         try:
+            model.to(target)
+            if hasattr(self.pipeline, "device"):
+                self.pipeline.device = target
             yield
         finally:
             model.to("cpu")
