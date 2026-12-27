@@ -36,6 +36,10 @@ class QuantizationMethod(str, Enum):
 class ExportStrategy(str, Enum):
     MERGE = "merge"
     ADAPTER = "adapter"
+    STREAMING_MERGE = "streaming_merge"
+    DORA_ADAPTER = "dora_adapter"
+    CVECTOR = "cvector"
+    GGUF_LORA = "gguf_lora"
 
 
 class SingleDatasetSpecification(BaseModel):
@@ -272,6 +276,46 @@ class Settings(BaseSettings):
     max_memory: dict[str, str] | None = Field(
         default=None,
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
+    )
+
+    attn_implementation: Literal["eager", "sdpa", "flash_attention_2"] | None = Field(
+        default=None,
+        description=(
+            "Optional attention backend passed to transformers.from_pretrained "
+            '("eager", "sdpa", or "flash_attention_2"). Omitted when unset.'
+        ),
+    )
+
+    length_sorted_batches: bool = Field(
+        default=False,
+        description=(
+            "Whether to sort prompts by rendered token length before batching "
+            "and restore original order afterwards to reduce padding waste."
+        ),
+    )
+
+    startup_sampler: Literal["random", "sobol"] = Field(
+        default="random",
+        description=(
+            "Sampling strategy for startup exploration trials: "
+            '"random" (default TPE random startup) or "sobol" (Quasi-Monte Carlo Sobol startup).'
+        ),
+    )
+
+    prune_kl_max: float | None = Field(
+        default=None,
+        description=(
+            "Optional hard upper bound on first-token KL divergence (nats/prompt). "
+            "Trials exceeding this bound are pruned before slow generation scorers run."
+        ),
+    )
+
+    prune_kl_instance: str | None = Field(
+        default=None,
+        description=(
+            "Optional scorer display name for the KL pruning gate when multiple KL scorers "
+            "are configured. Defaults to the sole configured KLDivergence scorer."
+        ),
     )
 
     offload_outputs_to_cpu: bool = Field(

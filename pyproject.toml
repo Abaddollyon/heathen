@@ -40,6 +40,8 @@ dependencies = [
     "pydantic-settings~=2.15",
     "questionary~=2.1",
     "rich~=15.0",
+    "safetensors>=0.4",
+    "scipy>=1.13",
     "tomli-w~=1.2",
     "torch",  # version deliberately unspecified
     "torchvision",  # version deliberately unspecified

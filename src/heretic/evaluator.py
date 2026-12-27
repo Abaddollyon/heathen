@@ -8,6 +8,7 @@ from optuna.study import StudyDirection
 from pydantic import BaseModel
 
 from .config import DatasetSpecification, ScorerConfig, Settings
+from .contracts import Gate
 from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
 from .scorer import Score, Scorer
@@ -56,6 +57,7 @@ class Evaluator:
             raise ValueError("No scorers configured. Set 'scorers' in config.toml")
 
         scorer_keys: set[str] = set()
+        scorer_display_names: set[str] = set()
 
         # Resolve plugin classes from names and validate.
         for config in scorer_configs:
@@ -102,6 +104,12 @@ class Evaluator:
                 if instance_name
                 else scorer.score_name
             )
+            if scorer_instance_name in scorer_display_names:
+                raise ValueError(
+                    f"Duplicate scorer display name: {scorer_instance_name!r}. "
+                    "Give each scorer a unique `score_name` or `instance_name`."
+                )
+            scorer_display_names.add(scorer_instance_name)
             self._scorer_entries.append(
                 ScorerEntry(scorer=scorer, config=config, name=scorer_instance_name)
             )
@@ -138,17 +146,38 @@ class Evaluator:
             is_builtin_plugin(entry.config.plugin) for entry in self._scorer_entries
         )
 
-    def get_scores(self) -> list[tuple[str, Score]]:
-        """
-        Run all scorers and return their scores and names
+    def get_scorer_entries(self) -> list[ScorerEntry]:
+        """Return configured scorer entries in their canonical config order."""
+        return list(self._scorer_entries)
 
-        Returns:
-            List of `Score` from each scorer and its name.
+    def get_scores(
+        self,
+        gate: Gate | None = None,
+        ctx: Context | None = None,
+    ) -> list[tuple[str, Score]]:
         """
-        ctx = Context(settings=self.settings, model=self.model)
-        return [
-            (entry.name, entry.scorer.get_score(ctx)) for entry in self._scorer_entries
-        ]
+        Run all scorers and return their scores and names in configured order.
+
+        When `gate` is provided, scorers execute in ascending `(cost_tier, index)`
+        order so cheap forward-pass checks can prune a trial via `TrialPruned`
+        before slow autoregressive scorers run, while still returning scores
+        strictly in original configured order.
+        """
+        eval_ctx = ctx if ctx is not None else Context(settings=self.settings, model=self.model)
+        if gate is None:
+            return [
+                (entry.name, entry.scorer.get_score(eval_ctx))
+                for entry in self._scorer_entries
+            ]
+
+        indexed = list(enumerate(self._scorer_entries))
+        indexed.sort(key=lambda pair: (pair[1].scorer.cost_tier, pair[0]))
+        results: list[tuple[str, Score] | None] = [None] * len(self._scorer_entries)
+        for original_idx, entry in indexed:
+            score = entry.scorer.get_score(eval_ctx)
+            gate(entry.name, score)
+            results[original_idx] = (entry.name, score)
+        return [item for item in results if item is not None]
 
     def get_baseline_scores(self) -> list[tuple[str, Score]]:
         """

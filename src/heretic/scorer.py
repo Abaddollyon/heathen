@@ -42,6 +42,15 @@ class Scorer(Plugin, ABC):
         """
         return self.__class__.__name__
 
+    @property
+    def cost_tier(self) -> int:
+        """
+        Relative execution cost tier used for staged evaluation ordering.
+        0 = forward-pass only (e.g. first-token KL), 1 = autoregressive generation,
+        2 = heavy secondary models/benchmarks.
+        """
+        return 1
+
     def __init__(
         self,
         heretic_settings: HereticSettings,

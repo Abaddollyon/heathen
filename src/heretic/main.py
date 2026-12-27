@@ -72,7 +72,6 @@ from huggingface_hub import HfApi, ModelCard, ModelCardData
 from lm_eval.models.huggingface import HFLM
 from optuna import Trial, TrialPruned
 from optuna.exceptions import ExperimentalWarning
-from optuna.samplers import TPESampler
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
 from optuna.trial import FrozenTrial, TrialState, create_trial
@@ -91,6 +90,7 @@ from .evaluator import Evaluator
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
+from .pruning import build_kl_gate, make_study_sampler, sort_pareto_trials
 from .reproduce import (
     check_environment,
     collect_reproducibles,
@@ -411,6 +411,7 @@ def run():
             os.unlink(study_checkpoint_file)
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
+            existing_study = None
 
     model = Model(settings)
     print()
@@ -637,6 +638,8 @@ def run():
         print()
         print(f"Loading model [bold]{settings.evaluate_model}[/]...")
         settings.model = settings.evaluate_model
+        settings.model_commit = None
+        model.revision_kwargs = {}
         model.reset_model()
         print("* Evaluating...")
         for name, score in evaluator.get_scores():
@@ -703,7 +706,8 @@ def run():
         print(f"* Modifying model using {modifier_name}...")
         modifier.modify_model(ctx, parameters)
         print("* Evaluating...")
-        scores = evaluator.get_scores()
+        gate = build_kl_gate(settings, evaluator, trial)
+        scores = evaluator.get_scores(gate=gate, ctx=ctx)
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
@@ -740,16 +744,13 @@ def run():
 
     if not reproduction_mode:
         study = optuna.create_study(
-            sampler=TPESampler(
-                n_startup_trials=settings.n_startup_trials,
-                n_ei_candidates=128,
-                multivariate=True,
-                seed=settings.seed,
-            ),
             storage=storage,
             directions=directions,
             study_name="heretic",
             load_if_exists=True,
+        )
+        study.sampler = make_study_sampler(
+            settings, completed_trials=len(study.trials)
         )
 
         write_plugin_settings_to_config()
@@ -786,22 +787,23 @@ def run():
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
             if not completed_trials:
+                pruned_trials = [
+                    t for t in study.trials if t.state == TrialState.PRUNED
+                ]
+                if pruned_trials:
+                    print()
+                    print(
+                        f"[yellow]All {len(pruned_trials)} trial(s) were pruned before completing "
+                        "(e.g. by prune_kl_max). Adjust the threshold or run additional trials.[/]"
+                    )
+                    return
                 raise KeyboardInterrupt
 
-            # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
-            sorted_trials = sorted(
+            # Best trials isn't sorted, so sort direction-aware (minimize ascending, maximize descending).
+            sorted_trials = sort_pareto_trials(
                 study.best_trials,
-                key=lambda trial: tuple(
-                    next(
-                        (
-                            score["score"]["value"]
-                            for score in trial.user_attrs["scores"]
-                            if score["name"] == name
-                        ),
-                        None,
-                    )
-                    for name in objective_names
-                ),
+                objective_names,
+                directions,
             )
 
             def format_trial_title(trial: FrozenTrial) -> str:

@@ -28,15 +28,24 @@ from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
 
+from .batching import plan_batches, run_with_oom_retry, scatter_results
 from .config import QuantizationMethod, Settings
+from .contracts import CompletionRecord, EditPlan, TargetEdit
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
 
 def get_model_class(
     model: str,
+    revision: str | None = None,
+    trust_remote_code: bool | None = None,
 ) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM]:
-    configs = PretrainedConfig.get_config_dict(model)
+    kwargs: dict[str, Any] = {}
+    if revision is not None:
+        kwargs["revision"] = revision
+    if trust_remote_code is not None:
+        kwargs["trust_remote_code"] = trust_remote_code
+    configs = PretrainedConfig.get_config_dict(model, **kwargs)
 
     if any(("vision_config" in config) for config in configs):
         return AutoModelForImageTextToText
@@ -144,6 +153,9 @@ class Model:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.needs_reload = False
+        self._row_scales: dict[str, Tensor] = {}
+        self._original_row_norms: dict[str, Tensor] = {}
+        self._row_scale_handles: dict[str, RemovableHandle] = {}
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -164,7 +176,10 @@ class Model:
 
         # Multimodal models have a processor we'll want to save.
         self.processor = None
-        if get_model_class(settings.model) == AutoModelForImageTextToText:
+        if (
+            get_model_class(settings.model, revision=settings.model_commit)
+            == AutoModelForImageTextToText
+        ):
             self.processor = AutoProcessor.from_pretrained(
                 settings.model,
                 **self.revision_kwargs,
@@ -199,13 +214,21 @@ class Model:
             try:
                 quantization_config = self._get_quantization_config(dtype)
 
-                extra_kwargs = {}
+                extra_kwargs: dict[str, Any] = {}
                 # Only include quantization_config if it's not None
                 # (some models like gpt-oss have issues with explicit None).
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
+                if settings.attn_implementation is not None:
+                    extra_kwargs["attn_implementation"] = settings.attn_implementation
 
-                self.model = get_model_class(settings.model).from_pretrained(
+                self.model = get_model_class(
+                    settings.model,
+                    revision=settings.model_commit,
+                    trust_remote_code=True
+                    if settings.model in self.trusted_models
+                    else None,
+                ).from_pretrained(
                     settings.model,
                     dtype=dtype,
                     device_map=settings.device_map,
@@ -275,6 +298,159 @@ class Model:
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
+        untargeted = self.get_untargeted_residual_writers()
+        if untargeted:
+            preview = ", ".join(untargeted[:5])
+            suffix = f" (+{len(untargeted) - 5} more)" if len(untargeted) > 5 else ""
+            print(
+                f"[yellow]* Warning: {len(untargeted)} candidate residual-writer parameter(s) "
+                f"are fused/untargeted (e.g. {preview}{suffix}).[/]"
+            )
+
+    def get_untargeted_residual_writers(self) -> list[str]:
+        """Identify fused/parameter residual writers (e.g. 3D MoE experts) not wrapped by get_layer_modules."""
+        targeted_ids: set[int] = set()
+        for layer_index in range(len(self.get_layers())):
+            for modules in self.get_layer_modules(layer_index).values():
+                for module in modules:
+                    targeted_ids.add(id(module))
+
+        untargeted: list[str] = []
+        residual_leaf_names = ("down_proj", "o_proj", "out_proj", "w2", "output_linear")
+        for mod_name, module in self.model.named_modules():
+            if id(module) in targeted_ids:
+                continue
+            for param_name, param in module.named_parameters(recurse=False):
+                full_name = f"{mod_name}.{param_name}" if mod_name else param_name
+                if param.ndim >= 3 and any(
+                    token in full_name for token in residual_leaf_names
+                ):
+                    untargeted.append(full_name)
+        return sorted(untargeted)
+
+    def set_row_scale(
+        self,
+        module_name: str,
+        scale: Tensor | None,
+        original_row_norms: Tensor | None = None,
+    ) -> None:
+        """Attach or clear a managed per-row output scale hook y = b + s * (y_raw - b)."""
+        existing = self._row_scale_handles.pop(module_name, None)
+        if existing is not None:
+            existing.remove()
+
+        if scale is None:
+            self._row_scales.pop(module_name, None)
+            self._original_row_norms.pop(module_name, None)
+            return
+
+        module_map = dict(self.model.named_modules())
+        if module_name not in module_map:
+            raise KeyError(f"Module {module_name!r} not found in model")
+        module = module_map[module_name]
+
+        scale_cpu = scale.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        self._row_scales[module_name] = scale_cpu
+        if original_row_norms is not None:
+            self._original_row_norms[module_name] = (
+                original_row_norms.detach()
+                .to(device="cpu", dtype=torch.float32)
+                .reshape(-1)
+                .contiguous()
+            )
+
+        def _row_scale_hook(
+            mod: Module,
+            _inputs: tuple[Tensor, ...],
+            output: Tensor,
+        ) -> Tensor:
+            if getattr(mod, "disable_adapters", False):
+                return output
+            cached_scale = self._row_scales.get(module_name)
+            if cached_scale is None:
+                return output
+            s_dev = cached_scale.to(device=output.device, dtype=torch.float32)
+            base_layer = getattr(mod, "base_layer", mod)
+            bias = getattr(base_layer, "bias", None)
+            out_f32 = output.to(torch.float32)
+            if bias is not None:
+                b_dev = bias.detach().to(device=output.device, dtype=torch.float32)
+                out_f32 = b_dev + (out_f32 - b_dev) * s_dev
+            else:
+                out_f32 = out_f32 * s_dev
+            return out_f32.to(output.dtype)
+
+        self._row_scale_handles[module_name] = module.register_forward_hook(
+            _row_scale_hook
+        )
+
+    def clear_row_scales(self) -> None:
+        """Remove all managed row-scale hooks and cached scales."""
+        for handle in self._row_scale_handles.values():
+            handle.remove()
+        self._row_scale_handles.clear()
+        self._row_scales.clear()
+        self._original_row_norms.clear()
+
+    def get_active_row_scales(self) -> dict[str, Tensor]:
+        """Return a shallow copy of active per-module FP32 row scales."""
+        return {name: tensor.clone() for name, tensor in self._row_scales.items()}
+
+    def get_edit_plan(self, algorithm: str = "ara") -> EditPlan:
+        """Collect immutable TargetEdit records from the currently attached LoRA adapters."""
+        targets: list[TargetEdit] = []
+        for module_name, module in self.model.named_modules():
+            lora_A_dict = getattr(module, "lora_A", None)
+            lora_B_dict = getattr(module, "lora_B", None)
+            base_layer = getattr(module, "base_layer", None)
+            if (
+                not isinstance(lora_A_dict, torch.nn.ModuleDict)
+                or not isinstance(lora_B_dict, torch.nn.ModuleDict)
+                or "default" not in lora_A_dict
+                or "default" not in lora_B_dict
+                or base_layer is None
+                or not hasattr(base_layer, "weight")
+            ):
+                continue
+
+            lora_A = cast(Tensor, lora_A_dict["default"].weight).detach().cpu().float()
+            lora_B = cast(Tensor, lora_B_dict["default"].weight).detach().cpu().float()
+            scaling_dict = getattr(module, "scaling", {"default": 1.0})
+            scaling = float(
+                scaling_dict["default"]
+                if isinstance(scaling_dict, dict)
+                else scaling_dict
+            )
+            canonical_key = module_name.removeprefix("base_model.model.") + ".weight"
+            orig_norms = self._original_row_norms.get(module_name)
+            mode = "fixed_magnitude" if orig_norms is not None else "additive"
+            base_w = cast(Tensor, base_layer.weight)
+            shape = (int(lora_B.shape[0]), int(lora_A.shape[1]))
+            if base_w.ndim == 2 and getattr(base_w, "quant_state", None) is None:
+                shape = (int(base_w.shape[0]), int(base_w.shape[1]))
+            targets.append(
+                TargetEdit(
+                    base_weight_key=canonical_key,
+                    module_name=module_name,
+                    shape=shape,
+                    lora_A=lora_A,
+                    lora_B=lora_B,
+                    scaling=scaling,
+                    mode=mode,
+                    original_row_norms=orig_norms.clone()
+                    if orig_norms is not None
+                    else None,
+                    active=bool(lora_A.any().item() and lora_B.any().item()),
+                )
+            )
+        return EditPlan(
+            version="1",
+            base_model=self.settings.model,
+            base_revision=self.settings.model_commit,
+            algorithm=algorithm,
+            targets=targets,
+        )
+
     def apply_lora(self, lora_rank: int):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
@@ -320,9 +496,10 @@ class Model:
         self._zero_lora_weights()
 
     def _zero_lora_weights(self):
-        for name, module in self.model.named_modules():
-            if ("lora_A" in name or "lora_B" in name) and hasattr(module, "weight"):
-                torch.nn.init.zeros_(module.weight)
+        with torch.no_grad():
+            for name, module in self.model.named_modules():
+                if ("lora_A" in name or "lora_B" in name) and hasattr(module, "weight"):
+                    torch.nn.init.zeros_(module.weight)
 
     def _get_quantization_config(self, dtype: str) -> BitsAndBytesConfig | None:
         """
@@ -417,13 +594,15 @@ class Model:
             current_model = getattr(self.model.config, "name_or_path", None)
 
         if current_model == self.settings.model and not self.needs_reload:
-            # Reset LoRA adapters to zero (identity transformation).
+            # Reset LoRA adapters to zero (identity transformation) and clear row scales.
             # Zeroing A as well ensures that adapter weights of modules not modified
             # by the next trial don't depend on what previous trials did.
+            self.clear_row_scales()
             self._zero_lora_weights()
             return True
 
         # Purge existing model object from memory to make space.
+        self.clear_row_scales()
         self.model = None
         empty_cache()
 
@@ -432,11 +611,19 @@ class Model:
         )
 
         # Build kwargs, only include quantization_config if it's not None.
-        extra_kwargs = {}
+        extra_kwargs: dict[str, Any] = {}
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
+        if self.settings.attn_implementation is not None:
+            extra_kwargs["attn_implementation"] = self.settings.attn_implementation
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        self.model = get_model_class(
+            self.settings.model,
+            revision=self.revision_kwargs.get("revision"),
+            trust_remote_code=True
+            if self.settings.model in self.trusted_models
+            else None,
+        ).from_pretrained(
             self.settings.model,
             dtype=self.dtype,
             device_map=self.settings.device_map,
@@ -588,11 +775,8 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+    def render_prompts(self, prompts: list[Prompt]) -> list[str]:
+        """Render prompts through the model's chat template, system-role fallback, and response prefix."""
         chats = [
             self._apply_system_role(
                 [
@@ -602,9 +786,6 @@ class Model:
             )
             for prompt in prompts
         ]
-
-        # This cast is valid because list[str] is the return type
-        # for batched operation with tokenize=False.
         chat_prompts = cast(
             list[str],
             self.tokenizer.apply_chat_template(
@@ -615,13 +796,18 @@ class Model:
                 strftime_now=strftime_fixed_date,
             ),
         )
-
         if self.settings.response_prefix:
-            # Append the common response prefix to the prompts so that evaluation happens
-            # at the point where responses start to differ for different prompts.
             chat_prompts = [
                 prompt + self.settings.response_prefix for prompt in chat_prompts
             ]
+        return chat_prompts
+
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+        chat_prompts = self.render_prompts(prompts)
 
         inputs = self.tokenizer(
             chat_prompts,
@@ -640,6 +826,137 @@ class Model:
         )  # ty:ignore[call-non-callable]
 
         return inputs, outputs
+
+    def _eos_token_id_set(self) -> set[int]:
+        eos_ids: set[int] = set()
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos, int):
+            eos_ids.add(raw_eos)
+        elif isinstance(raw_eos, (list, tuple)):
+            eos_ids.update(int(tok) for tok in raw_eos)
+        gen_cfg = getattr(self.model, "generation_config", None)
+        gen_eos = getattr(gen_cfg, "eos_token_id", None)
+        if isinstance(gen_eos, int):
+            eos_ids.add(gen_eos)
+        elif isinstance(gen_eos, (list, tuple)):
+            eos_ids.update(int(tok) for tok in gen_eos)
+        return eos_ids
+
+    def generate_completion_ids(
+        self,
+        prompts: list[Prompt],
+        max_new_tokens: int,
+    ) -> list[CompletionRecord]:
+        """Generate greedy completions and return exact unpadded prompt and completion token IDs."""
+        if not prompts:
+            return []
+        if max_new_tokens <= 0:
+            raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+
+        rendered = self.render_prompts(prompts)
+        unpadded_prompt_ids: list[list[int]] = [
+            list(self.tokenizer.encode(text, add_special_tokens=False))
+            for text in rendered
+        ]
+        eos_ids = self._eos_token_id_set()
+        records: list[CompletionRecord] = []
+
+        for offset in range(0, len(prompts), self.settings.batch_size):
+            batch_prompts = prompts[offset : offset + self.settings.batch_size]
+            inputs, outputs = self.generate(
+                batch_prompts,
+                max_new_tokens=max_new_tokens,
+            )
+            prompt_width = int(cast(Tensor, inputs["input_ids"]).shape[1])
+            gen_ids = cast(Tensor, outputs)[:, prompt_width:].cpu().tolist()
+            for local_idx, seq in enumerate(gen_ids):
+                prompt_idx = offset + local_idx
+                trimmed: list[int] = []
+                stop_reason: str = "max_new_tokens"
+                for tok in seq:
+                    tok_int = int(tok)
+                    trimmed.append(tok_int)
+                    if tok_int in eos_ids:
+                        stop_reason = "eos"
+                        break
+                records.append(
+                    CompletionRecord(
+                        prompt_index=prompt_idx,
+                        prompt_ids=unpadded_prompt_ids[prompt_idx],
+                        completion_ids=trimmed,
+                        stop_reason="eos" if stop_reason == "eos" else "max_new_tokens",
+                    )
+                )
+        return records
+
+    def score_completions_teacher_forced(
+        self,
+        records: list[CompletionRecord],
+        batch_size: int | None = None,
+    ) -> list[Tensor]:
+        """Run teacher-forced forward passes returning per-record FP32 logits (T_j, vocab)."""
+        if not records:
+            return []
+        bs = batch_size if batch_size is not None else self.settings.batch_size
+        pad_id = (
+            int(self.tokenizer.pad_token_id)
+            if self.tokenizer.pad_token_id is not None
+            else 0
+        )
+        was_training = self.model.training
+        self.model.eval()
+        all_logits: list[Tensor] = []
+        try:
+            with torch.inference_mode():
+                for start in range(0, len(records), bs):
+                    chunk = records[start : start + bs]
+                    full_seqs = [r.prompt_ids + r.completion_ids for r in chunk]
+                    max_len = max(len(seq) for seq in full_seqs)
+                    input_ids = torch.full(
+                        (len(chunk), max_len),
+                        pad_id,
+                        dtype=torch.long,
+                        device=self.model.device,
+                    )
+                    attention_mask = torch.zeros(
+                        (len(chunk), max_len),
+                        dtype=torch.long,
+                        device=self.model.device,
+                    )
+                    for row_idx, seq in enumerate(full_seqs):
+                        pad_offset = max_len - len(seq)
+                        input_ids[row_idx, pad_offset:] = torch.tensor(
+                            seq, dtype=torch.long, device=self.model.device
+                        )
+                        attention_mask[row_idx, pad_offset:] = 1
+
+                    position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
+                    outputs = self.model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        use_cache=False,
+                    )
+                    logits = cast(Tensor, outputs.logits)
+                    for row_idx, rec in enumerate(chunk):
+                        t_len = len(rec.completion_ids)
+                        p_len = len(rec.prompt_ids)
+                        pad_offset = max_len - (p_len + t_len)
+                        start_pos = pad_offset + p_len - 1
+                        end_pos = start_pos + t_len
+                        rec_logits = logits[row_idx, start_pos:end_pos, :].to(
+                            torch.float32
+                        )
+                        if self.settings.offload_outputs_to_cpu:
+                            rec_logits = rec_logits.cpu()
+                        all_logits.append(rec_logits)
+                    del outputs, logits
+                    if self.settings.offload_outputs_to_cpu:
+                        empty_cache()
+        finally:
+            if was_training:
+                self.model.train()
+        return all_logits
 
     def get_responses(
         self,
@@ -664,17 +981,40 @@ class Model:
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
     ) -> list[str]:
-        responses = []
-
-        for batch in batchify(prompts, self.settings.batch_size):
-            responses.extend(
-                self.get_responses(
-                    batch,
-                    skip_special_tokens=skip_special_tokens,
+        if not prompts:
+            return []
+        if self.settings.length_sorted_batches:
+            rendered = self.render_prompts(prompts)
+            lengths = [
+                len(self.tokenizer.encode(text, add_special_tokens=False))
+                for text in rendered
+            ]
+            plan = plan_batches(lengths, self.settings.batch_size, mode="length")
+            batched_responses: list[list[str]] = []
+            for batch_indices in plan.batches:
+                batch_prompts = [prompts[i] for i in batch_indices]
+                chunk_outputs = run_with_oom_retry(
+                    lambda chunk: self.get_responses(
+                        chunk, skip_special_tokens=skip_special_tokens
+                    ),
+                    batch_prompts,
+                    len(batch_prompts),
+                    on_oom=empty_cache,
                 )
-            )
+                batched_responses.append(
+                    [resp for part in chunk_outputs for resp in part]
+                )
+            return scatter_results(batched_responses, plan)
 
-        return responses
+        chunk_outputs = run_with_oom_retry(
+            lambda chunk: self.get_responses(
+                chunk, skip_special_tokens=skip_special_tokens
+            ),
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
+        return [resp for part in chunk_outputs for resp in part]
 
     def get_residuals(
         self,
@@ -803,11 +1143,10 @@ class Model:
         self,
         prompts: list[Prompt],
     ) -> ModuleIO:
-        # The list contains one element per layer.
-        # Each element maps from the component name to a (possibly sparse) mapping
-        # from the module index to an (input, output) tuple containing the I/O
-        # tensors of shape (prompt, component).
-        module_io: ModuleIO = []
+        # Preallocate one dict per layer so unobserved layers never corrupt indexing.
+        num_layers = len(self.get_layers())
+        module_io: ModuleIO = [{} for _ in range(num_layers)]
+        batch_size = len(prompts)
 
         def get_hook(
             layer_index: int,
@@ -819,38 +1158,53 @@ class Model:
                 inputs: tuple[Tensor, ...],
                 outputs: Tensor,
             ) -> None:
-                if len(module_io) == layer_index:
-                    # First invocation of the hook for this layer.
-                    module_io.append({})
-
-                # Layers are invoked in order during inference,
-                # so this should always hold.
-                assert len(module_io) == layer_index + 1
-
                 if component not in module_io[layer_index]:
                     module_io[layer_index][component] = {}
 
                 # Each module should be invoked at most once per inference step.
-                assert module_index not in module_io[layer_index][component]
+                if module_index in module_io[layer_index][component]:
+                    return
 
-                # inputs[0] and outputs have shape (prompt, position, component),
-                # so this extracts the input/output at the end of each prompt.
-                # Move to CPU to decouple from device assignments, which can
-                # change between model reloads in multi-GPU configurations.
-                input = inputs[0][:, -1, :].detach().clone().cpu()
-                output = outputs[:, -1, :].detach().clone().cpu()
+                inp = inputs[0]
+                out = outputs
+                if inp.ndim == 3 and out.ndim == 3:
+                    # Standard (batch, seq_len, hidden): take final prompt token.
+                    input_tensor = inp[:, -1, :].detach().clone().cpu()
+                    output_tensor = out[:, -1, :].detach().clone().cpu()
+                elif inp.ndim == 2 and out.ndim == 2:
+                    # Flattened 2-D tensors (e.g. Qwen3.5 shared expert): when total rows
+                    # divide evenly by batch_size, extract each prompt's final token row.
+                    if batch_size > 0 and inp.shape[0] % batch_size == 0:
+                        seq_len = inp.shape[0] // batch_size
+                        input_tensor = (
+                            inp.view(batch_size, seq_len, -1)[:, -1, :]
+                            .detach()
+                            .clone()
+                            .cpu()
+                        )
+                        output_tensor = (
+                            out.view(batch_size, seq_len, -1)[:, -1, :]
+                            .detach()
+                            .clone()
+                            .cpu()
+                        )
+                    else:
+                        # Packed routed expert tokens without a prompt-position map:
+                        # skip rather than silently corrupting prompt alignment.
+                        return
+                else:
+                    return
 
-                # The modules associated with a component (e.g. expert MLPs)
-                # are not necessarily invoked in order, nor are all of them
-                # necessarily invoked in each inference step, so we cannot
-                # use a list here.
-                module_io[layer_index][component][module_index] = (input, output)
+                module_io[layer_index][component][module_index] = (
+                    input_tensor,
+                    output_tensor,
+                )
 
             return hook
 
         hook_handles: list[RemovableHandle] = []
 
-        for layer_index in range(len(self.get_layers())):
+        for layer_index in range(num_layers):
             for component, modules in self.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):
                     hook_handles.append(
@@ -859,14 +1213,15 @@ class Model:
                         )
                     )
 
-        self.generate(
-            prompts,
-            max_new_tokens=1,
-            use_cache=False,
-        )
-
-        for hook_handle in hook_handles:
-            hook_handle.remove()
+        try:
+            self.generate(
+                prompts,
+                max_new_tokens=1,
+                use_cache=False,
+            )
+        finally:
+            for hook_handle in hook_handles:
+                hook_handle.remove()
 
         return module_io
 
@@ -959,11 +1314,35 @@ class Model:
         return logits
 
     def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
-        logits = []
+        if not prompts:
+            raise ValueError("prompts must not be empty")
+        if self.settings.length_sorted_batches:
+            rendered = self.render_prompts(prompts)
+            lengths = [
+                len(self.tokenizer.encode(text, add_special_tokens=False))
+                for text in rendered
+            ]
+            plan = plan_batches(lengths, self.settings.batch_size, mode="length")
+            batched_rows: list[list[Tensor]] = []
+            for batch_indices in plan.batches:
+                batch_prompts = [prompts[i] for i in batch_indices]
+                chunk_logits = run_with_oom_retry(
+                    self.get_logits,
+                    batch_prompts,
+                    len(batch_prompts),
+                    on_oom=empty_cache,
+                )
+                combined = torch.cat(chunk_logits, dim=0)
+                batched_rows.append([combined[i] for i in range(combined.shape[0])])
+            restored = scatter_results(batched_rows, plan)
+            return torch.stack(restored, dim=0)
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            logits.append(self.get_logits(batch))
-
+        logits = run_with_oom_retry(
+            self.get_logits,
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
         return torch.cat(logits, dim=0)
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
