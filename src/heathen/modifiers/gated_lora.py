@@ -18,14 +18,14 @@ base model outputs.
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
-import shutil
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
@@ -35,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from optuna import Trial
 from peft import PeftModel
-from peft.tuners.lora.layer import Linear as PeftLoraLinear
+from peft.tuners.lora.layer import LoraLayer
 from pydantic import BaseModel, Field, PositiveInt, model_validator
 from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
@@ -247,6 +247,8 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> Settings:
+        if self.threshold_min < self.deadzone_margin:
+            raise ValueError("threshold_min must be >= deadzone_margin")
         if self.threshold_min > self.threshold_max:
             raise ValueError(
                 f"threshold_min ({self.threshold_min}) must be <= threshold_max ({self.threshold_max})"
@@ -274,7 +276,7 @@ def _normalize_condition_bank(vectors: Tensor) -> Tensor:
     if not torch.isfinite(bank).all():
         raise ValueError("Condition vectors must be finite")
     if bank.shape[0] == 0:
-        return bank.contiguous()
+        raise ValueError("Condition bank must contain at least one row")
     norms = torch.linalg.vector_norm(bank, dim=-1, keepdim=True)
     safe = norms.clamp_min(_NORM_EPS)
     normalized = torch.where(norms > _NORM_EPS, bank / safe, torch.zeros_like(bank))
@@ -306,42 +308,40 @@ def compute_condition_vectors(
     if not (torch.isfinite(good64).all() and torch.isfinite(bad64).all()):
         raise ValueError("Condition vector residuals must be finite")
 
-    if bank_size == 1 and not orthogonalize_good:
-        diff = bad64.mean(dim=0) - good64.mean(dim=0)
-        norm = float(torch.linalg.vector_norm(diff).item())
-        noise = (
-            4.0
-            * torch.finfo(torch.float32).eps
-            * float((good64.mean(dim=0).norm() + bad64.mean(dim=0).norm()).item())
-        )
-        if norm <= max(noise, _NORM_EPS):
-            return torch.zeros((1, good64.shape[1]), dtype=torch.float32)
-        return (diff / norm).to(torch.float32).unsqueeze(0).contiguous()
+    # A singular vector is free to flip sign. The directional cosine gate isn't.
+    mu_good, mu_bad = good64.mean(0), bad64.mean(0)
+    diff = mu_bad - mu_good
+    noise = 4 * torch.finfo(torch.float32).eps * (mu_good.norm() + mu_bad.norm())
+    if orthogonalize_good and mu_good.norm() > noise:
+        unit = mu_good / mu_good.norm()
+        diff = diff - (diff @ unit) * unit
+    norm = diff.norm()
+    if norm <= max(float(noise), _NORM_EPS):
+        return torch.zeros((1, good64.shape[1]), dtype=torch.float32)
+    primary = (diff / norm).unsqueeze(0)
+    if bank_size == 1:
+        return primary.float()
 
     basis = compute_contrast_subspace(
-        good64,
-        bad64,
-        rank=bank_size,
-        orthogonalize_direction=orthogonalize_good,
+        good64, bad64, rank=bank_size, orthogonalize_direction=orthogonalize_good
     )
-    if basis.shape[0] == 0:
-        return torch.zeros((1, good64.shape[1]), dtype=torch.float32)
-    return _normalize_condition_bank(basis.to(torch.float32))
+    return torch.cat((primary, basis[1:])).float().contiguous()
 
 
 def compute_cosine_similarity(hidden: Tensor, condition_bank: Tensor) -> Tensor:
     """Compute max cosine similarity across a unit-normalized condition bank ``(K, H)``."""
-    h_f32 = hidden.to(torch.float32)
-    h_norm = torch.linalg.vector_norm(h_f32, dim=-1, keepdim=True)
-    h_unit = torch.where(
-        h_norm > _NORM_EPS,
-        h_f32 / h_norm.clamp_min(_NORM_EPS),
-        torch.zeros_like(h_f32),
-    )
-    sims = torch.matmul(
-        h_unit, condition_bank.to(device=h_f32.device, dtype=torch.float32).T
-    )
-    return sims.max(dim=-1).values
+    with torch.amp.autocast(hidden.device.type, enabled=False):
+        h_f32 = hidden.to(torch.float32)
+        h_norm = torch.linalg.vector_norm(h_f32, dim=-1, keepdim=True)
+        h_unit = torch.where(
+            h_norm > _NORM_EPS,
+            h_f32 / h_norm.clamp_min(_NORM_EPS),
+            torch.zeros_like(h_f32),
+        )
+        sims = torch.matmul(
+            h_unit, condition_bank.to(device=h_f32.device, dtype=torch.float32).T
+        )
+        return sims.max(dim=-1).values
 
 
 def compute_gate(
@@ -358,9 +358,12 @@ def compute_gate(
         )
     if not (math.isfinite(threshold) and math.isfinite(deadzone)):
         raise ValueError("threshold and deadzone must be finite")
-    sim_f32 = similarity.to(torch.float32)
-    smooth = torch.sigmoid((sim_f32 - threshold) / temperature)
-    return torch.where(sim_f32 <= deadzone, torch.zeros_like(smooth), smooth)
+    if not 0 <= deadzone <= threshold:
+        raise ValueError("Expected 0 <= deadzone <= threshold")
+    with torch.amp.autocast(similarity.device.type, enabled=False):
+        sim_f32 = similarity.to(torch.float32)
+        smooth = torch.sigmoid((sim_f32 - threshold) / temperature)
+        return torch.where(sim_f32 <= deadzone, torch.zeros_like(smooth), smooth)
 
 
 def _select_gated_layers(
@@ -379,17 +382,18 @@ def _select_gated_layers(
 
 def _broadcast_gate(gate: Tensor, target: Tensor) -> Tensor:
     """Align gate tensor shape with a linear module output tensor."""
-    if gate.ndim == target.ndim:
-        return gate.to(device=target.device)
     if gate.ndim == 3 and target.ndim == 2:
-        batch, seq, _ = gate.shape
-        if batch * seq == target.shape[0]:
-            return gate.reshape(target.shape[0], 1).to(device=target.device)
-        if batch == 1 and seq == 1:
-            return gate.reshape(1, 1).to(device=target.device)
-        return gate.max().reshape(1, 1).to(device=target.device)
-    if gate.ndim == 2 and target.ndim == 3:
-        return gate.unsqueeze(0).to(device=target.device)
+        rows = gate.shape[0] * gate.shape[1]
+        if rows != target.shape[0]:
+            raise ValueError(
+                f"Expected {rows} flattened token rows, got {target.shape[0]}. "
+                "Routed expert subsets require token indices for gating."
+            )
+        gate = gate.reshape(rows, 1)
+    if gate.shape[:-1] != target.shape[:-1]:
+        raise ValueError(
+            f"Gate shape {gate.shape} incompatible with output {target.shape}"
+        )
     return gate.to(device=target.device)
 
 
@@ -399,17 +403,104 @@ def _strip_peft_prefix(name: str) -> str:
     return name
 
 
+def _snapshot(spec: GatedDeltaSpec) -> GatedDeltaSpec:
+    a = spec.lora_a.detach().to(device="cpu", dtype=torch.float32, copy=True)
+    b = spec.lora_b.detach().to(device="cpu", dtype=torch.float32, copy=True)
+    if (
+        a.ndim != 2
+        or b.ndim != 2
+        or not a.numel()
+        or not b.numel()
+        or a.shape[0] != b.shape[1]
+    ):
+        raise ValueError(
+            f"Invalid delta shapes or rank for {spec.module_name!r}: {a.shape}, {b.shape}"
+        )
+    if not (
+        torch.isfinite(a).all()
+        and torch.isfinite(b).all()
+        and math.isfinite(spec.scaling)
+    ):
+        raise ValueError(f"Non-finite delta for {spec.module_name!r}")
+    return GatedDeltaSpec(
+        _strip_peft_prefix(spec.module_name),
+        spec.layer_index,
+        a,
+        b,
+        float(spec.scaling),
+    )
+
+
+def _forward_arguments(
+    module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    if len(args) < 2:
+        return kwargs
+    # Some decoder implementations pass the mask and cache positionally.
+    positional = inspect.signature(module.forward).bind_partial(*args).arguments
+    return {**positional, **kwargs}
+
+
+def _is_decode(kwargs: Mapping[str, Any]) -> bool | None:
+    position = kwargs.get("cache_position")
+    if position is not None:
+        positions = torch.as_tensor(position).flatten()
+        return bool(positions.numel()) and int(positions[0]) > 0
+    if "past_key_values" not in kwargs and "past_key_value" not in kwargs:
+        return None
+    past = kwargs.get("past_key_values", kwargs.get("past_key_value"))
+    if past is None:
+        return False
+    if hasattr(past, "get_seq_length"):
+        return int(past.get_seq_length()) > 0
+    if isinstance(past, (list, tuple)):
+        if not past:
+            return False
+        key = past[0]
+        if isinstance(key, (list, tuple)):
+            if not key:
+                return False
+            key = key[0]
+        if isinstance(key, Tensor):
+            return key.shape[-2] > 0
+    return bool(past)
+
+
+def _last_unmasked(hidden: Tensor, mask: Tensor | None) -> Tensor:
+    if mask is None:
+        return hidden[..., -1, :]
+    if mask.ndim == 4:
+        # The last causal query sees every unmasked key. Additive masks use
+        # zero for visible tokens, boolean masks use True.
+        mask = mask[:, 0, -1, :]
+        if mask.is_floating_point():
+            mask = mask >= 0
+    batch = hidden if hidden.ndim == 3 else hidden.unsqueeze(0)
+    if (
+        mask.ndim != 2
+        or mask.shape[-1] < hidden.shape[-2]
+        or mask.shape[0] not in (1, batch.shape[0])
+    ):
+        raise ValueError("Expected a padding mask covering the prompt")
+    valid = mask[:, -hidden.shape[-2] :].to(device=hidden.device, dtype=torch.bool)
+    positions = torch.arange(hidden.shape[-2], device=hidden.device)
+    last = torch.where(valid, positions, -1).amax(dim=-1)
+    probe = batch[torch.arange(batch.shape[0], device=hidden.device), last]
+    probe = torch.where(last[:, None] >= 0, probe, 0.0)
+    return probe if hidden.ndim == 3 else probe.squeeze(0)
+
+
 @dataclass
 class _LayerRuntimeState:
     current_gate: Tensor | None = None
-    active: bool = False
+    latched_gate: Tensor | None = None
 
 
 class ConditionalGateController:
     """Runtime hook controller for zero-tax conditional activation-gated LoRA.
 
     Works seamlessly in two modes:
-    1. **PEFT-attached mode**: gates any already-fitted PEFT ``Linear`` adapter
+    1. **PEFT-attached mode**: gates any already-fitted PEFT ``LoraLayer`` adapter
        in-place via ``lora_B[adapter_name]`` hooks (exact ``0.0`` delta when
        ``g == 0.0``, preserving ``disable_adapter()`` and PEFT exportability).
     2. **Standalone delta mode**: attaches directly to unmodified ``nn.Linear``
@@ -447,8 +538,13 @@ class ConditionalGateController:
         resolved_deadzone = (
             float(threshold - deadzone_margin) if deadzone is None else float(deadzone)
         )
-        if not math.isfinite(resolved_deadzone):
-            raise ValueError(f"deadzone must be finite, got {resolved_deadzone!r}")
+        if (
+            not math.isfinite(resolved_deadzone)
+            or not 0 <= resolved_deadzone <= threshold
+        ):
+            raise ValueError(
+                f"Expected 0 <= deadzone <= threshold, got {resolved_deadzone!r}"
+            )
 
         self.threshold = float(threshold)
         self.temperature = float(temperature)
@@ -472,6 +568,10 @@ class ConditionalGateController:
                     raise ValueError(
                         f"Layer {layer_idx} threshold and deadzone must be finite"
                     )
+                if not 0 <= cfg.deadzone <= cfg.threshold:
+                    raise ValueError(
+                        f"Layer {layer_idx} requires 0 <= deadzone <= threshold"
+                    )
                 self.layer_configs[layer_idx] = cfg
             else:
                 self.layer_configs[layer_idx] = LayerGateConfig(
@@ -482,25 +582,22 @@ class ConditionalGateController:
 
         self.deltas: dict[str, GatedDeltaSpec] | None = None
         if deltas is not None:
-            self.deltas = {
-                name: GatedDeltaSpec(
-                    module_name=spec.module_name,
-                    layer_index=int(spec.layer_index),
-                    lora_a=spec.lora_a.detach().to(
-                        device="cpu", dtype=torch.float32, copy=True
-                    ),
-                    lora_b=spec.lora_b.detach().to(
-                        device="cpu", dtype=torch.float32, copy=True
-                    ),
-                    scaling=float(spec.scaling),
-                )
-                for name, spec in deltas.items()
-            }
+            self.deltas = {}
+            for spec in deltas.values():
+                name = _strip_peft_prefix(spec.module_name)
+                if not name or name in self.deltas:
+                    raise ValueError(f"Invalid or duplicate delta module {name!r}")
+                self.deltas[name] = _snapshot(spec)
+            if {spec.layer_index for spec in self.deltas.values()} != set(
+                self.condition_vectors
+            ):
+                raise ValueError("Delta layers must match all condition layers")
 
         self._handles: list[RemovableHandle] = []
+        self._snapshots: list[GatedDeltaSpec] = []
         self._layer_states: dict[int, _LayerRuntimeState] = {}
-        self._attached_inner_model: nn.Module | None = None
-        self._attached_peft_modules: list[tuple[int, str, PeftLoraLinear]] = []
+        self._prompt_mask: Tensor | None = None
+        self._decode: bool | None = None
         self.last_similarities: dict[int, Tensor] = {}
         self.last_gates: dict[int, Tensor] = {}
 
@@ -531,264 +628,279 @@ class ConditionalGateController:
             f"Expected nn.Module or Heathen Model, got {type(model).__name__}"
         )
 
+    def _plan_targets(
+        self,
+        model: nn.Module | Model,
+        inner: nn.Module,
+        layers: nn.ModuleList,
+        target_modules: Mapping[int, Sequence[str]] | None,
+        allow_adapter_mismatch: bool,
+    ) -> list[tuple[nn.Module, GatedDeltaSpec, bool]]:
+        names = {
+            id(mod): _strip_peft_prefix(name) for name, mod in inner.named_modules()
+        }
+        scales = getattr(model, "get_active_row_scales", dict)()
+        scaled = {_strip_peft_prefix(name).removesuffix(".weight") for name in scales}
+        planned: list[tuple[nn.Module, GatedDeltaSpec, bool]] = []
+        adapter = self.adapter_name
+        for idx, bank in self.condition_vectors.items():
+            if not 0 <= idx < len(layers):
+                raise ValueError(
+                    f"Condition layer index {idx} out of range for {len(layers)} layers"
+                )
+            layer = layers[idx]
+            width = getattr(layer, "hidden_size", None)
+            if width is not None and bank.shape[1] != width:
+                raise ValueError(f"Condition width mismatch for layer {idx}")
+            modules = {names[id(mod)]: mod for mod in layer.modules()}
+            if self.deltas is not None:
+                targets = [
+                    name
+                    for name, spec in self.deltas.items()
+                    if spec.layer_index == idx
+                ]
+            elif target_modules is not None and idx in target_modules:
+                targets = [_strip_peft_prefix(name) for name in target_modules[idx]]
+            else:
+                targets = list(modules)
+            before = len(planned)
+            for name in dict.fromkeys(targets):
+                if name not in modules:
+                    raise ValueError(
+                        f"Target module {name!r} not found in condition layer {idx}"
+                    )
+                mod = modules[name]
+                saved = self.deltas.get(name) if self.deltas is not None else None
+                peft = isinstance(mod, LoraLayer) and adapter in getattr(
+                    mod, "lora_B", {}
+                )
+                if not peft and saved is None:
+                    continue
+                # A raw PeftModel can still carry a Heathen wrapper's scale hook.
+                if name in scaled or any(
+                    getattr(hook, "__qualname__", None)
+                    == f"{Model.set_row_scale.__qualname__}.<locals>._row_scale_hook"
+                    for hook in mod._forward_hooks.values()
+                ):
+                    raise ValueError(f"Cannot gate {name!r} with an active row scale")
+                if getattr(mod, "merged", False):
+                    raise ValueError(f"Cannot gate merged adapter on {name!r}")
+                if isinstance(mod, LoraLayer) and any(
+                    other != adapter for other in mod.active_adapters
+                ):
+                    raise ValueError(
+                        f"Other active adapters would bypass gating on {name!r}"
+                    )
+                spec = saved
+                if peft:
+                    assert isinstance(mod, LoraLayer)
+                    live = _snapshot(
+                        GatedDeltaSpec(
+                            name,
+                            idx,
+                            cast(Tensor, mod.lora_A[adapter].weight),
+                            cast(Tensor, mod.lora_B[adapter].weight),
+                            mod.scaling[adapter],
+                        )
+                    )
+                    if saved is not None and (
+                        not live.lora_b.any()
+                        or not live.lora_a.any()
+                        or not live.scaling
+                    ):
+                        peft = False
+                    else:
+                        if (
+                            saved is not None
+                            and not allow_adapter_mismatch
+                            and (
+                                live.scaling != saved.scaling
+                                or not torch.equal(live.lora_a, saved.lora_a)
+                                or not torch.equal(live.lora_b, saved.lora_b)
+                            )
+                        ):
+                            raise ValueError(
+                                f"PEFT weights differ from saved delta for {name!r}"
+                            )
+                        spec = live
+                assert spec is not None
+                if spec.lora_a.shape[1] != getattr(
+                    mod, "in_features", None
+                ) or spec.lora_b.shape[0] != getattr(mod, "out_features", None):
+                    raise ValueError(f"Delta shape mismatch for module {name!r}")
+                planned.append((mod, spec, peft))
+            if len(planned) == before:
+                raise ValueError(f"No matching LoRA modules in condition layer {idx}")
+        return planned
+
     def attach(
         self,
         model: nn.Module | Model,
         *,
         target_modules: Mapping[int, Sequence[str]] | None = None,
+        allow_adapter_mismatch: bool = False,
     ) -> ConditionalGateController:
-        """Attach activation-gating hooks to ``model`` (idempotent; detaches old hooks first)."""
+        """Attach hooks after validating every target.
+
+        Set allow_adapter_mismatch to explicitly use different live PEFT weights
+        in place of saved deltas. A zero adapter uses the saved standalone delta.
+        """
         self.detach()
-        inner_model = self._unwrap_model(model)
-        layers = get_decoder_layers(cast(Any, inner_model))
-        num_layers = len(layers)
-
-        for layer_idx in self.condition_vectors:
-            if not (0 <= layer_idx < num_layers):
-                raise IndexError(
-                    f"Condition vector layer index {layer_idx} out of range for model with {num_layers} layers"
+        self.clear_telemetry()
+        inner = self._unwrap_model(model)
+        layers = get_decoder_layers(cast(Any, inner))
+        planned = self._plan_targets(
+            model, inner, layers, target_modules, allow_adapter_mismatch
+        )
+        try:
+            if self.token_mode == "last_prompt_token":
+                # Capture the original padding mask before causal mask conversion,
+                # and the cache length before the first block appends its keys.
+                root = inner.get_base_model() if isinstance(inner, PeftModel) else inner
+                self._handles.append(
+                    root.register_forward_pre_hook(self._begin_prompt, with_kwargs=True)
                 )
-
-        named_modules = dict(inner_model.named_modules())
-        canonical_modules = {
-            _strip_peft_prefix(name): (name, mod) for name, mod in named_modules.items()
-        }
-
-        self._attached_inner_model = inner_model
-        self._attached_peft_modules = []
-        self._layer_states = {}
-
-        # Register decoder-layer pre-hooks (compute gate) and post-hooks (clear gate).
-        for layer_idx, cond_bank in self.condition_vectors.items():
-            cfg = self.layer_configs[layer_idx]
-            state = _LayerRuntimeState()
-            self._layer_states[layer_idx] = state
-            has_nonzero_cond = bool(cond_bank.any().item())
-            device_cond_cache: dict[torch.device, Tensor] = {}
-
-            def _make_pre_hook(
-                l_idx: int,
-                bank_cpu: Tensor,
-                gate_cfg: LayerGateConfig,
-                l_state: _LayerRuntimeState,
-                nonzero_cond: bool,
-                cond_cache: dict[torch.device, Tensor],
-            ) -> Any:
-                def _pre_hook(
-                    _mod: nn.Module,
-                    args: tuple[Any, ...],
-                    kwargs: dict[str, Any],
-                ) -> None:
-                    hidden = args[0] if args else kwargs.get("hidden_states")
-                    if not isinstance(hidden, Tensor):
-                        l_state.current_gate = None
-                        l_state.active = False
-                        return
-
-                    if not nonzero_cond:
-                        if self.token_mode == "last_prompt_token":
-                            sim_shape = hidden.shape[:-2] if hidden.ndim >= 3 else ()
-                            gate_shape = (
-                                (*hidden.shape[:-2], 1, 1)
-                                if hidden.ndim >= 3
-                                else (1, 1)
-                            )
-                        else:
-                            sim_shape = hidden.shape[:-1]
-                            gate_shape = (*hidden.shape[:-1], 1)
-                        zero_sim = torch.zeros(
-                            sim_shape, device=hidden.device, dtype=torch.float32
-                        )
-                        zero_gate = torch.zeros(
-                            gate_shape, device=hidden.device, dtype=torch.float32
-                        )
-                        l_state.current_gate = zero_gate
-                        l_state.active = False
-                        self.last_similarities[l_idx] = zero_sim.detach().cpu()
-                        self.last_gates[l_idx] = zero_gate.detach().cpu()
-                        return
-
-                    bank_dev = cond_cache.get(hidden.device)
-                    if bank_dev is None:
-                        bank_dev = bank_cpu.to(
-                            device=hidden.device, dtype=torch.float32
-                        )
-                        cond_cache[hidden.device] = bank_dev
-
-                    if self.token_mode == "last_prompt_token":
-                        probe = hidden[..., -1, :]
-                        sim = compute_cosine_similarity(probe, bank_dev)
-                        gate = compute_gate(
-                            sim,
-                            threshold=gate_cfg.threshold,
-                            temperature=gate_cfg.temperature,
-                            deadzone=gate_cfg.deadzone,
-                        )
-                        if hidden.ndim >= 3:
-                            gate_bcast = gate.unsqueeze(-1).unsqueeze(-1)
-                        else:
-                            gate_bcast = gate.reshape(1, 1)
-                    else:
-                        sim = compute_cosine_similarity(hidden, bank_dev)
-                        gate = compute_gate(
-                            sim,
-                            threshold=gate_cfg.threshold,
-                            temperature=gate_cfg.temperature,
-                            deadzone=gate_cfg.deadzone,
-                        )
-                        gate_bcast = gate.unsqueeze(-1)
-
-                    l_state.current_gate = gate_bcast
-                    l_state.active = bool(gate_bcast.any().item())
-                    self.last_similarities[l_idx] = sim.detach().cpu()
-                    self.last_gates[l_idx] = gate_bcast.detach().cpu()
-
-                return _pre_hook
-
-            def _make_post_hook(l_state: _LayerRuntimeState) -> Any:
-                def _post_hook(
-                    _mod: nn.Module, _inputs: tuple[Any, ...], _output: Any
-                ) -> None:
-                    l_state.current_gate = None
-                    l_state.active = False
-
-                return _post_hook
-
-            layer_mod = layers[layer_idx]
-            self._handles.append(
-                layer_mod.register_forward_pre_hook(
-                    _make_pre_hook(
-                        layer_idx,
-                        cond_bank,
-                        cfg,
-                        state,
-                        has_nonzero_cond,
-                        device_cond_cache,
-                    ),
-                    with_kwargs=True,
+                self._handles.append(
+                    root.register_forward_hook(self._end_prompt, always_call=True)
                 )
-            )
-            self._handles.append(
-                layer_mod.register_forward_hook(_make_post_hook(state))
-            )
-
-        def _hook_peft_linear(
-            l_idx: int, full_name: str, peft_mod: PeftLoraLinear
-        ) -> None:
-            l_state = self._layer_states[l_idx]
-            lora_b_mod = peft_mod.lora_B[self.adapter_name]
-
-            def _lora_b_hook(
-                _mod: nn.Module, _inputs: tuple[Tensor, ...], output: Tensor
-            ) -> Tensor:
-                if not l_state.active or l_state.current_gate is None:
-                    return torch.zeros_like(output)
-                g_bcast = _broadcast_gate(l_state.current_gate, output).to(output.dtype)
-                return torch.where(
-                    g_bcast == 0, torch.zeros_like(output), output * g_bcast
-                )
-
-            self._handles.append(lora_b_mod.register_forward_hook(_lora_b_hook))
-            self._attached_peft_modules.append((l_idx, full_name, peft_mod))
-
-        def _hook_standalone_linear(
-            l_idx: int, linear_mod: nn.Module, spec: GatedDeltaSpec
-        ) -> None:
-            l_state = self._layer_states[l_idx]
-            factor_cache: dict[torch.device, tuple[Tensor, Tensor]] = {}
-
-            def _linear_hook(
-                _mod: nn.Module, inputs: tuple[Tensor, ...], output: Tensor
-            ) -> Tensor:
-                if not l_state.active or l_state.current_gate is None:
-                    return output
-                x = inputs[0]
-                cached = factor_cache.get(x.device)
-                if cached is None:
-                    cached = (
-                        spec.lora_a.to(device=x.device, dtype=torch.float32),
-                        spec.lora_b.to(device=x.device, dtype=torch.float32),
-                    )
-                    factor_cache[x.device] = cached
-                a_dev, b_dev = cached
-                delta = spec.scaling * F.linear(
-                    F.linear(x.to(torch.float32), a_dev), b_dev
-                )
-                g_bcast = _broadcast_gate(l_state.current_gate, output).to(
-                    torch.float32
-                )
-                steered = (output.to(torch.float32) + g_bcast * delta).to(output.dtype)
-                return torch.where(g_bcast == 0, output, steered)
-
-            self._handles.append(linear_mod.register_forward_hook(_linear_hook))
-
-        # Attach target-module hooks (standalone deltas OR PEFT adapter modules).
-        if self.deltas is not None:
-            for spec in self.deltas.values():
-                if spec.layer_index not in self._layer_states:
-                    continue
-                resolved: tuple[str, nn.Module] | None = None
-                if spec.module_name in named_modules:
-                    resolved = (spec.module_name, named_modules[spec.module_name])
-                else:
-                    canon = _strip_peft_prefix(spec.module_name)
-                    if canon in canonical_modules:
-                        resolved = canonical_modules[canon]
-                if resolved is None:
-                    raise KeyError(
-                        f"Gated delta module {spec.module_name!r} not found in model"
-                    )
-                full_name, mod = resolved
-                if (
-                    isinstance(mod, PeftLoraLinear)
-                    and self.adapter_name in mod.lora_B
-                    and bool(
-                        cast(Tensor, mod.lora_B[self.adapter_name].weight).any().item()
-                    )
-                ):
-                    _hook_peft_linear(spec.layer_index, full_name, mod)
-                else:
-                    _hook_standalone_linear(spec.layer_index, mod, spec)
-        else:
-            id_to_name = {id(mod): name for name, mod in inner_model.named_modules()}
-            for layer_idx in self.condition_vectors:
-                if target_modules is not None and layer_idx in target_modules:
-                    for mod_name in target_modules[layer_idx]:
-                        mod = named_modules.get(mod_name)
-                        if mod is None:
-                            canon = _strip_peft_prefix(mod_name)
-                            pair = canonical_modules.get(canon)
-                            if pair is None:
-                                raise KeyError(
-                                    f"Target module {mod_name!r} not found in model"
-                                )
-                            mod_name, mod = pair
-                        if (
-                            isinstance(mod, PeftLoraLinear)
-                            and self.adapter_name in mod.lora_B
-                        ):
-                            _hook_peft_linear(layer_idx, mod_name, mod)
-                else:
-                    layer_mod = layers[layer_idx]
-                    for submod in layer_mod.modules():
-                        if (
-                            isinstance(submod, PeftLoraLinear)
-                            and self.adapter_name in submod.lora_B
-                        ):
-                            _hook_peft_linear(
-                                layer_idx, id_to_name.get(id(submod), ""), submod
-                            )
-
+            for idx in self.condition_vectors:
+                self._hook_layer(layers[idx], idx)
+            for mod, spec, peft in planned:
+                self._hook_target(mod, spec, peft)
+        except BaseException:
+            self.detach()
+            raise
+        self._snapshots = [spec for _, spec, _ in planned]
         return self
 
+    def _begin_prompt(
+        self, _mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> None:
+        kwargs = _forward_arguments(_mod, args, kwargs)
+        self._prompt_mask = kwargs.get("attention_mask")
+        self._decode = _is_decode(kwargs)
+        if self._decode is None:
+            # Standard HF forwards can create an empty cache internally, which
+            # already looks nonempty to the second block of a one-token prompt.
+            self._decode = False
+
+    def _end_prompt(
+        self, _mod: nn.Module, _args: tuple[Any, ...], _output: Any
+    ) -> None:
+        self._prompt_mask = None
+        self._decode = None
+
+    def _hook_layer(self, layer: nn.Module, idx: int) -> None:
+        state = _LayerRuntimeState()
+        self._layer_states[idx] = state
+        cfg = self.layer_configs[idx]
+        bank = self.condition_vectors[idx]
+        cache: dict[torch.device, Tensor] = {}
+
+        def pre(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            hidden = args[0] if args else kwargs.get("hidden_states")
+            if (
+                not isinstance(hidden, Tensor)
+                or hidden.ndim not in (2, 3)
+                or hidden.shape[-1] != bank.shape[1]
+            ):
+                raise ValueError(f"Invalid hidden states for condition layer {idx}")
+            prompt = self.token_mode == "last_prompt_token"
+            probe = hidden
+            if prompt:
+                kwargs = _forward_arguments(_mod, args, kwargs)
+                decode = (
+                    self._decode if self._decode is not None else _is_decode(kwargs)
+                )
+                latch = state.latched_gate
+                if (
+                    decode
+                    and hidden.shape[-2] == 1
+                    and latch is not None
+                    and latch.shape[:-2] == hidden.shape[:-2]
+                ):
+                    state.current_gate = latch.to(hidden.device)
+                    self.last_gates[idx] = latch.cpu()
+                    return
+                mask = (
+                    self._prompt_mask
+                    if self._prompt_mask is not None
+                    else kwargs.get("attention_mask")
+                )
+                probe = _last_unmasked(hidden, mask)
+            if hidden.device not in cache:
+                cache[hidden.device] = bank.to(hidden.device)
+            sim = compute_cosine_similarity(probe, cache[hidden.device])
+            gate = compute_gate(
+                sim,
+                threshold=cfg.threshold,
+                temperature=cfg.temperature,
+                deadzone=cfg.deadzone,
+            ).unsqueeze(-1)
+            if prompt:
+                gate = gate.unsqueeze(-1)
+                state.latched_gate = gate.detach()
+            # Preserve B and S even when the prompt gate is constant across S.
+            state.current_gate = gate.expand(*hidden.shape[:-1], 1)
+            self.last_similarities[idx] = sim.detach().cpu()
+            self.last_gates[idx] = gate.detach().cpu()
+
+        def post(_mod: nn.Module, _args: tuple[Any, ...], _output: Any) -> None:
+            state.current_gate = None
+
+        self._handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
+        self._handles.append(layer.register_forward_hook(post, always_call=True))
+
+    def _hook_target(self, module: nn.Module, spec: GatedDeltaSpec, peft: bool) -> None:
+        state = self._layer_states[spec.layer_index]
+        factors: dict[torch.device, tuple[Tensor, Tensor]] = {}
+
+        def hook(
+            mod: nn.Module,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            output: Tensor,
+        ) -> Tensor:
+            if not peft and (
+                getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False)
+            ):
+                return output
+            if state.current_gate is None:
+                return torch.zeros_like(output) if peft else output
+            g = _broadcast_gate(state.current_gate, output)
+            if peft:
+                return torch.where(
+                    g == 0, torch.zeros_like(output), output * g.to(output.dtype)
+                )
+            if not g.any():
+                return output
+            x = args[0] if args else kwargs.get("input", kwargs.get("x"))
+            if not isinstance(x, Tensor):
+                raise TypeError(f"Missing linear input for {spec.module_name!r}")
+            if output.device not in factors:
+                factors[output.device] = (
+                    spec.lora_a.to(output.device),
+                    spec.lora_b.to(output.device),
+                )
+            a, b = factors[output.device]
+            with torch.amp.autocast(output.device.type, enabled=False):
+                delta = spec.scaling * F.linear(
+                    F.linear(x.to(output.device, torch.float32), a), b
+                )
+                steered = (output.float() + g * delta).to(output.dtype)
+            return torch.where(g == 0, output, steered)
+
+        target = cast(LoraLayer, module).lora_B[self.adapter_name] if peft else module
+        self._handles.append(target.register_forward_hook(hook, with_kwargs=True))
+
     def detach(self) -> None:
-        """Remove all registered PyTorch hooks cleanly and reset runtime state."""
+        """Remove hooks and cached prompt state, retaining the last successful snapshot."""
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
         self._layer_states.clear()
-        self._attached_peft_modules.clear()
-        self._attached_inner_model = None
+        self._prompt_mask = None
+        self._decode = None
 
     def __enter__(self) -> Self:
         return self
@@ -796,40 +908,8 @@ class ConditionalGateController:
     def __exit__(self, *_exc: object) -> None:
         self.detach()
 
-    def _collect_exportable_deltas(self) -> list[GatedDeltaSpec]:
-        if self.deltas is not None:
-            return list(self.deltas.values())
-        collected: list[GatedDeltaSpec] = []
-        for layer_idx, full_name, peft_mod in self._attached_peft_modules:
-            lora_a = (
-                cast(Tensor, peft_mod.lora_A[self.adapter_name].weight)
-                .detach()
-                .to(device="cpu", dtype=torch.float32, copy=True)
-            )
-            lora_b = (
-                cast(Tensor, peft_mod.lora_B[self.adapter_name].weight)
-                .detach()
-                .to(device="cpu", dtype=torch.float32, copy=True)
-            )
-            scaling_attr = getattr(peft_mod, "scaling", {self.adapter_name: 1.0})
-            scaling = float(
-                scaling_attr[self.adapter_name]
-                if isinstance(scaling_attr, Mapping)
-                else scaling_attr
-            )
-            collected.append(
-                GatedDeltaSpec(
-                    module_name=_strip_peft_prefix(full_name),
-                    layer_index=layer_idx,
-                    lora_a=lora_a,
-                    lora_b=lora_b,
-                    scaling=scaling,
-                )
-            )
-        return collected
-
     def save(self, path: Path | str) -> Path:
-        """Save gate config (JSON) and condition/delta tensors (safetensors) atomically."""
+        """Atomically replace each owned file, preserving unrelated directory contents."""
         out_dir = Path(path)
         tensors: dict[str, Tensor] = {}
         layer_cfg_payload: dict[str, dict[str, float]] = {}
@@ -845,7 +925,9 @@ class ConditionalGateController:
                 "deadzone": cfg.deadzone,
             }
 
-        delta_specs = self._collect_exportable_deltas()
+        delta_specs = self._snapshots or list((self.deltas or {}).values())
+        if not delta_specs:
+            raise ValueError("Cannot save an empty gate controller without deltas")
         delta_payload: list[dict[str, Any]] = []
         for idx, spec in enumerate(delta_specs):
             prefix = f"delta.{idx}"
@@ -877,27 +959,21 @@ class ConditionalGateController:
 
         if out_dir.is_symlink():
             raise FileExistsError(f"{out_dir} is a symbolic link")
-        out_dir.parent.mkdir(parents=True, exist_ok=True)
-        staging = out_dir.parent / f".{out_dir.name}.tmp-{uuid.uuid4().hex}"
-        staging.mkdir()
-        try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=out_dir, prefix=".gate-") as tmp:
+            staging = Path(tmp)
             save_file(
                 tensors,
                 staging / _GATE_TENSORS_FILENAME,
                 metadata={"format": "pt", "schema_version": _GATE_SCHEMA_VERSION},
             )
             (staging / _GATE_CONFIG_FILENAME).write_text(
-                json.dumps(config_payload, indent=2, sort_keys=True) + "\n",
+                json.dumps(config_payload, indent=2, sort_keys=True, allow_nan=False)
+                + "\n",
                 encoding="utf-8",
             )
-            if out_dir.exists():
-                if not out_dir.is_dir():
-                    raise FileExistsError(f"{out_dir} exists and is not a directory")
-                shutil.rmtree(out_dir)
-            os.replace(staging, out_dir)
-        except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
+            for filename in (_GATE_TENSORS_FILENAME, _GATE_CONFIG_FILENAME):
+                os.replace(staging / filename, out_dir / filename)
         return out_dir
 
     @classmethod
@@ -920,6 +996,8 @@ class ConditionalGateController:
 
         condition_vectors: dict[int, Tensor] = {}
         layer_configs: dict[int, LayerGateConfig] = {}
+        if not cfg.get("layers"):
+            raise ValueError("Saved controller contains no condition layers")
         for layer_str, layer_data in cfg["layers"].items():
             layer_idx = int(layer_str)
             cond_key = f"cond.{layer_idx}"
@@ -934,26 +1012,27 @@ class ConditionalGateController:
                 deadzone=float(layer_data["deadzone"]),
             )
 
-        deltas: dict[str, GatedDeltaSpec] | None = None
-        raw_deltas = cfg.get("deltas") or []
-        if raw_deltas:
-            deltas = {}
-            for entry in raw_deltas:
-                prefix = str(entry["key_prefix"])
-                a_key, b_key = f"{prefix}.lora_a", f"{prefix}.lora_b"
-                if a_key not in tensors or b_key not in tensors:
-                    raise ValueError(
-                        f"Missing delta tensors {a_key!r}/{b_key!r} in {tensors_path}"
-                    )
-                mod_name = str(entry["module_name"])
-                deltas[mod_name] = GatedDeltaSpec(
-                    module_name=mod_name,
-                    layer_index=int(entry["layer_index"]),
-                    lora_a=tensors[a_key],
-                    lora_b=tensors[b_key],
-                    scaling=float(entry["scaling"]),
+        raw_deltas = cfg.get("deltas")
+        if not raw_deltas:
+            raise ValueError("Saved controller contains no deltas")
+        deltas: dict[str, GatedDeltaSpec] = {}
+        for entry in raw_deltas:
+            prefix = str(entry["key_prefix"])
+            a_key, b_key = f"{prefix}.lora_a", f"{prefix}.lora_b"
+            if a_key not in tensors or b_key not in tensors:
+                raise ValueError(
+                    f"Missing delta tensors {a_key!r}/{b_key!r} in {tensors_path}"
                 )
-
+            mod_name = str(entry["module_name"])
+            if mod_name in deltas:
+                raise ValueError(f"Duplicate delta for {mod_name!r}")
+            deltas[mod_name] = GatedDeltaSpec(
+                module_name=mod_name,
+                layer_index=int(entry["layer_index"]),
+                lora_a=tensors[a_key],
+                lora_b=tensors[b_key],
+                scaling=float(entry["scaling"]),
+            )
         return cls(
             condition_vectors=condition_vectors,
             threshold=float(cfg["threshold"]),
@@ -1002,9 +1081,10 @@ def _compute_layer_projection(
                 rank=rank - 1,
                 orthogonalize_direction=True,
             )
-            for row in extra:
-                left_cols.append(row)
-                right_rows.append(row)
+            # Compose (I - U.T @ U) @ (I - a @ b.T). Extra directions
+            # lie in ker(b.T), but need not be orthogonal to a.
+            left_cols.extend(extra.unbind())
+            right_rows.extend((extra - (extra @ a)[:, None] * b).unbind())
         left = torch.stack(left_cols, dim=1).to(torch.float32).contiguous()
         right = torch.stack(right_rows, dim=0).to(torch.float32).contiguous()
         return left, right
