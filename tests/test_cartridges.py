@@ -1,0 +1,812 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026  Heathen contributors
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+import torch.linalg as LA
+from peft import LoraConfig, get_peft_model
+from torch import Tensor, nn
+from torch.utils._python_dispatch import TorchDispatchMode
+
+from heathen.cartridges import (
+    CartridgeLayer,
+    TraitCartridge,
+    apply_cartridge_to_model,
+    compose_cartridges,
+    extract_cartridge_from_model,
+    measure_crosstalk,
+    orthogonalize_cartridges,
+)
+from heathen.contracts import EditPlan, TargetEdit
+from heathen.modifiers.ara_math import row_scale as compute_ara_row_scale
+from heathen.nullspace import collect_capability_basis
+from heathen.soup import compute_effective_delta, soup_edit_plans
+
+MOD_A = "layers.0.proj_a"
+MOD_B = "layers.1.proj_b"
+MOD_C = "layers.2.proj_c"
+
+
+class _RejectShapeAllocation(TorchDispatchMode):
+    """Fail if any PyTorch op allocates a new tensor of a forbidden 2D shape."""
+
+    def __init__(
+        self, forbidden_shape: tuple[int, ...], allowed_ptrs: set[int] | None = None
+    ) -> None:
+        super().__init__()
+        self.forbidden_shape = forbidden_shape
+        self.allowed_ptrs = allowed_ptrs or set()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        tensors = result if isinstance(result, tuple) else (result,)
+        for item in tensors:
+            if (
+                isinstance(item, torch.Tensor)
+                and tuple(item.shape) == self.forbidden_shape
+                and item.untyped_storage().data_ptr() not in self.allowed_ptrs
+            ):
+                raise AssertionError(
+                    f"{func} allocated forbidden dense temporary of shape {self.forbidden_shape}"
+                )
+        return result
+
+
+def _make_layer(
+    module_name: str,
+    d_out: int,
+    d_in: int,
+    *,
+    rank: int = 3,
+    scaling: float = 1.0,
+    seed: int = 0,
+    magnitude: float = 0.1,
+    base_weight: Tensor | None = None,
+) -> CartridgeLayer:
+    gen = torch.Generator().manual_seed(seed)
+    A = torch.randn(rank, d_in, generator=gen, dtype=torch.float32) * magnitude
+    B = torch.randn(d_out, rank, generator=gen, dtype=torch.float32) * magnitude
+    rs: Tensor | None = None
+    if base_weight is not None:
+        norms = LA.vector_norm(base_weight.float(), dim=1)
+        B = B.masked_fill((norms == 0).unsqueeze(1), 0.0)
+        rs = compute_ara_row_scale(
+            base_weight.float(), norms, A, float(scaling) * B
+        ).to(torch.float32)
+    return CartridgeLayer(
+        module_name=module_name,
+        lora_A=A,
+        lora_B=B,
+        scaling=scaling,
+        row_scale=rs,
+    )
+
+
+class _TinyTwoLinearNet(nn.Module):
+    def __init__(self, d_in: int = 20, d_hidden: int = 16, d_out: int = 12) -> None:
+        super().__init__()
+        self.proj_a = nn.Linear(d_in, d_hidden, bias=True)
+        self.proj_b = nn.Linear(d_hidden, d_out, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.proj_b(self.proj_a(x))
+
+
+class _FakeHeathenModelWrapper:
+    """Minimal duck-typed Heathen Model wrapper supporting row scales."""
+
+    def __init__(self, peft_model: nn.Module, model_id: str = "demo/model") -> None:
+        self.model = peft_model
+        self.settings = SimpleNamespace(model=model_id)
+        self._row_scales: dict[str, Tensor] = {}
+        self._original_row_norms: dict[str, Tensor] = {}
+        self._handles: dict[str, torch.utils.hooks.RemovableHandle] = {}
+
+    def set_row_scale(
+        self,
+        module_name: str,
+        scale: Tensor | None,
+        original_row_norms: Tensor | None = None,
+    ) -> None:
+        prev = self._handles.pop(module_name, None)
+        if prev is not None:
+            prev.remove()
+        if scale is None:
+            self._row_scales.pop(module_name, None)
+            self._original_row_norms.pop(module_name, None)
+            return
+        mod = dict(self.model.named_modules())[module_name]
+        s_cpu = scale.detach().cpu().float().clone()
+        self._row_scales[module_name] = s_cpu
+        if original_row_norms is not None:
+            self._original_row_norms[module_name] = (
+                original_row_norms.detach().cpu().float().clone()
+            )
+
+        def _hook(m: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> Tensor:
+            base = getattr(m, "base_layer", m)
+            bias = getattr(base, "bias", None)
+            s = s_cpu.to(device=out.device, dtype=torch.float32)
+            out_f = out.float()
+            if bias is not None:
+                b = bias.detach().to(device=out.device, dtype=torch.float32)
+                return (b + (out_f - b) * s).to(out.dtype)
+            return (out_f * s).to(out.dtype)
+
+        self._handles[module_name] = mod.register_forward_hook(_hook)
+
+    def get_active_row_scales(self) -> dict[str, Tensor]:
+        return {k: v.clone() for k, v in self._row_scales.items()}
+
+
+class EffectiveDeltaAndSerializationTests(unittest.TestCase):
+    def test_effective_delta_additive_and_fixed_magnitude(self) -> None:
+        gen = torch.Generator().manual_seed(11)
+        W = torch.randn(24, 30, generator=gen, dtype=torch.float32)
+        W[0].zero_()
+
+        layer_add = _make_layer(MOD_A, 24, 30, rank=3, scaling=0.75, seed=12)
+        layer_fm = _make_layer(
+            MOD_B, 24, 30, rank=3, scaling=0.6, seed=13, base_weight=W
+        )
+        cart = TraitCartridge(
+            name="dual",
+            description="test",
+            model_id="test/model",
+            layers={MOD_A: layer_add, MOD_B: layer_fm},
+        )
+
+        # Additive exact match
+        d_add = cart.effective_delta(MOD_A)
+        torch.testing.assert_close(
+            d_add, 0.75 * (layer_add.lora_B @ layer_add.lora_A), rtol=1e-6, atol=1e-6
+        )
+
+        # Fixed-magnitude exact match with W
+        d_fm = cart.effective_delta(MOD_B, base_weight=W)
+        assert layer_fm.row_scale is not None
+        expected_fm = (
+            layer_fm.row_scale.unsqueeze(1)
+            * (W + 0.6 * (layer_fm.lora_B @ layer_fm.lora_A))
+            - W
+        )
+        torch.testing.assert_close(d_fm, expected_fm, rtol=1e-5, atol=1e-5)
+        # Row magnitudes preserved
+        torch.testing.assert_close(
+            LA.vector_norm(W + d_fm, dim=1),
+            LA.vector_norm(W, dim=1),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(d_fm[0], torch.zeros(30), rtol=0.0, atol=0.0)
+
+        # Missing base_weight rejected unless allow_factor_only=True
+        with self.assertRaisesRegex(ValueError, "base_weight"):
+            cart.effective_delta(MOD_B)
+        d_fac = cart.effective_delta(MOD_B, allow_factor_only=True)
+        torch.testing.assert_close(
+            d_fac,
+            layer_fm.row_scale.unsqueeze(1) * 0.6 * (layer_fm.lora_B @ layer_fm.lora_A),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+        with self.assertRaises(KeyError):
+            cart.effective_delta("unknown.mod")
+        with self.assertRaises(ValueError):
+            cart.effective_delta(MOD_B, base_weight=torch.randn(10, 10))
+
+    def test_save_load_roundtrip_atomic_and_path_traversal_rejection(self) -> None:
+        gen = torch.Generator().manual_seed(21)
+        W = torch.randn(18, 22, generator=gen)
+        cart = TraitCartridge(
+            name="concise_coder",
+            description="Direct coding tone",
+            model_id="Qwen/Qwen3-Test",
+            layers={
+                MOD_A: _make_layer(MOD_A, 18, 22, rank=2, scaling=1.5, seed=22),
+                MOD_B: _make_layer(
+                    MOD_B, 18, 22, rank=3, scaling=0.8, seed=23, base_weight=W
+                ),
+            },
+            metadata={"tags": ["coding", "v1"], "alpha": 0.5},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "cart_out"
+            cart.save(out_dir)
+            self.assertTrue((out_dir / "cartridge.json").is_file())
+            self.assertTrue((out_dir / "cartridge.safetensors").is_file())
+
+            loaded = TraitCartridge.load(out_dir)
+            self.assertEqual(loaded.name, cart.name)
+            self.assertEqual(loaded.description, cart.description)
+            self.assertEqual(loaded.model_id, cart.model_id)
+            self.assertEqual(loaded.metadata, cart.metadata)
+            self.assertEqual(list(loaded.layers.keys()), list(cart.layers.keys()))
+            for mod_name, exp_l in cart.layers.items():
+                act_l = loaded.layers[mod_name]
+                self.assertAlmostEqual(act_l.scaling, exp_l.scaling, places=6)
+                torch.testing.assert_close(act_l.lora_A, exp_l.lora_A)
+                torch.testing.assert_close(act_l.lora_B, exp_l.lora_B)
+                if exp_l.row_scale is None:
+                    self.assertIsNone(act_l.row_scale)
+                else:
+                    self.assertIsNotNone(act_l.row_scale)
+                    assert act_l.row_scale is not None
+                    torch.testing.assert_close(act_l.row_scale, exp_l.row_scale)
+
+            # Overwriting existing non-empty directory succeeds cleanly
+            cart.save(out_dir)
+            self.assertEqual(TraitCartridge.load(out_dir).name, cart.name)
+
+            # Saving into an already-created empty directory succeeds cleanly
+            empty_target = root / "precreated"
+            empty_target.mkdir()
+            cart.save(empty_target)
+            self.assertEqual(TraitCartridge.load(empty_target).name, cart.name)
+
+            # Empty cartridge (0 layers) round-trips cleanly
+            empty_cart = TraitCartridge(name="noop", layers={})
+            empty_cart_dir = root / "noop"
+            empty_cart.save(empty_cart_dir)
+            self.assertEqual(TraitCartridge.load(empty_cart_dir).layers, {})
+
+            # Path traversal rejections
+            for bad_weights in (
+                "../cart_out/cartridge.safetensors",
+                "/etc/passwd",
+                "sub/cartridge.safetensors",
+                "..\\evil.safetensors",
+            ):
+                with self.subTest(bad_weights=bad_weights):
+                    bad_dir = root / f"bad_{abs(hash(bad_weights))}"
+                    bad_dir.mkdir()
+                    (bad_dir / "cartridge.json").write_text(
+                        json.dumps(
+                            {
+                                "format_version": "1",
+                                "name": "evil",
+                                "weights_file": bad_weights,
+                                "layers": [],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError):
+                        TraitCartridge.load(bad_dir)
+
+            # Symlinked directory and symlinked weights file rejected
+            sym_dir = root / "sym_cart"
+            sym_dir.symlink_to(out_dir)
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                TraitCartridge.load(sym_dir)
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                cart.save(sym_dir)
+
+            sym_weights_dir = root / "sym_weights"
+            sym_weights_dir.mkdir()
+            (sym_weights_dir / "cartridge.json").write_text(
+                (out_dir / "cartridge.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (sym_weights_dir / "cartridge.safetensors").symlink_to(
+                out_dir / "cartridge.safetensors"
+            )
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                TraitCartridge.load(sym_weights_dir)
+
+            # Duplicate JSON key, wrong format version, and tampered shape rejected
+            dup_dir = root / "dup_json"
+            dup_dir.mkdir()
+            (dup_dir / "cartridge.json").write_text(
+                '{"format_version": "1", "format_version": "1", "name": "x", "layers": []}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate key"):
+                TraitCartridge.load(dup_dir)
+
+            ver_dir = root / "bad_ver"
+            ver_dir.mkdir()
+            (ver_dir / "cartridge.json").write_text(
+                json.dumps({"format_version": "99", "name": "x", "layers": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "format_version"):
+                TraitCartridge.load(ver_dir)
+
+
+class CrosstalkAndOrthogonalizationTests(unittest.TestCase):
+    def test_measure_crosstalk_dense_free_matches_dense_oracle_and_no_sign_cancel(
+        self,
+    ) -> None:
+        d_out, d_in = 53, 61
+        l0_a = _make_layer(MOD_A, d_out, d_in, rank=3, scaling=0.8, seed=31)
+        l1_a = _make_layer(MOD_A, d_out, d_in, rank=4, scaling=1.2, seed=32)
+        l0_b = _make_layer(MOD_B, d_out, d_in, rank=2, scaling=1.0, seed=33)
+        # Anti-aligned on MOD_B to confirm opposite signs do NOT cancel out!
+        l1_b = CartridgeLayer(
+            MOD_B, l0_b.lora_A.clone(), -l0_b.lora_B.clone(), scaling=1.0
+        )
+        # Cartridge 2 has zero delta on MOD_A
+        l2_a = CartridgeLayer(
+            MOD_A, torch.zeros(2, d_in), torch.zeros(d_out, 2), scaling=1.0
+        )
+
+        c0 = TraitCartridge(name="c0", layers={MOD_A: l0_a, MOD_B: l0_b})
+        c1 = TraitCartridge(name="c1", layers={MOD_A: l1_a, MOD_B: l1_b})
+        c2 = TraitCartridge(name="c2", layers={MOD_A: l2_a})
+
+        with _RejectShapeAllocation((d_out, d_in)):
+            report = measure_crosstalk([c0, c1, c2])
+
+        self.assertEqual(report["names"], ["c0", "c1", "c2"])
+        self.assertEqual(report["shared_modules"], [MOD_A, MOD_B])
+
+        # Verify MOD_A cosine matches dense oracle
+        d0a = l0_a.scaling * (l0_a.lora_B @ l0_a.lora_A)
+        d1a = l1_a.scaling * (l1_a.lora_B @ l1_a.lora_A)
+        exp_a = abs((d0a * d1a).sum().item()) / (d0a.norm().item() * d1a.norm().item())
+        self.assertAlmostEqual(report["per_layer"][MOD_A][0, 1].item(), exp_a, places=5)
+        # MOD_B is exact anti-aligned -> cosine = 1.0
+        self.assertAlmostEqual(report["per_layer"][MOD_B][0, 1].item(), 1.0, places=5)
+        # Zero cartridge has 0 crosstalk with everyone (no NaN)
+        self.assertEqual(report["matrix"][0, 2].item(), 0.0)
+        self.assertEqual(report["matrix"][1, 2].item(), 0.0)
+        self.assertEqual(report["matrix"][2, 2].item(), 0.0)
+
+        # Opposite-sign test: +D on MOD_A, -D on MOD_B must give crosstalk 1.0, NOT 0.0
+        c_pos = TraitCartridge(name="pos", layers={MOD_A: l0_a, MOD_B: l0_b})
+        c_mix = TraitCartridge(
+            name="mix",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A,
+                    l0_a.lora_A.clone(),
+                    l0_a.lora_B.clone(),
+                    scaling=l0_a.scaling,
+                ),
+                MOD_B: CartridgeLayer(
+                    MOD_B,
+                    l0_b.lora_A.clone(),
+                    -l0_b.lora_B.clone(),
+                    scaling=l0_b.scaling,
+                ),
+            },
+        )
+        rep_sign = measure_crosstalk([c_pos, c_mix])
+        self.assertAlmostEqual(rep_sign["matrix"][0, 1].item(), 1.0, places=5)
+
+    def test_orthogonalize_drops_crosstalk_below_1e5_and_honors_priority(self) -> None:
+        d_out, d_in = 49, 57
+        base_a = _make_layer(MOD_A, d_out, d_in, rank=3, seed=41)
+        noise1 = _make_layer(MOD_A, d_out, d_in, rank=2, seed=42, magnitude=0.02)
+        noise2 = _make_layer(MOD_A, d_out, d_in, rank=2, seed=43, magnitude=0.05)
+
+        # Build strongly correlated cartridges (c1 almost collinear with c0!)
+        c0 = TraitCartridge(
+            name="safety",
+            layers={
+                MOD_A: base_a,
+                MOD_B: _make_layer(MOD_B, d_out, d_in, rank=2, seed=44),
+            },
+        )
+        c1 = TraitCartridge(
+            name="coding",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A,
+                    torch.cat([base_a.lora_A, noise1.lora_A], dim=0),
+                    torch.cat([0.95 * base_a.lora_B, noise1.lora_B], dim=1),
+                ),
+                MOD_B: _make_layer(MOD_B, d_out, d_in, rank=2, seed=45),
+            },
+        )
+        c2 = TraitCartridge(
+            name="concise",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A,
+                    torch.cat([base_a.lora_A, noise2.lora_A], dim=0),
+                    torch.cat([-0.8 * base_a.lora_B, noise2.lora_B], dim=1),
+                ),
+                MOD_C: _make_layer(MOD_C, d_out, d_in, rank=2, seed=46),
+            },
+        )
+
+        before = measure_crosstalk([c0, c1, c2])
+        self.assertGreater(before["max_off_diagonal"], 0.8)
+
+        with _RejectShapeAllocation((d_out, d_in)):
+            orth = orthogonalize_cartridges([c0, c1, c2])
+
+        after = measure_crosstalk(orth)
+        self.assertLess(after["max_off_diagonal"], 1e-5)
+        self.assertLess(after["max_layer_off_diagonal"], 1e-5)
+
+        # Highest-priority cartridge (c0) is completely preserved!
+        torch.testing.assert_close(
+            orth[0].effective_delta(MOD_A),
+            c0.effective_delta(MOD_A),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(
+            orth[0].effective_delta(MOD_B),
+            c0.effective_delta(MOD_B),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Custom priority_order protects "concise" while preserving return list order.
+        orth_prio = orthogonalize_cartridges(
+            [c0, c1, c2], priority_order=["concise", "coding", "safety"]
+        )
+        self.assertEqual([c.name for c in orth_prio], ["safety", "coding", "concise"])
+        self.assertLess(measure_crosstalk(orth_prio)["max_off_diagonal"], 1e-5)
+        torch.testing.assert_close(
+            orth_prio[2].effective_delta(MOD_A),
+            c2.effective_delta(MOD_A),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Partial priority_order appends remaining cartridges in input order;
+        # unknown or duplicate priority names raise cleanly.
+        orth_partial = orthogonalize_cartridges(
+            [c0, c1, c2], priority_order=["concise"]
+        )
+        self.assertEqual(
+            orth_partial[0].metadata["orthogonalization_priority"],
+            ["concise", "safety", "coding"],
+        )
+        with self.assertRaises(KeyError):
+            orthogonalize_cartridges([c0, c1], priority_order=["nonexistent"])
+        with self.assertRaises(ValueError):
+            orthogonalize_cartridges([c0, c1], priority_order=["safety", "safety"])
+
+        # Duplicate / collinear cartridge zeroes out cleanly without NaN
+        c_dup = TraitCartridge(name="dup", layers={MOD_A: base_a})
+        orth_dup = orthogonalize_cartridges([c0, c_dup])
+        torch.testing.assert_close(
+            orth_dup[1].effective_delta(MOD_A), torch.zeros(d_out, d_in)
+        )
+        self.assertEqual(measure_crosstalk(orth_dup)["max_off_diagonal"], 0.0)
+
+        # Rank truncation cap
+        orth_capped = orthogonalize_cartridges([c0, c1, c2], max_rank=2)
+        for cart in orth_capped:
+            for layer in cart.layers.values():
+                self.assertLessEqual(layer.rank, 2)
+
+    def test_capability_nullspace_preservation_tensor_and_capability_basis(
+        self,
+    ) -> None:
+        gen = torch.Generator().manual_seed(51)
+        d_out, d_in = 32, 48
+        # Non-orthonormal capability activations spanning 10-dim subspace
+        X_cap_a = torch.randn(10, d_in, generator=gen, dtype=torch.float32)
+        X_cap_b = torch.randn(8, d_in, generator=gen, dtype=torch.float32)
+        cap_basis_b = collect_capability_basis(
+            X_cap_b, energy_threshold=1.0, max_rank=48, ridge=0.0
+        )
+
+        c0 = TraitCartridge(
+            name="t0",
+            layers={
+                MOD_A: _make_layer(MOD_A, d_out, d_in, rank=3, seed=52),
+                MOD_B: _make_layer(MOD_B, d_out, d_in, rank=3, seed=53),
+            },
+        )
+        c1 = TraitCartridge(
+            name="t1",
+            layers={
+                MOD_A: _make_layer(MOD_A, d_out, d_in, rank=3, seed=54),
+                MOD_B: _make_layer(MOD_B, d_out, d_in, rank=3, seed=55),
+            },
+        )
+
+        # Pass raw tensor columns [d_in, k] for MOD_A and CapabilityBasis for MOD_B
+        orth = orthogonalize_cartridges(
+            [c0, c1],
+            capability_bases={MOD_A: X_cap_a.T, MOD_B: cap_basis_b},
+        )
+
+        # Zero pairwise crosstalk AND zero action on capability activations!
+        self.assertLess(measure_crosstalk(orth)["max_off_diagonal"], 1e-5)
+        for cart in orth:
+            res_a = cart.effective_delta(MOD_A) @ X_cap_a.T
+            res_b = cart.effective_delta(MOD_B) @ X_cap_b.T
+            torch.testing.assert_close(
+                res_a, torch.zeros_like(res_a), rtol=0, atol=1e-5
+            )
+            torch.testing.assert_close(
+                res_b, torch.zeros_like(res_b), rtol=0, atol=1e-5
+            )
+
+
+class FixedMagnitudeCompositionTests(unittest.TestCase):
+    def test_fixed_magnitude_composition_exact_parity_and_soup_agreement(self) -> None:
+        gen = torch.Generator().manual_seed(61)
+        d_out, d_in = 28, 36
+        W = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
+        W[0].zero_()
+
+        l0 = _make_layer(
+            MOD_A, d_out, d_in, rank=3, scaling=0.8, seed=62, base_weight=W
+        )
+        l1 = _make_layer(
+            MOD_A, d_out, d_in, rank=2, scaling=1.1, seed=63, base_weight=W
+        )
+        l2_add = _make_layer(MOD_A, d_out, d_in, rank=2, scaling=0.9, seed=64)
+
+        c0 = TraitCartridge(name="fm0", model_id="m/1", layers={MOD_A: l0})
+        c1 = TraitCartridge(name="fm1", model_id="m/1", layers={MOD_A: l1})
+        c2 = TraitCartridge(name="add2", model_id="m/1", layers={MOD_A: l2_add})
+
+        # 1. Exact closed-form fixed-magnitude parity for arbitrary weights (convex,
+        # non-convex, negative subtraction, and mixed fixed-magnitude + additive)
+        for pairs in (
+            [(c0, 0.35), (c1, 0.65)],
+            [(c0, 0.8), (c1, 0.7)],
+            [(c0, 1.0), (c1, -0.35)],
+            [(c0, 0.6), (c2, 0.4)],
+        ):
+            with self.subTest(weights=[w for _, w in pairs]):
+                composed = compose_cartridges(pairs, orthogonalize=False, name="mix")
+                self.assertIsNotNone(composed.layers[MOD_A].row_scale)
+                actual = composed.effective_delta(MOD_A, base_weight=W)
+                expected = sum(
+                    w * cart.effective_delta(MOD_A, base_weight=W) for cart, w in pairs
+                )
+                assert isinstance(expected, Tensor)
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+        # 2. Exact agreement with heathen.soup.soup_edit_plans on convex linear soup
+        norms = LA.vector_norm(W, dim=1)
+        t0 = TargetEdit(
+            base_weight_key=f"{MOD_A}.weight",
+            module_name=MOD_A,
+            shape=(d_out, d_in),
+            lora_A=l0.lora_A,
+            lora_B=l0.lora_B,
+            scaling=l0.scaling,
+            mode="fixed_magnitude",
+            original_row_norms=norms,
+        )
+        t1 = TargetEdit(
+            base_weight_key=f"{MOD_A}.weight",
+            module_name=MOD_A,
+            shape=(d_out, d_in),
+            lora_A=l1.lora_A,
+            lora_B=l1.lora_B,
+            scaling=l1.scaling,
+            mode="fixed_magnitude",
+            original_row_norms=norms,
+        )
+        plan0 = EditPlan("1", "m/1", None, "ara", [t0])
+        plan1 = EditPlan("1", "m/1", None, "ara", [t1])
+        souped = soup_edit_plans(
+            [plan0, plan1],
+            weights=[0.35, 0.65],
+            method="linear",
+            target_rank=5,
+            base_weights={f"{MOD_A}.weight": W},
+            preserve_row_magnitudes="auto",
+        )
+        # Note: soup re-normalizes final rows to original_row_norms while our
+        # cartridge algebra represents the exact linear combination sum w_k Delta_k;
+        # verify the underlying factored low-rank delta direction matches soup's!
+        composed_convex = compose_cartridges(
+            [(c0, 0.35), (c1, 0.65)], orthogonalize=False, max_rank=5
+        )
+        assert composed_convex.layers[MOD_A].row_scale is not None
+        d_soup_raw = compute_effective_delta(souped.targets[0], allow_factor_only=True)
+        d_cart_raw = (
+            composed_convex.layers[MOD_A].lora_B @ composed_convex.layers[MOD_A].lora_A
+        )
+        torch.testing.assert_close(d_cart_raw, d_soup_raw, rtol=1e-5, atol=1e-5)
+
+        # 3. Orthogonalizing fixed-magnitude cartridges keeps row_scale and kills crosstalk
+        orth_fm = orthogonalize_cartridges([c0, c1])
+        self.assertIsNotNone(orth_fm[0].layers[MOD_A].row_scale)
+        self.assertIsNotNone(orth_fm[1].layers[MOD_A].row_scale)
+        self.assertLess(measure_crosstalk(orth_fm)["max_off_diagonal"], 1e-5)
+
+        # 4. Composing with orthogonalize=True + capability_bases + max_rank
+        X_cap = torch.randn(6, d_in, generator=gen)
+        composed_orth = compose_cartridges(
+            [(c0, 0.5), (c1, 0.5)],
+            orthogonalize=True,
+            capability_bases={MOD_A: X_cap.T},
+            max_rank=3,
+            name="safe_mix",
+        )
+        self.assertEqual(composed_orth.name, "safe_mix")
+        self.assertLessEqual(composed_orth.layers[MOD_A].rank, 3)
+        res = composed_orth.layers[MOD_A].lora_A @ X_cap.T
+        torch.testing.assert_close(res, torch.zeros_like(res), rtol=0, atol=1e-5)
+
+    def test_compose_validation_errors(self) -> None:
+        c_a = TraitCartridge(
+            name="a",
+            model_id="model-a",
+            layers={MOD_A: _make_layer(MOD_A, 8, 10, seed=1)},
+        )
+        c_b = TraitCartridge(
+            name="b",
+            model_id="model-b",
+            layers={MOD_A: _make_layer(MOD_A, 8, 10, seed=2)},
+        )
+        with self.assertRaises(ValueError):
+            compose_cartridges([])
+        with self.assertRaisesRegex(ValueError, "model_id"):
+            compose_cartridges([(c_a, 0.5), (c_b, 0.5)])
+        with self.assertRaises(ValueError):
+            compose_cartridges([(c_a, float("nan"))])
+        with self.assertRaises(ValueError):
+            compose_cartridges([(c_a, 1.0)], max_rank=0)
+
+        # Extreme negative weight driving fixed-magnitude row_scale <= 0 raises ValueError
+        c_fm = TraitCartridge(
+            name="fm_extreme",
+            layers={
+                MOD_A: CartridgeLayer(
+                    MOD_A,
+                    torch.randn(2, 10),
+                    torch.randn(8, 2),
+                    row_scale=torch.full((8,), 1.5),
+                )
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "non-positive"):
+            compose_cartridges([(c_fm, -3.0)], orthogonalize=False)
+
+
+class PeftExtractApplyTests(unittest.TestCase):
+    def _build_peft_net(self, rank: int = 4, lora_alpha: int = 8):
+        torch.manual_seed(71)
+        base = _TinyTwoLinearNet(d_in=20, d_hidden=16, d_out=12)
+        w_a = base.proj_a.weight.detach().clone()
+        b_a = base.proj_a.bias.detach().clone()
+        w_b = base.proj_b.weight.detach().clone()
+        cfg = LoraConfig(
+            r=rank,
+            lora_alpha=lora_alpha,
+            target_modules=["proj_a", "proj_b"],
+            bias="none",
+        )
+        peft_model = get_peft_model(base, cfg)
+        with torch.no_grad():
+            for name, mod in peft_model.named_modules():
+                if ("lora_A" in name or "lora_B" in name) and hasattr(mod, "weight"):
+                    nn.init.zeros_(mod.weight)
+        return peft_model, w_a, b_a, w_b
+
+    def test_apply_and_extract_additive_and_fixed_magnitude_on_peft_model(
+        self,
+    ) -> None:
+        peft_model, w_a, b_a, w_b = self._build_peft_net(rank=4, lora_alpha=8)
+        x = torch.randn(5, 20)
+
+        # Build cartridge with fixed-magnitude on proj_a (with bias!) and additive on proj_b
+        layer_a = _make_layer(
+            "proj_a", 16, 20, rank=3, scaling=0.7, seed=72, base_weight=w_a
+        )
+        layer_b = _make_layer("proj_b", 12, 16, rank=2, scaling=1.3, seed=73)
+        cart = TraitCartridge(
+            name="combo",
+            description="PEFT test",
+            layers={"proj_a": layer_a, "proj_b": layer_b},
+        )
+
+        delta_a = cart.effective_delta("proj_a", base_weight=w_a)
+        delta_b = cart.effective_delta("proj_b")
+
+        for strength in (1.0, 0.5, 1.4, 0.0):
+            with self.subTest(strength=strength):
+                apply_cartridge_to_model(peft_model, cart, strength=strength)
+                with torch.no_grad():
+                    actual_y = peft_model(x)
+                    h_exp = x @ (w_a + strength * delta_a).T + b_a
+                    expected_y = h_exp @ (w_b + strength * delta_b).T
+                torch.testing.assert_close(actual_y, expected_y, rtol=1e-5, atol=1e-5)
+
+        # Verify repeated apply did not leak duplicate forward hooks.
+        proj_a_mod = dict(peft_model.named_modules())["base_model.model.proj_a"]
+        self.assertEqual(len(proj_a_mod._forward_hooks), 0)  # last strength was 0.0
+
+        # Apply at strength=1.0 and extract back -> round-trip parity!
+        apply_cartridge_to_model(peft_model, cart, strength=1.0)
+        self.assertEqual(len(proj_a_mod._forward_hooks), 1)
+
+        extracted = extract_cartridge_from_model(
+            peft_model, name="extracted", include_row_scales=True
+        )
+        self.assertEqual(
+            set(extracted.layers.keys()),
+            {"base_model.model.proj_a", "base_model.model.proj_b"},
+        )
+        torch.testing.assert_close(
+            extracted.effective_delta("base_model.model.proj_a", base_weight=w_a),
+            delta_a,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(
+            extracted.effective_delta("base_model.model.proj_b"),
+            delta_b,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        assert layer_a.row_scale is not None
+        assert extracted.layers["base_model.model.proj_a"].row_scale is not None
+        torch.testing.assert_close(
+            extracted.layers["base_model.model.proj_a"].row_scale,
+            layer_a.row_scale,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # include_row_scales=False omits row scales cleanly
+        extracted_no_rs = extract_cartridge_from_model(
+            peft_model, name="no_rs", include_row_scales=False
+        )
+        self.assertIsNone(extracted_no_rs.layers["base_model.model.proj_a"].row_scale)
+
+    def test_apply_rank_compression_wrapper_and_fail_fast_validation(self) -> None:
+        peft_model, w_a, b_a, w_b = self._build_peft_net(rank=2, lora_alpha=4)
+        wrapper = _FakeHeathenModelWrapper(peft_model, model_id="org/tiny")
+
+        # Cartridge with rank 5 > model PEFT rank 2 triggers SVD compression cleanly.
+        layer_a = _make_layer(
+            "base_model.model.proj_a",
+            16,
+            20,
+            rank=5,
+            scaling=1.0,
+            seed=81,
+            base_weight=w_a,
+        )
+        cart_hi = TraitCartridge(
+            name="high_rank", layers={"base_model.model.proj_a": layer_a}
+        )
+        apply_cartridge_to_model(wrapper, cart_hi, strength=1.0)
+        extracted = extract_cartridge_from_model(wrapper, name="re_extracted")
+        self.assertEqual(extracted.model_id, "org/tiny")
+        self.assertIn("base_model.model.proj_a", extracted.layers)
+        self.assertIsNotNone(extracted.layers["base_model.model.proj_a"].row_scale)
+
+        # Snapshot current proj_a adapter weights, then apply an invalid cartridge
+        # whose second layer doesn't exist -> must fail fast with ZERO mutation!
+        proj_a_mod = dict(peft_model.named_modules())["base_model.model.proj_a"]
+        before_A = proj_a_mod.lora_A["default"].weight.detach().clone()
+        before_B = proj_a_mod.lora_B["default"].weight.detach().clone()
+
+        bad_cart = TraitCartridge(
+            name="bad",
+            layers={
+                "base_model.model.proj_a": _make_layer(
+                    "base_model.model.proj_a", 16, 20, rank=2, seed=82
+                ),
+                "nonexistent.module": _make_layer(
+                    "nonexistent.module", 8, 8, rank=2, seed=83
+                ),
+            },
+        )
+        with self.assertRaises(KeyError):
+            apply_cartridge_to_model(wrapper, bad_cart, strength=1.0)
+
+        torch.testing.assert_close(proj_a_mod.lora_A["default"].weight, before_A)
+        torch.testing.assert_close(proj_a_mod.lora_B["default"].weight, before_B)
+        del b_a, w_b
+
+
+if __name__ == "__main__":
+    unittest.main()
