@@ -21,7 +21,7 @@ jobs:
       # Security: never check out or execute untrusted fork code in pull_request_target.
       # actions/labeler inspects changed file paths strictly via the GitHub API.
       - name: Label pull request by changed paths
-        uses: actions/labeler@v5
+        uses: actions/labeler@v7
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           configuration-path: .github/labeler.yml
