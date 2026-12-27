@@ -23,6 +23,7 @@ from .dora_export import (
 )
 from .gguf_lora import (
     GGUFLoRAManifest,
+    LoRALayerSpec,
     export_peft_to_gguf_lora,
     hf_module_to_gguf_tensor_name,
     normalize_gguf_architecture,
@@ -45,6 +46,7 @@ __all__ = [
     "CVectorManifest",
     "Exporter",
     "GGUFLoRAManifest",
+    "LoRALayerSpec",
     "MergeManifest",
     "SvdRefitReport",
     "SvdRefitTarget",

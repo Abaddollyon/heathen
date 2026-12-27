@@ -81,6 +81,7 @@ from .config import (
 from .evaluator import Evaluator
 from .export import (
     CVectorManifest,
+    GGUFLoRAManifest,
     export_dora_adapter,
     export_peft_to_gguf_lora,
     merge_safetensors_streaming,
@@ -117,6 +118,101 @@ from .utils import (
     upload_reproduce_folder,
 )
 
+_LOCAL_ONLY_EXPORT_STRATEGIES = frozenset(
+    {
+        ExportStrategy.STREAMING_MERGE,
+        ExportStrategy.CVECTOR,
+        ExportStrategy.GGUF_LORA,
+    }
+)
+
+_STATIC_WEIGHT_EXPORT_STRATEGIES = frozenset(
+    {
+        ExportStrategy.MERGE,
+        ExportStrategy.STREAMING_MERGE,
+        ExportStrategy.GGUF_LORA,
+        ExportStrategy.DORA_ADAPTER,
+    }
+)
+
+
+def _validate_upload_strategy(strategy: ExportStrategy | None) -> None:
+    if strategy is not None and strategy in _LOCAL_ONLY_EXPORT_STRATEGIES:
+        raise ValueError(
+            f"Export strategy {strategy.value!r} is local-only and cannot be uploaded "
+            "to Hugging Face; choose 'merge', 'adapter', or 'dora_adapter', or save locally."
+        )
+
+
+def _find_gate_controller(modifier: Any) -> Any | None:
+    if modifier is None:
+        return None
+    controller = getattr(modifier, "controller", None)
+    if controller is not None and callable(getattr(controller, "save", None)):
+        return controller
+    for entry in getattr(modifier, "entries", ()) or ():
+        sub = getattr(entry, "modifier", None)
+        sub_controller = getattr(sub, "controller", None)
+        if sub_controller is not None and callable(
+            getattr(sub_controller, "save", None)
+        ):
+            return sub_controller
+    return None
+
+
+def _warn_static_gated_export(strategy: ExportStrategy, modifier: Any) -> bool:
+    if (
+        strategy not in _STATIC_WEIGHT_EXPORT_STRATEGIES
+        or _find_gate_controller(modifier) is None
+    ):
+        return False
+    print(
+        f"[yellow]* Warning: export strategy {strategy.value!r} writes static weights "
+        "only and cannot preserve GatedLoRA's runtime conditional zero-tax gating; "
+        "the exported weights will behave as an always-on edit. Use 'adapter' export "
+        "to save the gate_controller sidecar alongside the adapter.[/]"
+    )
+    return True
+
+
+def _save_gate_controller_sidecar(modifier: Any, output_dir: Path) -> Path | None:
+    controller = _find_gate_controller(modifier)
+    if controller is None:
+        return None
+    sidecar_path = Path(controller.save(output_dir / "gate_controller"))
+    print(f"* Saved conditional gate controller sidecar to [bold]{sidecar_path}[/]")
+    return sidecar_path
+
+
+def resolve_gguf_lora_output_path(output_path: Path | str) -> Path:
+    """Resolve a directory or explicit `.gguf` file path for GGUF LoRA export."""
+    out_path = Path(output_path)
+    return (
+        out_path / "adapter.gguf"
+        if (out_path.is_dir() or out_path.suffix.lower() != ".gguf")
+        else out_path
+    )
+
+
+def save_gguf_lora(
+    model: Model,
+    save_directory: Path | str,
+) -> GGUFLoRAManifest:
+    """Export the model's LoRA adapter to GGUF v3 without pre-creating directories."""
+    gguf_path = resolve_gguf_lora_output_path(save_directory)
+    lora_manifest = export_peft_to_gguf_lora(model, gguf_path)
+    print(
+        f"* [bold]{lora_manifest.path.name}[/] exported "
+        f"[bold]{lora_manifest.tensor_count}[/] LoRA tensors "
+        f"(arch={lora_manifest.architecture}, rank={lora_manifest.rank}, alpha={lora_manifest.alpha:g})"
+    )
+    if lora_manifest.max_refit_rel_error > 0:
+        print(
+            "[yellow]* Warning: fixed-magnitude row scales were SVD-refit for GGUF LoRA "
+            f"(max relative error: [bold]{lora_manifest.max_refit_rel_error:.4%}[/]).[/]"
+        )
+    return lora_manifest
+
 
 def obtain_export_strategy(
     settings: Settings,
@@ -134,6 +230,8 @@ def obtain_export_strategy(
     """
 
     if settings.export_strategy is not None:
+        if for_upload:
+            _validate_upload_strategy(settings.export_strategy)
         return settings.export_strategy
 
     if settings.quantization == QuantizationMethod.BNB_4BIT:
@@ -1166,6 +1264,8 @@ def run():
                             if strategy is None:
                                 continue
 
+                            _warn_static_gated_export(strategy, modifier)
+
                             match strategy:
                                 case ExportStrategy.ADAPTER:
                                     if model.get_active_row_scales():
@@ -1184,6 +1284,9 @@ def run():
                                             save_directory,
                                             max_shard_size=settings.max_shard_size,
                                         )
+                                    _save_gate_controller_sidecar(
+                                        modifier, Path(save_directory)
+                                    )
                                 case ExportStrategy.DORA_ADAPTER:
                                     print("Saving fixed-magnitude DoRA adapter...")
                                     export_dora_adapter(
@@ -1229,17 +1332,7 @@ def run():
                                             reset_trial_model()
                                 case ExportStrategy.GGUF_LORA:
                                     print("Saving GGUF v3 LoRA adapter...")
-                                    gguf_out = Path(save_directory)
-                                    gguf_out.mkdir(parents=True, exist_ok=True)
-                                    lora_manifest = export_peft_to_gguf_lora(
-                                        model,
-                                        gguf_out / "adapter.gguf",
-                                    )
-                                    print(
-                                        f"* [bold]{lora_manifest.path.name}[/] exported "
-                                        f"[bold]{lora_manifest.tensor_count}[/] LoRA tensors "
-                                        f"(arch={lora_manifest.architecture}, rank={lora_manifest.rank}, alpha={lora_manifest.alpha:g})"
-                                    )
+                                    save_gguf_lora(model, save_directory)
                                 case ExportStrategy.CVECTOR:
                                     print("Saving GGUF control vector...")
                                     manifest = save_control_vector(
@@ -1295,6 +1388,8 @@ def run():
                                         )
 
                         case "upload":
+                            _validate_upload_strategy(settings.export_strategy)
+
                             # We don't use huggingface_hub.login() because that stores the token on disk,
                             # and since this program will often be run on rented or shared GPU servers,
                             # it's better to not persist credentials.
@@ -1415,6 +1510,8 @@ def run():
                             else:
                                 reproducibility_information = "none"
 
+                            _warn_static_gated_export(strategy, modifier)
+
                             match strategy:
                                 case ExportStrategy.ADAPTER:
                                     if model.get_active_row_scales():
@@ -1436,6 +1533,9 @@ def run():
                                                 ),
                                                 export_dir,
                                             )
+                                            _save_gate_controller_sidecar(
+                                                modifier, export_dir
+                                            )
                                             api.upload_folder(
                                                 folder_path=str(export_dir),
                                                 repo_id=repo_id,
@@ -1449,6 +1549,21 @@ def run():
                                             max_shard_size=settings.max_shard_size,
                                             token=token,
                                         )
+                                        if _find_gate_controller(modifier) is not None:
+                                            api = HfApi()
+                                            with (
+                                                tempfile.TemporaryDirectory() as tmpdir
+                                            ):
+                                                sidecar = _save_gate_controller_sidecar(
+                                                    modifier, Path(tmpdir)
+                                                )
+                                                if sidecar is not None:
+                                                    api.upload_folder(
+                                                        folder_path=str(sidecar),
+                                                        path_in_repo="gate_controller",
+                                                        repo_id=repo_id,
+                                                        token=token,
+                                                    )
                                 case ExportStrategy.DORA_ADAPTER:
                                     print("Uploading fixed-magnitude DoRA adapter...")
                                     api = HfApi()

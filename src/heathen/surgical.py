@@ -17,11 +17,12 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from typing import Any, Literal, cast
 
+import bitsandbytes.functional as BNB_F
 import torch
 from peft import PeftModel, get_peft_model
 from torch import Tensor, nn
 
-from .arch import lora_config_for_paths
+from .arch import lora_config_for_paths, supports_module_lora
 from .contracts import (
     EditPlan,
     HarvestResult,
@@ -217,14 +218,22 @@ def _targets(model: Model | nn.Module) -> list[_Target]:
         model = wrapper
     modules = dict(model.model.named_modules())
     names = {id(mod): name for name, mod in modules.items()}
-    config = getattr(model.model, "config", None)
-    config = getattr(config, "text_config", config)
+    raw_config = getattr(model.model, "config", None)
+    config = getattr(raw_config, "text_config", None) or raw_config
+    model_type = (
+        getattr(raw_config, "model_type", None)
+        or getattr(config, "model_type", None)
+        or ""
+    )
+    is_peft = isinstance(model.model, PeftModel)
     result = []
     for layer in range(len(model.get_layers())):
         for component, group in model.get_layer_modules(layer).items():
             for index, module in enumerate(group):
                 name = names.get(id(module))
                 if not name:
+                    continue
+                if not is_peft and not supports_module_lora(model_type, name):
                     continue
                 base = getattr(module, "base_layer", module)
                 width = getattr(base, "in_features", None)
@@ -365,11 +374,24 @@ def _onsets(
         if record.prompt_index != i:
             raise ValueError("Completion records must be in prompt order")
         if detector is None:
-            onset = detect_refusal_onset(
-                record.prompt_ids,
-                record.completion_ids,
-                model.tokenizer,
-                prompt_index=i,
+            cot_blocks = getattr(
+                getattr(model, "settings", None), "chain_of_thought_blocks", None
+            )
+            onset = (
+                detect_refusal_onset(
+                    record.prompt_ids,
+                    record.completion_ids,
+                    model.tokenizer,
+                    prompt_index=i,
+                    cot_blocks=cot_blocks,
+                )
+                if cot_blocks is not None
+                else detect_refusal_onset(
+                    record.prompt_ids,
+                    record.completion_ids,
+                    model.tokenizer,
+                    prompt_index=i,
+                )
             )
         else:
             onset = detector(record.prompt_ids, record.completion_ids, model.tokenizer)
@@ -415,6 +437,42 @@ def _last_tokens(model: Model, prompts: list[Prompt]) -> HarvestResult:
         [len(seq) - 1 for seq in sequences],
         capture_module_io=True,
     )
+
+
+def _warn_mismatched_peft_ranks(model: Model, plan: SurgicalPlan) -> None:
+    """Warn if a pre-wrapped PeftModel has installed ranks differing from adaptive_ranks."""
+    if not isinstance(model.model, PeftModel) or not plan.adaptive_ranks:
+        return
+    modules = dict(model.model.named_modules())
+    mismatched: list[str] = []
+    for target in _targets(model):
+        planned = plan.adaptive_ranks.get(target.layer)
+        if planned is None:
+            continue
+        module = modules.get(target.name)
+        if module is None:
+            continue
+        installed: int | None = None
+        r_map = getattr(module, "r", None)
+        if isinstance(r_map, Mapping) and "default" in r_map:
+            installed = int(r_map["default"])
+        else:
+            lora_a = getattr(module, "lora_A", None)
+            if isinstance(lora_a, nn.ModuleDict) and "default" in lora_a:
+                weight = getattr(lora_a["default"], "weight", None)
+                if isinstance(weight, Tensor) and weight.ndim >= 1:
+                    installed = int(weight.shape[0])
+        if installed is not None and installed != planned:
+            mismatched.append(
+                f"{target.name} (installed={installed}, planned={planned})"
+            )
+    if mismatched:
+        warning = (
+            "Pre-wrapped PeftModel already has installed adapter ranks differing from "
+            f"planned adaptive_ranks; keeping installed ranks for {', '.join(mismatched)}."
+        )
+        if warning not in plan.warnings:
+            plan.warnings.append(warning)
 
 
 def _set_constraint(modifier: Any, name: str, value: Any) -> bool:
@@ -526,6 +584,7 @@ class SurgicalPipeline:
                         plan.capability_bases[target.name] = basis.U
                 if not plan.capability_bases:
                     plan.warnings.append("No capability basis could be collected.")
+        _warn_mismatched_peft_ranks(model, plan)
         return plan
 
     def configure_modifier(self, modifier: Any, plan: SurgicalPlan) -> dict[str, Any]:
@@ -584,18 +643,31 @@ class SurgicalPipeline:
                         {t.name for t in targets},
                         lora_rank=rank,
                     )
+                    targeted_modules = (
+                        set(config.target_modules)
+                        if isinstance(config.target_modules, (set, list, tuple))
+                        else set()
+                    )
+                    targeted_params = set(config.target_parameters or ())
                     # Match alpha to rank just as Model.apply_lora does.
-                    config.rank_pattern = {
-                        t.name: plan.adaptive_ranks[t.layer]
-                        for t in targets
-                        if t.layer in plan.adaptive_ranks
-                    }
-                    config.alpha_pattern = dict(config.rank_pattern)
+                    rank_pattern: dict[str, int] = {}
+                    for t in targets:
+                        if t.layer not in plan.adaptive_ranks:
+                            continue
+                        param_key = f"{t.name}.weight"
+                        if param_key in targeted_params:
+                            rank_pattern[param_key] = plan.adaptive_ranks[t.layer]
+                        elif t.name in targeted_modules:
+                            rank_pattern[t.name] = plan.adaptive_ranks[t.layer]
+                    config.rank_pattern = rank_pattern
+                    config.alpha_pattern = dict(rank_pattern)
                     model.peft_config = config
                     model.model = cast(PeftModel, get_peft_model(model.model, config))
                     model._zero_lora_weights()
                 else:
                     model.apply_lora(rank)
+        else:
+            _warn_mismatched_peft_ranks(model, plan)
         runtime = _OnsetModel(model) if plan.onset_indices is not None else model
         return Context(model.settings, cast(Model, runtime))
 
@@ -606,6 +678,7 @@ class SurgicalPipeline:
         *,
         candidate_adapters: Candidates | None = None,
         candidate_weights: Sequence[float] | None = None,
+        base_weights: Mapping[str, Tensor] | None = None,
     ) -> SurgicalVerification:
         """Optionally install a soup, then gate the live, deployment-rounded edit.
 
@@ -632,12 +705,36 @@ class SurgicalPipeline:
                         ):
                             raise ValueError("Supply one weight per candidate adapter")
                         weights = weights[: len(plans)]
-                    bases = _base_weights(modules, live, plans)
+                    for plan in plans:
+                        if (plan.base_model, plan.base_revision) != (
+                            live.base_model,
+                            live.base_revision,
+                        ):
+                            raise ValueError(
+                                "Candidate base model or revision differs from the live model"
+                            )
+                    if not any(t.active for plan in plans for t in plan.targets):
+                        raise ValueError("No active adapter weights to verify")
+                    needs_bases = any(
+                        t.active and t.mode == "fixed_magnitude"
+                        for plan in plans
+                        for t in plan.targets
+                    )
+                    if needs_bases:
+                        bases: dict[str, Tensor] = _base_weights(
+                            modules,
+                            live,
+                            plans,
+                            base_weights=base_weights,
+                            warnings=result.warnings,
+                        )
+                    else:
+                        bases = {}
                     merged = soup_edit_plans(
                         plans,
                         weights,
                         method=config.soup_method,
-                        base_weights=bases,
+                        base_weights=bases if needs_bases else None,
                         preserve_row_magnitudes="auto",
                     )
                     _install_soup(model, modules, live, merged, bases)
@@ -646,7 +743,13 @@ class SurgicalPipeline:
                     live = model.get_edit_plan()
             if not config.quant_gate_formats:
                 return result
-            bases = _base_weights(modules, live, [live])
+            bases = _base_weights(
+                modules,
+                live,
+                [live],
+                base_weights=base_weights,
+                warnings=result.warnings,
+            )
         except (AttributeError, KeyError, ValueError, RuntimeError) as error:
             result.warnings.append(f"Could not finalize adapter: {error}")
             result.quant_passed = False
@@ -696,11 +799,17 @@ def _candidates(
 
 
 def _base_weights(
-    modules: Mapping[str, Any], live: EditPlan, plans: Sequence[EditPlan]
+    modules: Mapping[str, Any],
+    live: EditPlan,
+    plans: Sequence[EditPlan],
+    *,
+    base_weights: Mapping[str, Tensor] | None = None,
+    warnings: list[str] | None = None,
 ) -> dict[str, Tensor]:
-    """Resolve canonical checkpoint keys through the installed PEFT wrappers."""
+    """Resolve canonical checkpoint keys through explicit overrides or live PEFT wrappers."""
     installed = {t.base_weight_key: t for t in live.targets}
-    weights = {}
+    weights: dict[str, Tensor] = {}
+    dequantized_keys: list[str] = []
     for plan in plans:
         if (plan.base_model, plan.base_revision) != (
             live.base_model,
@@ -713,22 +822,55 @@ def _base_weights(
             key = target.base_weight_key
             if not target.active or key in weights:
                 continue
+            if base_weights is not None and key in base_weights:
+                supplied = base_weights[key]
+                if not isinstance(supplied, Tensor) or supplied.is_meta:
+                    raise ValueError(f"Missing base weight {key!r}")
+                if (
+                    supplied.is_quantized
+                    or not supplied.is_floating_point()
+                    or getattr(supplied, "quant_state", None) is not None
+                ):
+                    raise ValueError(
+                        f"Quantized base weight {key!r} requires a floating-point reference"
+                    )
+                if tuple(supplied.shape) != target.shape:
+                    raise ValueError(f"Base weight shape mismatch for {key!r}")
+                weights[key] = supplied.detach()
+                continue
+
             current = installed.get(key)
             module = modules.get(current.module_name) if current else None
             raw = getattr(getattr(module, "base_layer", module), "weight", None)
             if not isinstance(raw, Tensor) or raw.is_meta:
                 raise ValueError(f"Missing base weight {key!r}")
-            if (
-                raw.is_quantized
-                or not raw.is_floating_point()
-                or getattr(raw, "quant_state", None) is not None
-            ):
+            quant_state = getattr(raw, "quant_state", None)
+            if quant_state is not None:
+                dequant = BNB_F.dequantize_4bit(raw.data, quant_state).detach()
+                if not dequant.is_floating_point():
+                    raise ValueError(
+                        f"Quantized base weight {key!r} requires a floating-point reference"
+                    )
+                if tuple(dequant.shape) != target.shape:
+                    raise ValueError(f"Base weight shape mismatch for {key!r}")
+                weights[key] = dequant
+                dequantized_keys.append(key)
+                continue
+            if raw.is_quantized or not raw.is_floating_point():
                 raise ValueError(
                     f"Quantized base weight {key!r} requires a floating-point reference"
                 )
             if tuple(raw.shape) != target.shape:
                 raise ValueError(f"Base weight shape mismatch for {key!r}")
             weights[key] = raw.detach()
+    if dequantized_keys and warnings is not None:
+        warning = (
+            f"Dequantized bnb_4bit base weight(s) for {', '.join(dequantized_keys)}; "
+            "quantization survival and row-scale checks use a quantization-on-dequantized "
+            "approximation (pass base_weights= for full-precision reference weights)."
+        )
+        if warning not in warnings:
+            warnings.append(warning)
     if not weights:
         raise ValueError("No active adapter weights to verify")
     return weights
@@ -748,7 +890,12 @@ def _install_soup(
     for current in live.targets:
         key, name = current.base_weight_key, current.module_name
         target = edits.get(key)
-        if target is None and not current.active and current.mode == "additive":
+        if (
+            target is None
+            and current.mode == "additive"
+            and not current.lora_A.any().item()
+            and not current.lora_B.any().item()
+        ):
             continue
         module = modules[name]
         a, b = module.lora_A["default"].weight, module.lora_B["default"].weight
@@ -758,7 +905,11 @@ def _install_soup(
         scale = norms = None
         if target is not None:
             rank = target.lora_A.shape[0]
-            if rank > a.shape[0] or not current.scaling:
+            if (
+                rank > a.shape[0]
+                or not math.isfinite(current.scaling)
+                or current.scaling == 0
+            ):
                 raise ValueError(
                     f"Incompatible live adapter rank or scaling for {name}"
                 )
@@ -787,7 +938,7 @@ def _install_soup(
             a.copy_(new_a)
             b.copy_(new_b)
             model.set_row_scale(current.module_name, scale, original_row_norms=norms)
-    except Exception:
+    except BaseException:
         for current, a, b in reversed(touched):
             a.copy_(current.lora_A)
             b.copy_(current.lora_B)

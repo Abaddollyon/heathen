@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import random
 import time
@@ -46,6 +47,34 @@ from .pruning import (
 from .report import generate_html_report
 from .scorer import Score
 from .system import empty_cache
+
+logger = logging.getLogger(__name__)
+
+_STATIC_WEIGHT_EXPORT_STRATEGIES = frozenset(
+    {
+        ExportStrategy.MERGE,
+        ExportStrategy.STREAMING_MERGE,
+        ExportStrategy.GGUF_LORA,
+        ExportStrategy.DORA_ADAPTER,
+    }
+)
+
+
+def _find_gate_controller(modifier: Any) -> Any | None:
+    """Return an active GatedLoRA controller with a `.save()` method if present."""
+    if modifier is None:
+        return None
+    controller = getattr(modifier, "controller", None)
+    if controller is not None and callable(getattr(controller, "save", None)):
+        return controller
+    for entry in getattr(modifier, "entries", ()) or ():
+        sub = getattr(entry, "modifier", None)
+        sub_controller = getattr(sub, "controller", None)
+        if sub_controller is not None and callable(
+            getattr(sub_controller, "save", None)
+        ):
+            return sub_controller
+    return None
 
 
 @dataclass(frozen=True)
@@ -299,6 +328,19 @@ class HeathenSession:
             else ExportStrategy(strategy)
         )
         algorithm = str(kwargs.pop("algorithm", self.modifier_name))
+        gate_controller = _find_gate_controller(self.modifier)
+        if (
+            gate_controller is not None
+            and resolved_strategy in _STATIC_WEIGHT_EXPORT_STRATEGIES
+        ):
+            warnings.warn(
+                f"Export strategy {resolved_strategy.value!r} exports static weights "
+                "only and cannot preserve GatedLoRA's runtime conditional zero-tax "
+                "gating; the exported weights will behave as an always-on edit. "
+                "Use ExportStrategy.ADAPTER to also save the gate_controller sidecar.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         match resolved_strategy:
             case ExportStrategy.DORA_ADAPTER:
@@ -313,19 +355,29 @@ class HeathenSession:
                 if callable(get_row_scales) and get_row_scales():
                     edit_plan = self.model.get_edit_plan(algorithm=algorithm)
                     adapter_name = str(kwargs.pop("adapter_name", "default"))
-                    return export_dora_adapter(
+                    exported_dir = export_dora_adapter(
                         edit_plan, out_path, adapter_name=adapter_name
                     )
-                out_path.mkdir(parents=True, exist_ok=True)
-                max_shard_size = kwargs.pop(
-                    "max_shard_size", self.settings.max_shard_size
-                )
-                self.model.model.save_pretrained(
-                    str(out_path),
-                    max_shard_size=max_shard_size,
-                    **kwargs,
-                )
-                return out_path
+                else:
+                    out_path.mkdir(parents=True, exist_ok=True)
+                    max_shard_size = kwargs.pop(
+                        "max_shard_size", self.settings.max_shard_size
+                    )
+                    self.model.model.save_pretrained(
+                        str(out_path),
+                        max_shard_size=max_shard_size,
+                        **kwargs,
+                    )
+                    exported_dir = out_path
+                if gate_controller is not None:
+                    sidecar_path = gate_controller.save(
+                        Path(exported_dir) / "gate_controller"
+                    )
+                    logger.info(
+                        "Saved GatedLoRA conditional gate controller sidecar to %s",
+                        sidecar_path,
+                    )
+                return exported_dir
 
             case ExportStrategy.STREAMING_MERGE:
                 snapshot_dir = Path(kwargs.pop("snapshot_dir", self.settings.model))
@@ -413,9 +465,14 @@ class HeathenSession:
                 )
 
             case ExportStrategy.GGUF_LORA:
+                gguf_path = (
+                    out_path / "adapter.gguf"
+                    if (out_path.is_dir() or out_path.suffix.lower() != ".gguf")
+                    else out_path
+                )
                 return export_peft_to_gguf_lora(
                     self.model,
-                    out_path,
+                    gguf_path,
                     **kwargs,
                 )
 

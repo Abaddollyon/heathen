@@ -23,15 +23,18 @@ from optuna import Trial
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState
+from peft import LoraConfig, get_peft_model
 from safetensors.torch import save_file
+from transformers import LlamaConfig, LlamaForCausalLM
 
 import heathen.session as session_module
 from heathen.config import ExportStrategy, ScorerConfig, Settings
 from heathen.contracts import EditPlan, TargetEdit
 from heathen.evaluator import Evaluator, ScorerEntry
-from heathen.export import read_gguf_cvector
+from heathen.export import read_gguf_cvector, read_gguf_lora
 from heathen.modifier import Modifier, Serializable
 from heathen.modifiers.ara_math import ARANumericalError
+from heathen.modifiers.gated_lora import ConditionalGateController
 from heathen.plugin import Context
 from heathen.scorer import Score, Scorer
 from heathen.session import HeathenSession, StudyResult
@@ -159,6 +162,7 @@ class _ScriptedModifier(Modifier[_DummyParams]):
         self.reset_calls = 0
         self.modify_calls: list[float] = []
         self.residual_directions = torch.randn(4, 8)
+        self.controller: Any = None
 
     @property
     def modifier_name(self) -> str:
@@ -454,9 +458,168 @@ class HeathenSessionTests(unittest.TestCase):
             parsed = read_gguf_cvector(cvec_path)
             self.assertEqual(parsed.layer_count, 2)
 
-            # 8. Unsupported strategy raises ValueError
+            # 8. Invalid strategy string raises ValueError
             with self.assertRaises(ValueError):
-                session.export(root / "unsupported", ExportStrategy.GGUF_LORA)
+                session.export(root / "unsupported", "not_a_strategy")
+
+    def test_export_gguf_lora_directory_and_file_paths(self) -> None:
+        base = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=24,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+            )
+        ).eval()
+        peft_model = get_peft_model(
+            base,
+            LoraConfig(
+                r=2,
+                lora_alpha=4,
+                target_modules=["o_proj", "down_proj"],
+                bias="none",
+                task_type="CAUSAL_LM",
+            ),
+        )
+        with torch.no_grad():
+            for name, p in peft_model.named_parameters():
+                if "lora_A" in name or "lora_B" in name:
+                    p.fill_(0.1)
+
+        class _PeftWrapper:
+            def __init__(self, inner: Any, settings: Settings) -> None:
+                self.model = inner
+                self.settings = settings
+
+            def get_active_row_scales(self) -> dict[str, torch.Tensor]:
+                return {}
+
+        settings = _make_settings(model="tiny-llama", seed=5)
+        wrapper = _PeftWrapper(peft_model, settings)
+        session = HeathenSession(settings, model=wrapper)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Non-existent directory path -> writes <dir>/adapter.gguf
+            dir_out = root / "gguf_dir"
+            dir_manifest = session.export(dir_out, ExportStrategy.GGUF_LORA)
+            self.assertEqual(dir_manifest.path, dir_out / "adapter.gguf")
+            self.assertTrue(dir_manifest.path.is_file())
+            meta, tensors = read_gguf_lora(dir_manifest.path)
+            self.assertEqual(meta["general.architecture"], "llama")
+            self.assertEqual(len(tensors), 4)
+
+            # 2. Pre-existing directory path -> writes <dir>/adapter.gguf cleanly
+            existing_dir = root / "existing_gguf_dir"
+            existing_dir.mkdir()
+            existing_manifest = session.export(existing_dir, ExportStrategy.GGUF_LORA)
+            self.assertEqual(existing_manifest.path, existing_dir / "adapter.gguf")
+            self.assertTrue(existing_manifest.path.is_file())
+
+            # 3. Explicit .gguf file path -> writes directly to that file
+            file_out = root / "custom_adapter.gguf"
+            file_manifest = session.export(file_out, ExportStrategy.GGUF_LORA)
+            self.assertEqual(file_manifest.path, file_out)
+            self.assertTrue(file_out.is_file())
+            meta2, tensors2 = read_gguf_lora(file_out)
+            self.assertEqual(meta2["general.architecture"], "llama")
+            self.assertEqual(set(tensors2), set(tensors))
+
+    def test_gated_lora_export_saves_sidecar_and_warns_on_static_strategies(
+        self,
+    ) -> None:
+        base = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=24,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+            )
+        ).eval()
+        peft_model = get_peft_model(
+            base,
+            LoraConfig(
+                r=2,
+                lora_alpha=2,
+                target_modules=["o_proj"],
+                bias="none",
+                task_type="CAUSAL_LM",
+            ),
+        )
+        with torch.no_grad():
+            for name, p in peft_model.named_parameters():
+                if "lora_A" in name or "lora_B" in name:
+                    p.fill_(0.05)
+
+        controller = ConditionalGateController(
+            condition_vectors={0: torch.ones(16)},
+            threshold=0.3,
+            temperature=0.05,
+            deadzone=0.2,
+        )
+        controller.attach(peft_model)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap_dir = root / "snapshot"
+            snap_dir.mkdir()
+            save_file(
+                {"layer.0.proj.weight": torch.eye(4, dtype=torch.float32) * 2.0},
+                snap_dir / "model.safetensors",
+            )
+            settings = _make_settings(model=str(snap_dir), seed=9)
+            dummy_model = _DummyModel(
+                with_row_scales=False, base_model_name=str(snap_dir)
+            )
+            modifier = _ScriptedModifier(settings)
+            modifier.controller = controller
+            session = HeathenSession(settings, model=dummy_model, modifier=modifier)
+
+            # ADAPTER export saves the gate_controller sidecar cleanly.
+            adapter_dir = root / "adapter_gated"
+            with self.assertLogs("heathen.session", level="INFO") as logs:
+                session.export(adapter_dir, ExportStrategy.ADAPTER)
+            sidecar_dir = adapter_dir / "gate_controller"
+            self.assertTrue((sidecar_dir / "gate_config.json").is_file())
+            self.assertTrue((sidecar_dir / "gate_tensors.safetensors").is_file())
+            reloaded = ConditionalGateController.load(sidecar_dir)
+            self.assertAlmostEqual(reloaded.threshold, 0.3)
+            self.assertTrue(any("gate_controller" in msg for msg in logs.output))
+
+            # Static weight-only exports emit UserWarning about losing conditional gating.
+            for strategy, target_path, extra_kwargs in (
+                (ExportStrategy.MERGE, root / "merge_gated", {}),
+                (
+                    ExportStrategy.STREAMING_MERGE,
+                    root / "stream_gated",
+                    {"tile_rows": 2},
+                ),
+                (ExportStrategy.DORA_ADAPTER, root / "dora_gated", {}),
+            ):
+                dummy_model.with_row_scales = strategy == ExportStrategy.DORA_ADAPTER
+                with self.assertWarnsRegex(UserWarning, "conditional zero-tax gating"):
+                    session.export(target_path, strategy, **extra_kwargs)
+
+            # GGUF_LORA static export also emits UserWarning.
+            class _PeftHolder:
+                def __init__(self, inner: Any) -> None:
+                    self.model = inner
+                    self.settings = settings
+
+                def get_active_row_scales(self) -> dict[str, torch.Tensor]:
+                    return {}
+
+            gguf_session = HeathenSession(
+                settings, model=_PeftHolder(peft_model), modifier=modifier
+            )
+            with self.assertWarnsRegex(UserWarning, "conditional zero-tax gating"):
+                gguf_session.export(root / "gated.gguf", ExportStrategy.GGUF_LORA)
+            controller.detach()
 
 
 if __name__ == "__main__":
