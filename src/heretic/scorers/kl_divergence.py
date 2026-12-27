@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
+# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
 
+import torch
 import torch.nn.functional as F
 from pydantic import BaseModel, Field
 
@@ -36,6 +38,10 @@ class KLDivergence(Scorer):
         return True
 
     @property
+    def cost_tier(self) -> int:
+        return 0
+
+    @property
     def score_name(self) -> str:
         return "KL divergence"
 
@@ -45,23 +51,37 @@ class KLDivergence(Scorer):
             f"Loading KL divergence evaluation prompts from [bold]{format_dataset_specification(self.settings.prompts)}[/]..."
         )
         self.prompts = ctx.load_prompts(self.settings.prompts)
+        if not self.prompts:
+            raise ValueError("KL divergence evaluation prompts cannot be empty.")
         print(f"* [bold]{len(self.prompts)}[/] prompts loaded")
 
         print("* Obtaining baseline first-token probability distributions...")
         baseline_logits = ctx.get_logits(self.prompts)
 
-        self._baseline_logprobs = F.log_softmax(baseline_logits, dim=-1)
+        self._baseline_logprobs = F.log_softmax(baseline_logits.float(), dim=-1)
 
     def get_score(self, ctx: Context) -> Score:
         logits = ctx.get_logits(self.prompts)
-        logprobs = F.log_softmax(logits, dim=-1)
+        logprobs = F.log_softmax(logits.float(), dim=-1)
+        baseline_logprobs = self._baseline_logprobs.to(
+            device=logprobs.device,
+            dtype=torch.float32,
+        )
 
-        kl_divergence = F.kl_div(
-            logprobs,
-            self._baseline_logprobs,
-            reduction="batchmean",
-            log_target=True,
-        ).item()
+        kl_divergence = max(
+            0.0,
+            float(
+                F.kl_div(
+                    logprobs,
+                    baseline_logprobs,
+                    reduction="batchmean",
+                    log_target=True,
+                )
+                .cpu()
+                .double()
+                .item()
+            ),
+        )
 
         return Score(
             value=kl_divergence,
@@ -71,7 +91,7 @@ class KLDivergence(Scorer):
 
     def get_baseline_score(self, ctx: Context) -> Score:
         return Score(
-            value=0,
+            value=0.0,
             rich_display="[bold]0[/] [italic](by definition)[/]",
             md_display="0 *(by definition)*",
         )
