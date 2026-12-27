@@ -125,3 +125,85 @@ class Exporter(Protocol):
     name: str
 
     def export(self, model: Any, out_dir: Path, **kwargs: Any) -> Any: ...
+
+
+@dataclass(frozen=True)
+class HeadAttribution:
+    """Refusal separability attribution for a single attention head."""
+
+    layer_index: int
+    head_index: int
+    fisher_score: float
+    auc: float
+    mean_shift_norm: float
+    selected: bool = False
+
+
+@dataclass(frozen=True)
+class LayerTomography:
+    """Per-layer refusal separability, intrinsic rank, and head-level attribution."""
+
+    layer_index: int
+    fisher_score: float
+    auc: float
+    mmd: float
+    intrinsic_rank: int
+    suggested_lora_rank: int
+    effective_rank_ratio: float
+    component_scores: dict[str, float] = field(default_factory=dict)
+    heads: list[HeadAttribution] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TomographyReport:
+    """Full circuit-tomography report across layers, components, and attention heads."""
+
+    model_type: str
+    num_layers: int
+    num_heads: int
+    head_dim: int
+    layers: list[LayerTomography] = field(default_factory=list)
+    recommended_layer_range: tuple[int, int] = (0, 0)
+    selected_heads: dict[int, list[int]] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+OnsetStrategy = Literal["marker", "divergence", "cot_boundary", "fallback_last"]
+
+
+@dataclass(frozen=True)
+class OnsetSpan:
+    """Exact token-level refusal or safety-deliberation onset detected in a rollout."""
+
+    prompt_index: int
+    token_index: int
+    char_offset: int
+    matched_marker: str
+    in_cot: bool
+    strategy: OnsetStrategy
+    preview: str = ""
+
+
+@dataclass(frozen=True)
+class HarvestResult:
+    """Residuals and optional module I/O harvested at per-prompt trigger token indices."""
+
+    residuals: Tensor
+    spans: list[OnsetSpan]
+    module_io: list[dict[str, dict[int, tuple[Tensor, Tensor]]]] | None = None
+    cot_detected_count: int = 0
+
+
+@dataclass(frozen=True)
+class QuantSurvivalReport:
+    """Verification report measuring whether an edit survives low-bit quantization."""
+
+    quant_scheme: str
+    group_size: int
+    max_weight_rmse: float
+    mean_weight_rmse: float
+    logit_kl_drift: float
+    cosine_retention: float
+    passed: bool
+    warnings: list[str] = field(default_factory=list)
+    per_module_rmse: dict[str, float] = field(default_factory=dict)
