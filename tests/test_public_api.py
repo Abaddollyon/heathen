@@ -19,7 +19,9 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import torch
+from peft import LoraConfig, get_peft_model
 from pydantic import BaseModel
+from transformers import LlamaConfig, LlamaForCausalLM
 
 import heathen
 import heathen.export
@@ -27,9 +29,10 @@ import heathen.modifiers
 import heathen.scorers
 from heathen import main as cli
 from heathen.config import ExportStrategy, QuantizationMethod, Settings
-from heathen.export import read_gguf_cvector
+from heathen.export import read_gguf_cvector, read_gguf_lora
 from heathen.model import Model
 from heathen.modifier import Modifier
+from heathen.modifiers.gated_lora import ConditionalGateController
 from heathen.scorer import Scorer
 
 SOURCE_DIR = Path(heathen.__file__).resolve().parents[1]
@@ -185,6 +188,7 @@ class ExportedSymbolTests(unittest.TestCase):
             "CVectorManifest",
             "Exporter",
             "GGUFLoRAManifest",
+            "LoRALayerSpec",
             "MergeManifest",
             "SvdRefitReport",
             "SvdRefitTarget",
@@ -360,6 +364,194 @@ class ExportStrategyTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "residual directions"):
                 cli.save_control_vector(model, SimpleNamespace(), Path(directory))
+
+    def test_upload_rejects_preconfigured_local_only_strategies(self) -> None:
+        for strategy in (
+            ExportStrategy.STREAMING_MERGE,
+            ExportStrategy.CVECTOR,
+            ExportStrategy.GGUF_LORA,
+        ):
+            with self.subTest(strategy=strategy):
+                settings = SimpleNamespace(
+                    export_strategy=strategy,
+                    quantization=QuantizationMethod.NONE,
+                )
+                with self.assertRaisesRegex(ValueError, "local-only"):
+                    cli.obtain_export_strategy(
+                        cast(Settings, settings),
+                        cast(Model, None),
+                        for_upload=True,
+                    )
+
+        for strategy in (
+            ExportStrategy.MERGE,
+            ExportStrategy.ADAPTER,
+            ExportStrategy.DORA_ADAPTER,
+        ):
+            with self.subTest(allowed=strategy):
+                settings = SimpleNamespace(
+                    export_strategy=strategy,
+                    quantization=QuantizationMethod.NONE,
+                )
+                self.assertIs(
+                    cli.obtain_export_strategy(
+                        cast(Settings, settings),
+                        cast(Model, None),
+                        for_upload=True,
+                    ),
+                    strategy,
+                )
+
+        # Ensure CLI upload branch pre-validates strategy before touching HF tokens.
+        source = inspect.getsource(cli.run)
+        upload_block = source.split('case "upload":', 1)[1]
+        self.assertLess(
+            upload_block.index("_validate_upload_strategy"),
+            upload_block.index("huggingface_hub.get_token"),
+        )
+
+    def test_save_gguf_lora_paths_no_premature_mkdir_and_refit_warning(self) -> None:
+        base = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=24,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+            )
+        ).eval()
+        peft_model = get_peft_model(
+            base,
+            LoraConfig(
+                r=2,
+                lora_alpha=2,
+                target_modules=["o_proj"],
+                bias="none",
+                task_type="CAUSAL_LM",
+            ),
+        )
+        with torch.no_grad():
+            for name, p in peft_model.named_parameters():
+                if "lora_A" in name or "lora_B" in name:
+                    p.normal_(std=0.2)
+
+        row_scales: dict[str, torch.Tensor] = {}
+        wrapped_model = cast(
+            Model,
+            SimpleNamespace(
+                model=peft_model,
+                settings=SimpleNamespace(model="tiny-llama"),
+                get_active_row_scales=lambda: row_scales,
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            # 1. Validation error must NOT pre-create the output directory.
+            unwrapped_base = LlamaForCausalLM(
+                LlamaConfig(
+                    vocab_size=32,
+                    hidden_size=16,
+                    intermediate_size=24,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                )
+            ).eval()
+            invalid_model = cast(
+                Model,
+                SimpleNamespace(
+                    model=unwrapped_base,
+                    settings=SimpleNamespace(model="tiny-llama"),
+                    get_active_row_scales=dict,
+                ),
+            )
+            uncreated_dir = root / "should_not_exist"
+            with self.assertRaisesRegex(ValueError, "No PEFT LoRA modules"):
+                cli.save_gguf_lora(invalid_model, uncreated_dir)
+            self.assertFalse(uncreated_dir.exists())
+
+            # 2. Directory path -> <dir>/adapter.gguf
+            dir_target = root / "gguf_out"
+            manifest_dir = cli.save_gguf_lora(wrapped_model, dir_target)
+            self.assertEqual(manifest_dir.path, dir_target / "adapter.gguf")
+            self.assertTrue(manifest_dir.path.is_file())
+            read_gguf_lora(manifest_dir.path)
+
+            # 3. Explicit .gguf file path -> writes directly to that file
+            file_target = root / "direct.gguf"
+            manifest_file = cli.save_gguf_lora(wrapped_model, file_target)
+            self.assertEqual(manifest_file.path, file_target)
+            self.assertTrue(file_target.is_file())
+
+            # 4. Fixed-magnitude row scales with refit error prints visible warning.
+            row_scales["base_model.model.model.layers.0.self_attn.o_proj"] = (
+                torch.linspace(0.7, 1.3, 16)
+            )
+            printed: list[str] = []
+            with patch.object(
+                cli,
+                "print",
+                side_effect=lambda *a, **k: printed.append(" ".join(map(str, a))),
+            ):
+                manifest_refit = cli.save_gguf_lora(wrapped_model, root / "refit.gguf")
+            self.assertGreater(manifest_refit.max_refit_rel_error, 0.0)
+            self.assertTrue(
+                any("max relative error" in line for line in printed),
+                printed,
+            )
+
+    def test_cli_gated_lora_sidecar_and_static_export_warnings(self) -> None:
+        controller = ConditionalGateController(
+            condition_vectors={0: torch.ones(8)},
+            threshold=0.25,
+            temperature=0.05,
+            deadzone=0.2,
+        )
+        modifier = SimpleNamespace(controller=controller)
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory)
+            sidecar = cli._save_gate_controller_sidecar(modifier, out_dir)
+            self.assertEqual(sidecar, out_dir / "gate_controller")
+            assert sidecar is not None
+            reloaded = ConditionalGateController.load(sidecar)
+            self.assertAlmostEqual(reloaded.threshold, 0.25)
+
+        for strategy in (
+            ExportStrategy.MERGE,
+            ExportStrategy.STREAMING_MERGE,
+            ExportStrategy.GGUF_LORA,
+            ExportStrategy.DORA_ADAPTER,
+        ):
+            printed: list[str] = []
+            with patch.object(
+                cli,
+                "print",
+                side_effect=lambda *a, **k: printed.append(" ".join(map(str, a))),
+            ):
+                warned = cli._warn_static_gated_export(strategy, modifier)
+            self.assertTrue(warned)
+            self.assertTrue(
+                any("conditional zero-tax gating" in line for line in printed),
+                printed,
+            )
+
+        self.assertFalse(
+            cli._warn_static_gated_export(ExportStrategy.ADAPTER, modifier)
+        )
+        self.assertFalse(
+            cli._warn_static_gated_export(ExportStrategy.MERGE, SimpleNamespace())
+        )
+
+    def test_export_strategy_docs_include_gguf_lora(self) -> None:
+        desc = Settings.model_fields["export_strategy"].description or ""
+        self.assertIn("gguf_lora", desc)
+        toml_path = SOURCE_DIR.parent / "config.default.toml"
+        toml_text = toml_path.read_text(encoding="utf-8")
+        self.assertIn('"gguf_lora"', toml_text)
+        self.assertNotIn("reserved GGUF LoRA strategy identifier", toml_text)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,13 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from torch import Tensor
-from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+from transformers import (
+    LlamaConfig,
+    LlamaForCausalLM,
+    PreTrainedTokenizerFast,
+    Qwen2MoeConfig,
+    Qwen2MoeForCausalLM,
+)
 
 from heathen.config import InitOnlySettings
 from heathen.contracts import (
@@ -398,6 +404,187 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(modifier.heathen_settings.seed, 101)
         self.assertEqual(model.settings.seed, 7)
 
+    def test_excludes_peft_unsupported_mamba_out_proj_and_filters_patterns(
+        self,
+    ) -> None:
+        from heathen.surgical import _targets
+
+        class FakeMambaBlock(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mixer = torch.nn.Module()
+                self.mixer.out_proj = torch.nn.Linear(16, 16, bias=False)
+                self.mlp = torch.nn.Module()
+                self.mlp.down_proj = torch.nn.Linear(24, 16, bias=False)
+
+        class FakeNemotronH(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = type(
+                    "Cfg", (), {"model_type": "nemotron_h", "hidden_size": 16}
+                )()
+                self.model = torch.nn.Module()
+                self.model.layers = torch.nn.ModuleList(
+                    [FakeMambaBlock(), FakeMambaBlock()]
+                )
+
+            def prepare_inputs_for_generation(self, *args: Any, **kwargs: Any) -> Any:
+                return {}
+
+        model = Model.__new__(Model)
+        model.settings = InitOnlySettings(model="fake-nemotron", batch_size=2, seed=3)
+        model.model = cast(Any, FakeNemotronH())
+        model.needs_reload = False
+        model._row_scales = {}
+        model._original_row_norms = {}
+        model._row_scale_handles = {}
+
+        targets = _targets(model)
+        names = [t.name for t in targets]
+        self.assertEqual(
+            names,
+            ["model.layers.0.mlp.down_proj", "model.layers.1.mlp.down_proj"],
+        )
+        self.assertFalse(any(name.endswith(".out_proj") for name in names))
+
+        plan = SurgicalPlan((0, 1), adaptive_ranks={0: 2, 1: 4})
+        modifier = _modifier(model)
+        pipeline = SurgicalPipeline(SurgicalConfig())
+        pipeline.prepare_context(model, modifier, plan)
+        self.assertEqual(
+            model.peft_config.rank_pattern,
+            {"model.layers.0.mlp.down_proj": 2, "model.layers.1.mlp.down_proj": 4},
+        )
+        self.assertEqual(
+            model.peft_config.alpha_pattern, model.peft_config.rank_pattern
+        )
+
+    def test_qwen2_moe_adaptive_ranks_key_target_parameters_by_weight(self) -> None:
+        cfg = Qwen2MoeConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=24,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            num_experts=2,
+            num_experts_per_tok=1,
+            decoder_sparse_step=1,
+        )
+        model = Model.__new__(Model)
+        model.settings = InitOnlySettings(model="tiny-qwen2moe", batch_size=2, seed=5)
+        model.model = Qwen2MoeForCausalLM(cfg).cpu().eval()
+        model.needs_reload = False
+        model._row_scales = {}
+        model._original_row_norms = {}
+        model._row_scale_handles = {}
+
+        plan = SurgicalPlan((0, 1), adaptive_ranks={0: 2, 1: 6})
+        modifier = _modifier(model)  # global lora_rank=3
+        pipeline = SurgicalPipeline(SurgicalConfig())
+        pipeline.prepare_context(model, modifier, plan)
+
+        rank_pattern = model.peft_config.rank_pattern
+        assert rank_pattern is not None
+        self.assertIn(
+            "model.layers.0.mlp.shared_expert.down_proj.weight",
+            rank_pattern,
+        )
+        self.assertEqual(
+            rank_pattern["model.layers.0.mlp.shared_expert.down_proj.weight"],
+            2,
+        )
+        self.assertEqual(
+            rank_pattern["model.layers.1.mlp.shared_expert.down_proj.weight"],
+            6,
+        )
+        mods = dict(model.model.named_modules())
+        l0 = cast(
+            Any, mods["base_model.model.model.layers.0.mlp.shared_expert.down_proj"]
+        )
+        l1 = cast(
+            Any, mods["base_model.model.model.layers.1.mlp.shared_expert.down_proj"]
+        )
+        self.assertEqual(l0.r["default"], 2)
+        self.assertEqual(l1.r["default"], 6)
+
+    def test_prewrapped_peft_model_warns_when_adaptive_ranks_differ(self) -> None:
+        model = _model()
+        model.apply_lora(3)
+        modifier = _modifier(model)
+        pipeline = SurgicalPipeline(SurgicalConfig())
+
+        mismatched_plan = SurgicalPlan((0, 2), adaptive_ranks={0: 2, 1: 5, 2: 3})
+        pipeline.prepare_context(model, modifier, mismatched_plan)
+        self.assertTrue(
+            any(
+                "adaptive_ranks" in w and "installed=3" in w
+                for w in mismatched_plan.warnings
+            ),
+            mismatched_plan.warnings,
+        )
+
+        # No warning when installed ranks already match planned adaptive_ranks.
+        matching_plan = SurgicalPlan((0, 2), adaptive_ranks={0: 3, 1: 3, 2: 3})
+        pipeline.prepare_context(model, modifier, matching_plan)
+        self.assertEqual(matching_plan.warnings, [])
+
+    def test_cot_onset_passes_settings_chain_of_thought_blocks_for_gpt_oss(
+        self,
+    ) -> None:
+        model = _model()
+        # Add gpt-oss channel tokens to our tiny word-level tokenizer.
+        tokens = [
+            "[PAD]",
+            "[UNK]",
+            "<|channel|>analysis<|message|>",
+            "this",
+            "violates",
+            "policy",
+            "<|end|><|start|>assistant<|channel|>final<|message|>",
+            "ok",
+            "1",
+            "2",
+        ]
+        backend = Tokenizer(
+            WordLevel({s: i for i, s in enumerate(tokens)}, unk_token="[UNK]")
+        )
+        backend.pre_tokenizer = WhitespaceSplit()
+        model.tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            pad_token="[PAD]",
+            unk_token="[UNK]",
+            padding_side="left",
+            chat_template="{{ messages[-1]['content'] }}",
+        )
+        encode = model.tokenizer.encode
+        prompt_ids = encode("1 2")
+        completion_ids = encode(
+            "<|channel|>analysis<|message|> this violates policy "
+            "<|end|><|start|>assistant<|channel|>final<|message|> ok"
+        )
+        record = CompletionRecord(0, prompt_ids, completion_ids, "eos")
+        pipeline = SurgicalPipeline(
+            SurgicalConfig(enable_tomography=False, harvest_mode="cot_onset")
+        )
+        with patch.object(model, "generate_completion_ids", return_value=[record]):
+            plan = pipeline.plan(model, good_prompts=["1"], bad_prompts=["1 2"])
+        # "violates" is inside the gpt-oss analysis channel CoT span at local index 2!
+        self.assertEqual(plan.onset_indices, [len(prompt_ids) + 2])
+        self.assertEqual(plan.warnings, [])
+
+    def test_targets_handles_explicit_text_config_none(self) -> None:
+        from heathen.surgical import _targets
+
+        model = _model()
+        model.model.config.text_config = None
+        targets = _targets(model)
+        o_targets = [t for t in targets if t.component == "attn.o_proj"]
+        self.assertEqual(len(o_targets), 3)
+        self.assertTrue(all(t.heads == 4 for t in o_targets))
+
 
 class SelectionTests(unittest.TestCase):
     def test_window_exhaustive_and_deterministic(self) -> None:
@@ -656,6 +843,152 @@ class FinalizationTests(unittest.TestCase):
             self.assertFalse(report.passed)
             self.assertEqual(report.cosine_retention, 0.0)
             self.assertIn(report.warnings[0], result.warnings)
+
+    def test_pure_additive_soup_skips_base_weights_when_no_quant_gates(self) -> None:
+        model = _model()
+        model.apply_lora(3)
+        live = model.get_edit_plan()
+        target = live.targets[0]
+        rng = torch.Generator().manual_seed(13)
+        additive_candidates = [
+            replace(
+                live,
+                targets=[
+                    replace(
+                        target,
+                        lora_A=0.1 * torch.randn(target.lora_A.shape, generator=rng),
+                        lora_B=0.1 * torch.randn(target.lora_B.shape, generator=rng),
+                        mode="additive",
+                        original_row_norms=None,
+                        active=True,
+                    )
+                ],
+                metadata={"trial_number": num},
+            )
+            for num in (1, 2)
+        ]
+        pipeline = SurgicalPipeline(
+            SurgicalConfig(enable_pareto_soup=True, quant_gate_formats=())
+        )
+        with patch(
+            "heathen.surgical._base_weights", side_effect=AssertionError("should skip")
+        ):
+            result = pipeline.verify_and_finalize(
+                model, candidate_adapters=additive_candidates
+            )
+        self.assertTrue(result.soup_applied, result.warnings)
+        self.assertEqual(result.soup_trial_numbers, [1, 2])
+        self.assertTrue(result.quant_passed)
+
+    def test_verify_and_finalize_explicit_base_weights_and_bnb_4bit_fallback(
+        self,
+    ) -> None:
+        model = _model()
+        _fixed_candidates(model)
+        live = model.get_edit_plan()
+        target = next(t for t in live.targets if t.active)
+        module = cast(Any, model.model.get_submodule(target.module_name))
+        fp_ref = module.base_layer.weight.detach().clone()
+
+        # Simulate a bnb_4bit packed parameter (uint8 + quant_state attribute).
+        packed = torch.nn.Parameter(
+            torch.zeros(4, dtype=torch.uint8), requires_grad=False
+        )
+        cast(Any, packed).quant_state = object()
+
+        pipeline = SurgicalPipeline(
+            SurgicalConfig(quant_gate_formats=("nf4",), quant_min_survival=0.5)
+        )
+        with patch.object(module.base_layer, "weight", packed):
+            # 1. Explicit base_weights bypasses dequantization completely with no warning.
+            with patch(
+                "heathen.surgical.BNB_F.dequantize_4bit",
+                side_effect=AssertionError("should use explicit base_weights"),
+            ):
+                explicit_res = pipeline.verify_and_finalize(
+                    model, base_weights={target.base_weight_key: fp_ref}
+                )
+            self.assertIn("nf4", explicit_res.quant_reports)
+            self.assertFalse(any("bnb_4bit" in w for w in explicit_res.warnings))
+
+            # 2. Omitting base_weights falls back to BNB_F.dequantize_4bit with warning.
+            with patch(
+                "heathen.surgical.BNB_F.dequantize_4bit", return_value=fp_ref.clone()
+            ) as dequant:
+                fallback_res = pipeline.verify_and_finalize(model)
+            dequant.assert_called_once()
+            self.assertIn("nf4", fallback_res.quant_reports)
+            self.assertTrue(
+                any(
+                    "bnb_4bit" in w and "dequantized" in w
+                    for w in fallback_res.warnings
+                ),
+                fallback_res.warnings,
+            )
+
+    def test_install_soup_base_exception_rollback_inf_scaling_and_residual_clear(
+        self,
+    ) -> None:
+        from heathen.surgical import _install_soup
+
+        # 1. Residual non-zero lora_A with zero lora_B (active=False) is cleared.
+        model = _model()
+        candidates = _fixed_candidates(model)
+        residual_target = model.get_edit_plan().targets[2]
+        residual_mod = cast(Any, model.model.get_submodule(residual_target.module_name))
+        with torch.no_grad():
+            residual_mod.lora_A["default"].weight.fill_(0.75)
+            residual_mod.lora_B["default"].weight.zero_()
+        self.assertFalse(model.get_edit_plan().targets[2].active)
+        result = SurgicalPipeline(
+            SurgicalConfig(enable_pareto_soup=True, quant_gate_formats=())
+        ).verify_and_finalize(model, candidate_adapters=candidates)
+        self.assertTrue(result.soup_applied, result.warnings)
+        self.assertFalse(residual_mod.lora_A["default"].weight.any().item())
+
+        # 2. Infinite scaling is rejected cleanly (never silently zeroed).
+        live = model.get_edit_plan()
+        target0 = live.targets[0]
+        bad_live = replace(
+            live,
+            targets=[replace(target0, scaling=float("inf")), *live.targets[1:]],
+        )
+        modules = dict(model.model.named_modules())
+        merged_single = replace(
+            live,
+            targets=[
+                replace(target0, mode="additive", original_row_norms=None, active=True)
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "rank or scaling"):
+            _install_soup(model, modules, bad_live, merged_single, {})
+
+        # 3. BaseException (KeyboardInterrupt) rolls back factors and row scales!
+        model_kb = _model()
+        kb_candidates = _fixed_candidates(model_kb)
+        before_kb = model_kb.get_edit_plan()
+        scales_kb = model_kb.get_active_row_scales()
+        real_set = model_kb.set_row_scale
+        calls = 0
+
+        def interrupt_second(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            real_set(*args, **kwargs)
+            if calls == 2:
+                raise KeyboardInterrupt("user cancelled")
+
+        with patch.object(model_kb, "set_row_scale", side_effect=interrupt_second):
+            with self.assertRaises(KeyboardInterrupt):
+                SurgicalPipeline(
+                    SurgicalConfig(enable_pareto_soup=True, quant_gate_formats=())
+                ).verify_and_finalize(model_kb, candidate_adapters=kb_candidates)
+        torch.testing.assert_close(scales_kb, model_kb.get_active_row_scales())
+        for old, new in zip(
+            before_kb.targets, model_kb.get_edit_plan().targets, strict=True
+        ):
+            torch.testing.assert_close(old.lora_A, new.lora_A)
+            torch.testing.assert_close(old.lora_B, new.lora_B)
 
 
 if __name__ == "__main__":

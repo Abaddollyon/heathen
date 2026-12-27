@@ -572,7 +572,7 @@ class Settings(BaseSettings):
         default=None,
         description=(
             'How to export the model: "merge", "adapter", "streaming_merge", '
-            '"dora_adapter", "cvector", or unset to prompt the user.'
+            '"dora_adapter", "cvector", "gguf_lora", or unset to prompt the user.'
         ),
     )
 

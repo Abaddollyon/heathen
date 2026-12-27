@@ -128,8 +128,8 @@ max_shard_size = "5GB"
 # "adapter"         — PEFT LoRA adapter (auto-uses fixed-magnitude DoRA if row scales are active),
 # "dora_adapter"    — portable fixed-magnitude PEFT DoRA adapter,
 # "streaming_merge" — bounded-RAM shard-by-shard merge (requires local safetensors snapshot),
-# "cvector"         — GGUF v3 control vector (via HeathenSession / heathen.export Python API),
-# "gguf_lora"       — reserved GGUF LoRA strategy identifier.
+# "cvector"         — GGUF v3 control vector (llama.cpp compatible),
+# "gguf_lora"       — GGUF v3 LoRA adapter (llama.cpp / Ollama compatible).
 # export_strategy = "merge"
 
 # Tags to add to the Hugging Face repository when uploading the model.

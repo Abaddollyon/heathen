@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import FunctionType
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 from peft import get_peft_model
@@ -375,6 +376,233 @@ class DiscoveryAndCaptureTests(MoESurgeryTestCase):
         with self.assertRaisesRegex(ValueError, "positive"):
             capture_fused_moe_inputs(model, targets, fail, max_tokens_per_expert=0)
 
+    def test_route_1d_and_squeezed_top1_and_varargs_wrappers(self) -> None:
+        class BaseExperts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate_up_proj = nn.Parameter(torch.randn(4, 18, 6))
+                self.down_proj = nn.Parameter(torch.randn(4, 6, 9))
+                self.act_fn = nn.SiLU()
+
+            def forward(
+                self, hidden_states: Tensor, top_k_index: Tensor, top_k_weights: Tensor
+            ) -> Tensor:
+                return hidden_states
+
+        class VarargsExperts(BaseExperts):
+            def forward(self, *args: Any, **kwargs: Any) -> Tensor:
+                return args[0] if args else kwargs["hidden_states"]
+
+        class OptionalRoutingExperts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate_up_proj = nn.Parameter(torch.randn(4, 18, 6))
+                self.down_proj = nn.Parameter(torch.randn(4, 6, 9))
+                self.act_fn = nn.SiLU()
+
+            def forward(
+                self,
+                hidden_states: Tensor,
+                router_indices: Tensor | None = None,
+                routing_weights: Tensor | None = None,
+            ) -> Tensor:
+                return hidden_states
+
+        target = _tensor_target(False)
+        torch.manual_seed(11)
+        hidden_3d = torch.randn(2, 5, 6)
+        hidden_2d = hidden_3d.flatten(0, 1)
+        index_top1_3d = torch.tensor(
+            [[[0], [1], [2], [0], [1]], [[2], [0], [1], [2], [0]]]
+        )
+        weights_top1_3d = torch.rand(2, 5, 1)
+
+        base_model = cast(Any, nn.Module())
+        base_model.experts = BaseExperts()
+        ref = capture_fused_moe_inputs(
+            base_model,
+            [target],
+            lambda: base_model.experts(hidden_3d, index_top1_3d, weights_top1_3d),
+        )[target.key]
+
+        # 1D (N,) and squeezed (B, S) top-1 routing must match (B, S, 1) exactly.
+        for h, idx, w in (
+            (hidden_2d, index_top1_3d.reshape(-1), weights_top1_3d.reshape(-1)),
+            (hidden_3d, index_top1_3d.reshape(-1), weights_top1_3d.reshape(-1)),
+            (hidden_3d, index_top1_3d.squeeze(-1), weights_top1_3d.squeeze(-1)),
+        ):
+            got = capture_fused_moe_inputs(
+                base_model,
+                [target],
+                lambda h=h, idx=idx, w=w: base_model.experts(h, idx, w),
+            )[target.key]
+            self.assertEqual(got.cold_experts, [3])
+            self.assertTrue(torch.equal(got.token_counts, ref.token_counts))
+            for expert, inputs in ref.inputs.items():
+                self.assertTrue(torch.equal(got.inputs[expert], inputs))
+
+        # Mismatched routing shapes must raise ValueError cleanly.
+        for bad_idx, bad_w in (
+            (torch.zeros(5, 2, dtype=torch.long), torch.ones(5, 2)),
+            (torch.zeros(8, dtype=torch.long), torch.ones(8)),
+            (index_top1_3d, torch.ones(2, 5, 2)),
+        ):
+            with self.assertRaisesRegex(ValueError, "doesn't match"):
+                capture_fused_moe_inputs(
+                    base_model,
+                    [target],
+                    lambda idx=bad_idx, w=bad_w: base_model.experts(hidden_3d, idx, w),
+                )
+
+        # Optional routing args omitted (None) must NOT be misclassified as Llama 4.
+        opt_model = cast(Any, nn.Module())
+        opt_model.experts = OptionalRoutingExperts()
+        with self.assertRaisesRegex(ValueError, "routing indices and weights"):
+            capture_fused_moe_inputs(
+                opt_model, [target], lambda: opt_model.experts(hidden_2d)
+            )
+
+        # *args/**kwargs wrapped forwards (positional and out-of-order kwargs) work.
+        var_model = cast(Any, nn.Module())
+        var_model.experts = VarargsExperts()
+        var_model.experts.load_state_dict(base_model.experts.state_dict())
+        for call in (
+            lambda: var_model.experts(hidden_3d, index_top1_3d, weights_top1_3d),
+            lambda: var_model.experts(
+                hidden_3d,
+                top_k_weights=weights_top1_3d.squeeze(-1),
+                top_k_index=index_top1_3d.squeeze(-1),
+            ),
+            lambda: var_model.experts(
+                top_k_weights=weights_top1_3d.reshape(-1),
+                hidden_states=hidden_2d,
+                top_k_index=index_top1_3d.reshape(-1),
+            ),
+        ):
+            got = capture_fused_moe_inputs(var_model, [target], call)[target.key]
+            self.assertTrue(torch.equal(got.token_counts, ref.token_counts))
+            for expert, inputs in ref.inputs.items():
+                self.assertTrue(torch.equal(got.inputs[expert], inputs))
+
+        # Llama 4 wrapped with *args/**kwargs also continues to work.
+        llama4, llama4_targets = _build(_llama4)
+        exp_mod = llama4.get_submodule(llama4_targets[0].module_name)
+        orig_forward = exp_mod.forward
+
+        def wrapped_forward(*args: Any, **kwargs: Any) -> Any:
+            return orig_forward(*args, **kwargs)
+
+        exp_mod.forward = wrapped_forward  # type: ignore[method-assign]
+        stats = capture_fused_moe_inputs(
+            llama4, llama4_targets, lambda: _logits(llama4, GOOD_TOKENS)
+        )
+        self.assertEqual(stats[llama4_targets[0].key].token_counts.sum(), 2 * 48)
+
+    def test_capture_excludes_padded_tokens_with_attention_mask(self) -> None:
+        for factory in (_qwen, _llama4):
+            with self.subTest(model=factory.__name__):
+                model, targets = _build(factory)
+                mask = torch.tensor(
+                    [
+                        [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0],
+                        [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    ]
+                )
+                valid_tokens = int(mask.sum().item())
+                stats = capture_fused_moe_inputs(
+                    model,
+                    targets,
+                    lambda: model(GOOD_TOKENS, attention_mask=mask),
+                    attention_mask=mask,
+                )
+                for target in targets:
+                    result = stats[target.key]
+                    self.assertEqual(result.token_counts.sum(), 2 * valid_tokens)
+                    self.assertNotIn(COLD, result.inputs)
+                    for expert in result.active_experts:
+                        self.assertEqual(
+                            len(result.inputs[expert]),
+                            int(result.token_counts[expert]),
+                        )
+
+                # Callable attention_mask supports multi-batch loops.
+                current_mask: list[Tensor] = []
+
+                def run_batches() -> None:
+                    for row, row_mask in zip(GOOD_TOKENS, mask, strict=True):
+                        current_mask[:] = [row_mask[None]]
+                        model(row[None], attention_mask=row_mask[None])
+
+                batched = capture_fused_moe_inputs(
+                    model,
+                    targets,
+                    run_batches,
+                    attention_mask=lambda: current_mask[0],
+                )
+                for target in targets:
+                    self.assertEqual(
+                        batched[target.key].token_counts.sum(), 2 * valid_tokens
+                    )
+
+                # Mismatched mask length raises ValueError.
+                with self.assertRaisesRegex(ValueError, "attention_mask"):
+                    capture_fused_moe_inputs(
+                        model,
+                        targets,
+                        lambda: model(GOOD_TOKENS),
+                        attention_mask=torch.ones(2, 3),
+                    )
+
+    def test_record_count_zero_preserves_cold_expert_invariant(self) -> None:
+        target = _tensor_target(False)
+        stats = ExpertActivationStats.empty(target)
+        gen = torch.Generator().manual_seed(0)
+        called = False
+
+        def compute(indices: Tensor) -> Tensor:
+            nonlocal called
+            called = True
+            return torch.zeros(len(indices), target.in_features)
+
+        stats.record(COLD, 0, compute, limit=16, generator=gen)
+        self.assertFalse(called)
+        self.assertEqual(int(stats.token_counts[COLD]), 0)
+        self.assertIn(COLD, stats.cold_experts)
+        self.assertNotIn(COLD, stats.inputs)
+        self.assertNotIn(COLD, stats._priorities)
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            stats.record(COLD, -1, compute, limit=16, generator=gen)
+
+    def test_discover_root_level_router_name_without_leading_dot(self) -> None:
+        class RootMoE(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate = nn.Linear(6, 4, bias=False)
+                self.experts = nn.Module()
+                self.experts.down_proj = nn.Parameter(torch.randn(4, 6, 9))
+
+        root = cast(Any, RootMoE())
+        residual = ResidualTarget(
+            0,
+            "mlp.down_proj",
+            "experts",
+            "down_proj",
+            "fused_expert_param",
+            6,
+            9,
+            num_experts=4,
+            is_transposed=False,
+        )
+        fake_report = cast(Any, type("R", (), {"targets": [residual]})())
+        with patch(
+            "heathen.moe_surgery.discover_architecture", return_value=fake_report
+        ):
+            discovered = discover_fused_moe_targets(root)
+        self.assertEqual(len(discovered), 1)
+        self.assertEqual(discovered[0].router_module_name, "gate")
+
 
 class SolverTests(MoESurgeryTestCase):
     def test_rows_keep_their_magnitudes_and_cold_experts_their_bytes(self) -> None:
@@ -607,6 +835,64 @@ class SolverTests(MoESurgeryTestCase):
             )
             apply_fused_moe_adapter_to_tensor(base.half(), huge, target)
 
+        for bad_val in (float("inf"), float("-inf"), float("nan")):
+            with self.assertRaisesRegex(ValueError, "scaling"):
+                replace(adapter, scaling=bad_val)
+            with self.assertRaisesRegex(ValueError, "scaling"):
+                FusedMoEAdapter.from_factors(base, {1: (A, B)}, target, scaling=bad_val)
+            with self.assertRaisesRegex(ValueError, "weight"):
+                solve_fused_moe_subspace(
+                    base,
+                    directions_by_expert={1: torch.ones(6)},
+                    target=target,
+                    weight=bad_val,
+                )
+            good_s = ExpertActivationStats.empty(target)
+            with self.assertRaisesRegex(ValueError, "damping"):
+                solve_fused_moe_leace(
+                    base,
+                    good_stats=good_s,
+                    bad_stats=good_s,
+                    target=target,
+                    damping=bad_val,
+                )
+
+    def test_leace_woodbury_tiny_damping_stability(self) -> None:
+        for d_out, tokens in ((64, 4), (16, 20)):
+            for damping in (1e-18, 1e-12):
+                for rank in (1, 3):
+                    with self.subTest(
+                        d_out=d_out, tokens=tokens, damping=damping, rank=rank
+                    ):
+                        gen = torch.Generator().manual_seed(17)
+                        target = _tensor_target(False, d_out=d_out, d_in=12)
+                        base = torch.randn(target.storage_shape, generator=gen)
+                        good_s = ExpertActivationStats.empty(target)
+                        bad_s = ExpertActivationStats.empty(target)
+                        good_s.token_counts[0] = tokens
+                        bad_s.token_counts[0] = tokens
+                        good_s.inputs[0] = torch.randn(tokens, 12, generator=gen)
+                        bad_s.inputs[0] = (
+                            2.5 * torch.randn(tokens, 12, generator=gen) + 1.5
+                        )
+                        adapter = solve_fused_moe_leace(
+                            base,
+                            good_stats=good_s,
+                            bad_stats=bad_s,
+                            target=target,
+                            rank=rank,
+                            damping=damping,
+                            preserve_row_magnitudes=False,
+                            min_expert_tokens=tokens,
+                        )
+                        self.assertIn(0, adapter.experts)
+                        W = extract_expert_weight(base, 0, is_transposed=False)
+                        shift = bad_s.inputs[0].mean(0) - good_s.inputs[0].mean(0)
+                        before = (W @ shift).norm()
+                        edited = adapter.effective_expert_weight(base, 0)
+                        self.assertTrue(torch.isfinite(edited).all())
+                        self.assertLess((edited @ shift).norm(), 1e-4 * before)
+
 
 class LiveEditTests(MoESurgeryTestCase):
     def test_live_patch_matches_export_and_resets_exactly(self) -> None:
@@ -718,9 +1004,7 @@ class LiveEditTests(MoESurgeryTestCase):
         model, targets = _build(_gpt_oss)
         adapters, _, _ = _leace_adapters(model, targets)
         last = targets[-1].key
-        broken = replace(
-            adapters[last], scaling=float("inf"), experts=adapters[last].experts
-        )
+        broken = replace(adapters[last], scaling=1e40, experts=adapters[last].experts)
         before = _snapshot(model)
         manager = FusedMoEHookManager(model, targets, {**adapters, last: broken})
         with self.assertRaisesRegex(ValueError, "not representable"):
@@ -737,6 +1021,209 @@ class LiveEditTests(MoESurgeryTestCase):
         self.assert_same_state(model, before)
         with self.assertRaisesRegex(KeyError, "No target"):
             FusedMoEHookManager(model, targets[:1], adapters)
+
+    def test_forward_hook_fp16_accumulates_in_fp32_without_overflow(self) -> None:
+        class TinyFP16Experts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.up_proj = nn.Parameter(
+                    torch.eye(4, dtype=torch.float16).unsqueeze(0).repeat(2, 1, 1)
+                )
+                self.down_proj = nn.Parameter(torch.zeros(2, 4, 4, dtype=torch.float16))
+                with torch.no_grad():
+                    # W[0] * x = +40000 for x = [100, 0, 0, 0]
+                    self.down_proj[0, 0, 0] = 400.0
+                self.act_fn = nn.Identity()
+
+            def forward(
+                self, hidden_states: Tensor, top_k_index: Tensor, top_k_weights: Tensor
+            ) -> Tensor:
+                x = hidden_states
+                out = torch.zeros_like(x)
+                for e in range(2):
+                    mask = (top_k_index == e).any(dim=-1)
+                    if mask.any():
+                        h = x[mask] @ self.up_proj[e].T
+                        out[mask] = h @ self.down_proj[e].T
+                return out
+
+        model = cast(Any, nn.Module())
+        model.experts = TinyFP16Experts()
+        residual = ResidualTarget(
+            0,
+            "mlp.down_proj",
+            "experts",
+            "down_proj",
+            "fused_expert_param",
+            4,
+            4,
+            2,
+            False,
+        )
+        target = FusedMoETarget(residual, "experts", "down_proj", 0, 2, 4, 4, False)
+        # Delta = -800 * e_0 e_0^T => delta_out = -80000 (overflows FP16!),
+        # while base_out + delta_out = 40000 - 80000 = -40000 (fits in FP16!).
+        A = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        B = torch.tensor([[-800.0], [0.0], [0.0], [0.0]], dtype=torch.float32)
+        adapter = FusedMoEAdapter.from_factors(
+            model.experts.down_proj, {0: (A, B)}, target, preserve_row_magnitudes=False
+        )
+        x = torch.tensor([[100.0, 0.0, 0.0, 0.0]], dtype=torch.float16)
+        idx = torch.tensor([[0]], dtype=torch.long)
+        w = torch.tensor([[1.0]], dtype=torch.float16)
+        with torch.no_grad():
+            with FusedMoEHookManager(model, [target], {target.key: adapter}):
+                expected = model.experts(x, idx, w)
+            with FusedMoEHookManager(
+                model, [target], {target.key: adapter}, mode="forward_hook"
+            ):
+                actual = model.experts(x, idx, w)
+        self.assertTrue(torch.isfinite(actual).all())
+        self.assertEqual(actual.dtype, torch.float16)
+        torch.testing.assert_close(actual, expected, atol=1.0, rtol=0)
+        self.assertAlmostEqual(float(actual[0, 0].item()), -40000.0, delta=64.0)
+
+    def test_forward_hook_matches_in_place_with_active_peft_param_wrapper(self) -> None:
+        model, targets = _build(_gpt_oss, torch.float64)
+        adapters, _, _ = _leace_adapters(model, targets, preserve_row_magnitudes=True)
+        config = build_peft_lora_config(
+            discover_architecture(model), lora_rank=2, include_fused_experts=True
+        )
+        peft_model = cast(Any, get_peft_model(cast(Any, model), config))
+        peft_model.eval()
+        with torch.no_grad():
+            for name, p in peft_model.named_parameters():
+                if "lora_A" in name or "lora_B" in name:
+                    p.normal_(std=0.25)
+        with FusedMoEHookManager(
+            peft_model, targets, adapters, mode="in_place_reversible"
+        ):
+            expected = _logits(peft_model)
+        with FusedMoEHookManager(peft_model, targets, adapters, mode="forward_hook"):
+            actual = _logits(peft_model)
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+
+    def test_apply_rejects_quantized_3d_params_and_meta_snapshot_device(self) -> None:
+        model, targets = _build(_qwen)
+        adapters, _, _ = _leace_adapters(model, targets, preserve_row_magnitudes=True)
+        with self.assertRaisesRegex(ValueError, "meta"):
+            FusedMoEHookManager(model, targets, adapters, snapshot_device="meta")
+        with self.assertRaisesRegex(ValueError, "meta"):
+            FusedMoEHookManager(
+                model, targets, adapters, snapshot_device=torch.device("meta")
+            )
+
+        # Quantized / non-float gate_up_proj rejected at apply() time.
+        q_model, q_targets = _build(_qwen)
+        q_adapters, _, _ = _leace_adapters(
+            q_model, q_targets, preserve_row_magnitudes=False
+        )
+        container = q_model.get_submodule(q_targets[0].module_name)
+        container.register_parameter(
+            "gate_up_proj",
+            nn.Parameter(
+                torch.zeros_like(
+                    cast(Tensor, container.gate_up_proj), dtype=torch.int8
+                ),
+                requires_grad=False,
+            ),
+        )
+        mgr = FusedMoEHookManager(q_model, q_targets, q_adapters, mode="forward_hook")
+        with self.assertRaisesRegex(ValueError, "unsupported dtype"):
+            mgr.apply()
+        self.assertEqual(mgr.modes, {})
+
+        # Quantized down_proj with preserve_row_magnitudes=True rejected at apply() time.
+        p_model, p_targets = _build(_qwen)
+        p_adapters_preserve, _, _ = _leace_adapters(
+            p_model, p_targets, preserve_row_magnitudes=True
+        )
+        p_adapters_add, _, _ = _leace_adapters(
+            p_model, p_targets, preserve_row_magnitudes=False
+        )
+        p_container = p_model.get_submodule(p_targets[0].module_name)
+        p_container.register_parameter(
+            "down_proj",
+            nn.Parameter(
+                torch.zeros_like(cast(Tensor, p_container.down_proj), dtype=torch.int8),
+                requires_grad=False,
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "preserve row magnitudes"):
+            FusedMoEHookManager(p_model, p_targets, p_adapters_preserve).apply()
+
+        # Quantized down_proj with preserve_row_magnitudes=False falls back to forward_hook cleanly.
+        with FusedMoEHookManager(p_model, p_targets, p_adapters_add) as mgr_ok:
+            self.assertEqual(mgr_ok.modes[p_targets[0].key], "forward_hook")
+
+    def test_preflight_storage_overlap_falls_back_to_hooks_safely(self) -> None:
+        model, targets = _build(_qwen)
+        # Replace layer 0 down_proj with an expanded stride-0 view across experts.
+        container = model.get_submodule(targets[0].module_name)
+        single = _param(model, targets[0])[:1].detach().clone()
+        expanded = single.expand(EXPERTS, HIDDEN, WIDTH)
+        container.register_parameter(
+            "down_proj", nn.Parameter(expanded, requires_grad=False)
+        )
+        adapters, _, _ = _leace_adapters(model, targets)
+        before = _snapshot(model)
+        with FusedMoEHookManager(model, targets, adapters) as manager:
+            self.assertEqual(manager.modes[targets[0].key], "forward_hook")
+            self.assertEqual(manager.modes[targets[1].key], "in_place_reversible")
+            # Cold expert and shared storage remain completely untouched.
+            self.assertTrue(
+                torch.equal(_param(model, targets[0]), before[targets[0].key])
+            )
+        self.assert_same_state(model, before)
+
+        # Cross-target shared storage also avoids in-place mutation.
+        aliased_model, aliased_targets = _build(_qwen)
+        c0 = aliased_model.get_submodule(aliased_targets[0].module_name)
+        c1 = aliased_model.get_submodule(aliased_targets[1].module_name)
+        shared = cast(nn.Parameter, c0.down_proj)
+        c1.register_parameter("down_proj", shared)
+        aliased_adapters, _, _ = _leace_adapters(aliased_model, aliased_targets)
+        before_aliased = _snapshot(aliased_model)
+        with FusedMoEHookManager(
+            aliased_model, aliased_targets, aliased_adapters
+        ) as m2:
+            self.assertEqual(set(m2.modes.values()), {"forward_hook"})
+            self.assert_same_state(aliased_model, before_aliased)
+
+    def test_apply_rollback_attempts_every_parameter_independently(self) -> None:
+        model, targets = _build(_qwen)
+        adapters, _, _ = _leace_adapters(model, targets)
+        before = _snapshot(model)
+        manager = FusedMoEHookManager(model, targets, adapters)
+        orig_patch = manager._patch
+
+        class BrokenRestoreParam:
+            def __getitem__(self, _idx: int) -> Any:
+                raise RuntimeError("simulated device restore failure")
+
+        calls = 0
+
+        def fail_second(key: str, param: Tensor, adapter: FusedMoEAdapter) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                orig_patch(key, param, adapter)
+                # Inject a bad snapshot entry on top so reset hits a restore error first.
+                manager._snapshots.append(
+                    (key, cast(Any, BrokenRestoreParam()), 0, torch.zeros(1))
+                )
+            else:
+                raise ValueError("primary apply error")
+
+        with patch.object(manager, "_patch", side_effect=fail_second):
+            with self.assertRaises(ValueError) as ctx:
+                manager.apply()
+        # Original ValueError is re-raised with rollback recovery diagnostics.
+        self.assertIn("primary apply error", str(ctx.exception))
+        self.assertIn("Rollback", str(ctx.exception))
+        # Layer 0 (patched before the bad entry) MUST still be fully restored!
+        self.assert_same_state(model, before)
+        self.assertEqual(manager.modes, {})
 
     def test_peft_model(self) -> None:
         # Fused experts can also be wrapped by a parameter adapter.
