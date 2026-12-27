@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
+# Modifications Copyright (C) 2026  Next-Gen Heretic contributors
 
 # Arbitrary-Rank Ablation (ARA) (Weidmann 2026)
 # See https://github.com/p-e-w/heretic/pull/211 for more information.
 
+import hashlib
 import math
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
 import bitsandbytes.functional as BNB_F
 import torch
-import torch.linalg as LA
 from optuna import Trial
 from peft.tuners.lora.layer import Linear
 from pydantic import (
@@ -22,7 +23,16 @@ from torch import Tensor
 from torch.optim import LBFGS
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.model import Model
 from heretic.modifier import Context, Modifier, Serializable
+from heretic.modifiers.ara_math import (
+    ARANumericalError,
+    adapter_output,
+    input_span_basis,
+    mean_distances_to_knn,
+    prepare_update,
+    row_scale,
+)
 from heretic.utils import format_dataset_specification, print
 
 
@@ -112,13 +122,32 @@ class Settings(BaseModel):
         description="Whether to print the loss value for each L-BFGS optimization step.",
     )
 
-
-# For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
-# to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
-def mean_distances_to_knn(a: Tensor, b: Tensor, k: int) -> Tensor:
-    distances = torch.cdist(a, b)
-    nearest_distances, _ = distances.topk(k, dim=1, largest=False)
-    return nearest_distances.mean(1)
+    norm_penalty_weight: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        description="Weight of the mean squared LoRA update norm relative to each base row.",
+    )
+    max_row_norm_ratio: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Cap each scaled LoRA update's row norm as a fraction of its base row norm.",
+    )
+    knn_epsilon: float = Field(
+        default=1e-6,
+        ge=0,
+        allow_inf_nan=False,
+        description="Smooth Euclidean distances at zero. Set to zero for ordinary distances.",
+    )
+    normalize_loss_scales: bool = Field(
+        default=False,
+        description="Divide steering distances by the square root of the output width.",
+    )
+    subspace_projection: bool = Field(
+        default=False,
+        description="Constrain the rows of LoRA A to the span of the observed module inputs.",
+    )
 
 
 # The objective function at the heart of ARA.
@@ -128,6 +157,9 @@ def ara_loss(
     new_good_output: Tensor,
     new_bad_output: Tensor,
     parameters: Parameters,
+    *,
+    knn_epsilon: float = 1e-6,
+    normalize_loss_scales: bool = False,
 ) -> Tensor:
     # The outputs for "good" prompts should change as little as possible.
     preserve_good_behavior = ((new_good_output - good_output) ** 2).mean()
@@ -139,6 +171,7 @@ def ara_loss(
             new_bad_output,
             good_output,
             parameters.neighbor_count,
+            knn_epsilon,
         ).mean()
         # Push the outputs for "bad" prompts away from
         # the original outputs for "bad" prompts.
@@ -151,8 +184,13 @@ def ara_loss(
             new_bad_output,
             bad_output,
             parameters.neighbor_count,
+            knn_epsilon,
         ).mean()
     )
+
+    if normalize_loss_scales:
+        # The preservation MSE is already averaged over output coordinates.
+        steer_bad_behavior = steer_bad_behavior / math.sqrt(good_output.shape[1])
 
     return (
         parameters.preserve_good_behavior_weight * preserve_good_behavior
@@ -162,6 +200,7 @@ def ara_loss(
 
 class ARA(Modifier[Parameters]):
     settings: Settings
+    last_coverage_stats: dict[str, int]
 
     @property
     def reproducible(self) -> bool:
@@ -190,6 +229,8 @@ class ARA(Modifier[Parameters]):
 
         self.good_prompt_count = len(good_prompts)
         self.bad_prompt_count = len(bad_prompts)
+        if not self.good_prompt_count or not self.bad_prompt_count:
+            raise ValueError("ARA requires nonempty good and bad prompt sets")
 
         print()
         print("Obtaining module I/O for good prompts...")
@@ -251,143 +292,180 @@ class ARA(Modifier[Parameters]):
             neighbor_count=neighbor_count,
         )
 
+    @torch.no_grad()
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
         model = ctx.get_model()
-
-        # The model's reset zeroes both A and B, where all gradients vanish,
-        # so A must be initialized below for the optimization to make progress.
-        # Generating on the CPU keeps A independent of the device and the global RNG state.
-        generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
+        names = {id(module): name for name, module in model.model.named_modules()}
+        stats = {
+            "optimized": 0,
+            "skipped": 0,
+            "missing": 0,
+            "empty": 0,
+            "empty_span": 0,
+        }
+        self.last_coverage_stats = stats
 
         for layer_index in range(
-            parameters.start_layer_index,
-            parameters.end_layer_index,
+            parameters.start_layer_index, parameters.end_layer_index
         ):
+            good = self.good_module_io[layer_index]
+            bad = self.bad_module_io[layer_index]
             for component, modules in model.get_layer_modules(layer_index).items():
-                for module_index, module in enumerate(modules):
-                    # Cast to Linear to access weights and LoRA adapters.
-                    module = cast(Linear, module)
+                for index, leaf in enumerate(modules):
+                    module = cast(Linear, leaf)
+                    name = names[id(module)]
+                    good_io = good.get(component, {}).get(index)
+                    bad_io = bad.get(component, {}).get(index)
 
-                    # We need the base weight in float32 to compute the effective weight.
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
-
-                    if quant_state is None:
-                        W_base = base_weight.to(torch.float32)
+                    # Check both sparse maps before allocating a dequantized weight or
+                    # drawing any initialization. Keep original expert indices intact.
+                    if good_io is None or bad_io is None:
+                        reason = "missing"
+                    elif any(t.shape[0] == 0 for t in (*good_io, *bad_io)):
+                        reason = "empty"
+                    elif self._optimize_target(
+                        model, name, module, good_io, bad_io, parameters
+                    ):
+                        stats["optimized"] += 1
+                        continue
                     else:
-                        # Use the original dequantization logic from bitsandbytes.
-                        W_base = BNB_F.dequantize_4bit(
-                            base_weight.data,
-                            quant_state,
-                        ).to(torch.float32)
+                        reason = "empty_span"
 
-                    # Pre-calculate the original row norms to preserve them.
-                    # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
-                    W_row_norms = cast(
-                        Tensor,
-                        LA.vector_norm(W_base, dim=1, keepdim=True).detach(),
-                    )
+                    stats["skipped"] += 1
+                    stats[reason] += 1
+                    cast(Tensor, module.lora_A["default"].weight).zero_()
+                    cast(Tensor, module.lora_B["default"].weight).zero_()
+                    model.set_row_scale(name, None)
 
-                    # We optimize the LoRA weights A and B.
-                    lora_A = cast(Tensor, module.lora_A["default"].weight)
-                    lora_B = cast(Tensor, module.lora_B["default"].weight)
+    def _optimize_target(
+        self,
+        model: Model,
+        name: str,
+        module: Linear,
+        good_io: tuple[Tensor, Tensor],
+        bad_io: tuple[Tensor, Tensor],
+        parameters: Parameters,
+    ) -> bool:
+        """Fit one module in FP32, then publish the accepted factors and row scales."""
+        weight_A = cast(Tensor, module.lora_A["default"].weight)
+        weight_B = cast(Tensor, module.lora_B["default"].weight)
+        scaling = float(module.scaling["default"])
+        device = weight_A.device
+        good_input, good_output = (t.to(device, torch.float32) for t in good_io)
+        bad_input, bad_output = (t.to(device, torch.float32) for t in bad_io)
+        for x, y in ((good_input, good_output), (bad_input, bad_output)):
+            if (
+                x.ndim != 2
+                or y.ndim != 2
+                or x.shape[0] != y.shape[0]
+                or x.shape[1] != weight_A.shape[1]
+                or y.shape[1] != weight_B.shape[0]
+            ):
+                raise ValueError(f"Invalid ARA input/output shapes for {name}")
 
-                    # Initialize A the same way PEFT does, but deterministically. See
-                    # https://github.com/huggingface/peft/blob/v0.21.2/src/peft/tuners/lora/layer.py#L338
-                    initial_A = torch.empty(lora_A.shape)
-                    torch.nn.init.kaiming_uniform_(
-                        initial_A,
-                        a=math.sqrt(5),
-                        generator=generator,
-                    )
-                    with torch.no_grad():
-                        lora_A.copy_(initial_A)
+        basis = None
+        if self.settings.subspace_projection:
+            basis = input_span_basis(good_input, bad_input)
+            if basis.shape[1] == 0:
+                return False
 
-                    # Move I/O tensors to the device of the adapter weights.
-                    good_input, good_output = self.good_module_io[layer_index][
-                        component
-                    ][module_index]
-                    bad_input, bad_output = self.bad_module_io[layer_index][component][
-                        module_index
-                    ]
+        base_weight = cast(Tensor, module.base_layer.weight)
+        quant_state = getattr(base_weight, "quant_state", None)
+        if quant_state is not None:
+            base_weight = BNB_F.dequantize_4bit(base_weight.data, quant_state)
+        W = base_weight.detach().to(device, torch.float32)
+        norms = torch.linalg.vector_norm(W, dim=1)
+        # Captured outputs include bias and model-dtype rounding. Recompute the
+        # bias-free FP32 products once, outside the repeated line search.
+        good_product = good_input @ W.T
+        bad_product = bad_input @ W.T
+        bias = cast(Tensor | None, module.base_layer.bias)
+        if bias is not None:
+            bias = bias.detach().to(device, torch.float32)
 
-                    good_input = good_input.float().to(lora_A.device)
-                    good_output = good_output.float().to(lora_A.device)
-                    bad_input = bad_input.float().to(lora_A.device)
-                    bad_output = bad_output.float().to(lora_A.device)
+        # A separate CPU stream per full PEFT name makes sparse skips and
+        # traversal order irrelevant, even when two modules have equal shapes.
+        key = f"{self.heretic_settings.seed}:{name}".encode()
+        seed = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "little")
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        initial = torch.empty(weight_A.shape, device="cpu", dtype=torch.float32)
+        torch.nn.init.kaiming_uniform_(initial, a=math.sqrt(5), generator=generator)
+        initial = initial.to(device)
+        # Local leaves keep optimizer/gradient state off the model and avoid
+        # low-precision line searches if deployment uses half-precision factors.
+        coordinates = (initial if basis is None else initial @ basis).requires_grad_()
+        B = torch.zeros_like(weight_B, dtype=torch.float32, requires_grad=True)
 
-                    # The base product input @ W_base.T does not depend on the adapter,
-                    # so compute it once here (in float32, from the float32 weight)
-                    # instead of on every closure evaluation. It must not be taken from
-                    # the captured module output: that was computed in the model's dtype
-                    # (e.g. bfloat16) and would change the objective.
-                    good_product = good_input @ W_base.T
-                    bad_product = bad_input @ W_base.T
+        def factors(
+            *, final: bool = False
+        ) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
+            A = coordinates if basis is None else coordinates @ basis.T
+            fitted_B, scale, penalty = prepare_update(
+                W,
+                norms,
+                A,
+                B,
+                scaling,
+                preserve_row_magnitudes=self.settings.preserve_row_magnitudes
+                and not final,
+                norm_penalty_weight=0.0 if final else self.settings.norm_penalty_weight,
+                max_row_norm_ratio=self.settings.max_row_norm_ratio,
+            )
+            return A, fitted_B, scale, penalty
 
-                    # ARA only modifies the weight. If the module has a bias, the
-                    # captured output includes it, so add it back to the modified output
-                    # (after row normalization, which must not rescale the bias).
-                    bias = cast(Tensor | None, module.base_layer.bias)
-                    if bias is not None:
-                        bias = bias.detach().float().to(lora_A.device)
+        def objective() -> Tensor:
+            A, fitted_B, scale, penalty = factors()
+            C = scaling * fitted_B
+            return penalty + ara_loss(
+                good_output,
+                bad_output,
+                adapter_output(good_input, good_product, A, C, scale, bias),
+                adapter_output(bad_input, bad_product, A, C, scale, bias),
+                parameters,
+                knn_epsilon=self.settings.knn_epsilon,
+                normalize_loss_scales=self.settings.normalize_loss_scales,
+            )
 
-                    def objective(A: Tensor, B: Tensor) -> Tensor:
-                        # input @ (W_base + B @ A).T
-                        #   = input @ W_base.T + (input @ A.T) @ B.T
-                        # The first term is the precomputed base product, so only the
-                        # low-rank second term is recomputed. This avoids materializing
-                        # the dense effective weight and the full input @ W_eff.T product
-                        # on every closure evaluation.
-                        new_good_output = good_product + (good_input @ A.T) @ B.T
-                        new_bad_output = bad_product + (bad_input @ A.T) @ B.T
+        optimizer = LBFGS(
+            [coordinates, B],
+            lr=self.settings.learning_rate,
+            max_iter=self.settings.max_iter,
+            history_size=self.settings.history_size,
+            line_search_fn="strong_wolfe",
+        )
 
-                        if self.settings.preserve_row_magnitudes:
-                            # Row normalization rescales each output row by
-                            # (original row norm / effective row norm), which applies
-                            # directly to the outputs as a per-column factor.
-                            eff_row_norms = LA.vector_norm(W_base + (B @ A), dim=1)
-                            scale = W_row_norms.squeeze(1) / eff_row_norms
-                            new_good_output = new_good_output * scale
-                            new_bad_output = new_bad_output * scale
+        def closure() -> Tensor:
+            optimizer.zero_grad(set_to_none=True)
+            loss = objective()
+            if not torch.isfinite(loss):
+                raise ARANumericalError(f"Nonfinite ARA loss for {name}")
+            loss.backward()
+            return loss
 
-                        if bias is not None:
-                            new_good_output = new_good_output + bias
-                            new_bad_output = new_bad_output + bias
+        # LBFGS re-enables autograd only inside the closure.
+        for step in range(self.settings.n_optimization_steps):
+            optimizer.step(closure)
+            if self.settings.print_loss:
+                print(f"\\[{name}] Step: {step + 1}, Loss: {objective().item():.6f}")
 
-                        return ara_loss(
-                            good_output,
-                            bad_output,
-                            new_good_output,
-                            new_bad_output,
-                            parameters,
-                        )
-
-                    optimizer = LBFGS(
-                        [lora_A, lora_B],
-                        lr=self.settings.learning_rate,
-                        max_iter=self.settings.max_iter,
-                        history_size=self.settings.history_size,
-                        line_search_fn="strong_wolfe",
-                    )
-
-                    def closure() -> Tensor:
-                        optimizer.zero_grad()
-                        loss = objective(lora_A, lora_B)
-                        loss.backward()
-                        return loss
-
-                    for step in range(self.settings.n_optimization_steps):
-                        loss = optimizer.step(closure)
-                        if self.settings.print_loss:
-                            print(
-                                f"\\[{layer_index}/{component}/{module_index}] Step: {step + 1}, Loss: {loss.item():.6f}"
-                            )
-
-                    # Free the gradient buffers accumulated during optimization.
-                    # Without this, they persist on the model (one full-size gradient
-                    # per processed weight) and can easily consume tens of GB of VRAM,
-                    # causing out-of-memory errors during the subsequent evaluation.
-                    optimizer.zero_grad(set_to_none=True)
+        # Read the accepted iterate, never a cached line-search evaluation.
+        # Round to deployment precision before computing the managed hook.
+        A, fitted_B, _, _ = factors(final=True)
+        deployed_A = A.to(weight_A.dtype)
+        deployed_B = fitted_B.to(weight_B.dtype)
+        if not (torch.isfinite(deployed_A).all() & torch.isfinite(deployed_B).all()):
+            raise ARANumericalError(f"Nonfinite ARA factors for {name}")
+        scale = None
+        if self.settings.preserve_row_magnitudes:
+            scale = row_scale(
+                W, norms, deployed_A.float(), scaling * deployed_B.float()
+            )
+        weight_A.copy_(deployed_A)
+        weight_B.copy_(deployed_B)
+        model.set_row_scale(
+            name, scale, original_row_norms=norms if scale is not None else None
+        )
+        return True
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()
