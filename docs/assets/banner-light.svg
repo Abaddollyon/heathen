@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http:&#47;&#47;www.w3.org/2000/svg" version="1.1" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-labelledby="title description">
+  <title id="title">Heathen</title>
+  <desc id="description">Training-free model surgery and circuit steering. An amber vector projects onto a blue residual stream across five decoder layers.</desc>
+
+  <defs>
+    <radialGradient id="backdrop">
+      <stop stop-color="#D4EBFA"/>
+      <stop offset="1" stop-color="#F8FAFC" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="plane" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#0284C7" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#0284C7" stop-opacity="0.17"/>
+    </linearGradient>
+    <linearGradient id="projection" x1="0" y1="1" x2="0.65" y2="0">
+      <stop stop-color="#B45309" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#B45309" stop-opacity="0.31"/>
+    </linearGradient>
+    <linearGradient id="vector" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#B45309"/>
+      <stop offset="1" stop-color="#C15A09"/>
+    </linearGradient>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.9" fill="#8AADC3"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="340" fill="#F8FAFC"/>
+  <ellipse cx="1044" cy="170" rx="440" ry="310" fill="url(#backdrop)"/>
+  <rect x="780" y="12" width="488" height="316" fill="url(#grid)" opacity="0.38"/>
+
+  <!-- Custom lettering. The diagonals of the A repeat in the crossbars of the E. -->
+  <g transform="translate(56 65) scale(1.038 1)" fill="#0F172A" aria-label="HEATHEN">
+    <path d="M0 0H23V40H67V0H90V102H67V61H23V102H0Z"/>
+    <path d="M105 0H185V20H128V41H179L171 61H128V82H185V102H105Z"/>
+    <path fill="#B45309" fill-rule="evenodd" d="M192 102L233 0H262L303 102H278L270 81H225L217 102ZM232 62H263L247.5 22Z"/>
+    <path d="M291 0H382V21H348V102H325V21H291Z"/>
+    <path d="M394 0H417V40H461V0H484V102H461V61H417V102H394Z"/>
+    <path d="M499 0H579V20H522V41H573L565 61H522V82H579V102H499Z"/>
+    <path d="M593 102V0H615L664 64V0H687V102H665L616 38V102Z"/>
+  </g>
+  <text x="56" y="207" font-family="SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" letter-spacing="1.74" fill="#344B62">TRAINING-FREE MODEL SURGERY · CIRCUIT STEERING · AGPL-3.0</text>
+
+  <g transform="translate(56 242)">
+    <g fill="#EEF3F8" stroke="#C5D4E1">
+      <rect width="188" height="36" rx="18"/>
+      <rect x="197" width="165" height="36" rx="18"/>
+      <rect x="371" width="143" height="36" rx="18"/>
+      <rect x="523" width="190" height="36" rx="18"/>
+    </g>
+    <g text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#253952">
+      <text x="94" y="23">Fixed-Mag ARA / DoRA</text>
+      <text x="279.5" y="23">Cascaded &amp; LEACE</text>
+      <text x="442.5" y="23">24 Architectures</text>
+      <text x="618" y="23">Zero-Overhead Exports</text>
+    </g>
+  </g>
+
+  <!-- Axonometric planes, with the selected layer at z = 0. -->
+  <g transform="translate(814 176)" fill="none" stroke="#0284C7" stroke-linejoin="round">
+    <g stroke="#8AADC3">
+      <path d="M0 -76V70M264 -154V-16M168 16V153M432 -72V69" stroke-dasharray="2 5"/>
+      <path d="M-5 -72H5M0 -77V-67M259 -154H269M264 -159V-149M163 151H173M168 146V156M427 66H437M432 61V71"/>
+    </g>
+    <g stroke="#77A4BC">
+      <path d="M0 52L264 -36L432 48L168 136Z" opacity="0.6"/>
+      <path d="M0 26L264 -62L432 22L168 110Z" opacity="0.78"/>
+      <path d="M0 -26L264 -114L432 -30L168 58Z" opacity="0.78"/>
+      <path d="M0 -52L264 -140L432 -56L168 32Z"/>
+      <path d="M42 -31L306 -119M84 -10L348 -98M126 11L390 -77M44 -66.67L212 17.33M88 -81.33L256 2.67M132 -96L300 -12M176 -110.67L344 -26.67M220 -125.33L388 -41.33" opacity="0.4"/>
+    </g>
+    <path d="M0 0L264 -88L432 -4L168 84Z" fill="url(#plane)" stroke-width="1.5"/>
+    <path d="M42 21L306 -67M84 42L348 -46M126 63L390 -25M44 -14.67L212 69.33M88 -29.33L256 54.67M132 -44L300 40M176 -58.67L344 25.33M220 -73.33L388 10.67" opacity="0.32"/>
+    <path d="M0 -52L84 -10V42M168 136L256 106.67V54.67L388 10.67M432 -56L388 -41.33V10.67L432 -4" stroke-width="1.5" opacity="0.85"/>
+    <g fill="#F8FAFC" stroke-width="1.6">
+      <circle cy="-52" r="3.5"/>
+      <circle cx="84" cy="-10" r="3.5"/>
+      <circle r="4"/>
+      <circle cx="168" cy="84" r="4"/>
+      <circle cx="168" cy="136" r="3.5"/>
+      <circle cx="256" cy="106.67" r="3.5"/>
+      <circle cx="256" cy="54.67" r="3.5"/>
+      <circle cx="388" cy="10.67" r="3.5"/>
+      <circle cx="388" cy="-41.33" r="3.5"/>
+      <circle cx="432" cy="-56" r="3.5"/>
+      <circle cx="432" cy="-4" r="4"/>
+    </g>
+    <g fill="#0284C7" stroke="none">
+      <circle cy="26" r="2.3"/>
+      <circle cx="168" cy="32" r="2.3"/>
+      <circle cx="264" cy="-140" r="2.3"/>
+      <circle cx="432" cy="48" r="2.3"/>
+    </g>
+  </g>
+
+  <!-- The residual (34,102) is perpendicular to the projection (264,-88). -->
+  <g transform="translate(898 218)" fill="none">
+    <path d="M0 0L230 -190L264 -88Z" fill="url(#projection)"/>
+    <path d="M230 -190L281 -37" stroke="#B45309" stroke-width="1.6" stroke-dasharray="5 5"/>
+    <path d="M259 -103L244 -98L249 -83" stroke="#C15A09" stroke-width="1.7"/>
+    <path d="M0 0L264 -88" stroke="#0284C7" stroke-width="3"/>
+    <path d="M0 0L230 -190" stroke="#B45309" stroke-width="12" opacity="0.1"/>
+    <path d="M0 0L219 -181" stroke="url(#vector)" stroke-width="4"/>
+    <path d="M230 -190L217 -166L216 -178L204 -181Z" fill="#C15A09"/>
+    <path d="M55.5 -45.9A72 72 0 0 1 68.3 -22.8M66.3 -54.8A86 86 0 0 1 81.6 -27.2" stroke="#C15A09" stroke-width="1.5"/>
+    <g stroke="#0284C7">
+      <circle cx="264" cy="-88" r="12" opacity="0.6"/>
+      <circle cx="264" cy="-88" r="5" fill="#F8FAFC" stroke-width="2.5"/>
+    </g>
+    <circle r="16" stroke="#B45309" stroke-width="1.5" opacity="0.6"/>
+    <circle r="8" fill="#F8FAFC" stroke="#B45309" stroke-width="3"/>
+    <circle r="3" fill="#C15A09"/>
+  </g>
+</svg>
