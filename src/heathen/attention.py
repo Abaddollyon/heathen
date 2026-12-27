@@ -71,22 +71,38 @@ def _ordered_backends(
     return [*candidates, "eager"]
 
 
+def _package_distributions(package_name: str) -> set[str]:
+    """Return normalized distribution names owning ``package_name`` without importing it."""
+    import importlib.metadata
+
+    try:
+        from transformers.utils import import_utils
+
+        mapping = getattr(import_utils, "PACKAGE_DISTRIBUTION_MAPPING", None)
+    except Exception:
+        mapping = None
+
+    if mapping is None:
+        try:
+            mapping = importlib.metadata.packages_distributions()
+        except Exception:
+            mapping = {}
+
+    return {str(dist).replace("_", "-") for dist in mapping.get(package_name, ())}
+
+
 def detect_available_attention_backends(
     *, sm_capability: tuple[int, int] | None = None
 ) -> list[str]:
     """Probe the Transformers registry and package specs, never importing Flash."""
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-    from transformers.utils.import_utils import PACKAGE_DISTRIBUTION_MAPPING
 
     sm = sm_capability or detect_gpu_sm_capability()
     available = set(ALL_ATTENTION_FUNCTIONS)
     if sm is not None and sm >= (8, 0) and not _has_package("kernels"):
         # FA4 also ships as flash_attn.cute. A dotted find_spec would import
         # flash_attn, and FA2 can ship the same subdirectory without FA4.
-        distributions = {
-            dist.replace("_", "-")
-            for dist in PACKAGE_DISTRIBUTION_MAPPING.get("flash_attn", [])
-        }
+        distributions = _package_distributions("flash_attn")
         if "flash-attn-4" in distributions and "flash-attn" not in distributions:
             available.discard("flash_attention_2")
         for name, (minimum, packages) in _FLASH_BACKENDS.items():

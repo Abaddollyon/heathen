@@ -220,6 +220,23 @@ class AttentionTests(unittest.TestCase):
                 [_FLASH[0], *_DEFAULTS],
             )
 
+    def test_missing_package_distribution_mapping_falls_back_to_metadata(self) -> None:
+        with (
+            patch("transformers.utils.import_utils.PACKAGE_DISTRIBUTION_MAPPING", None),
+            patch(
+                "importlib.metadata.packages_distributions",
+                return_value={"flash_attn": ["flash_attn_4"]},
+            ),
+            patch(
+                "importlib.util.find_spec",
+                side_effect=lambda name: name if name == "flash_attn" else None,
+            ),
+        ):
+            self.assertEqual(
+                detect_available_attention_backends(sm_capability=(10, 0)),
+                [_FLASH[0], *_DEFAULTS],
+            )
+
 
 _TINY: dict[str, Any] = {
     "vocab_size": 32,
