@@ -139,6 +139,36 @@ def _live_fixture() -> Mock:
     return session
 
 
+# A minimal DOM that runs the embedded script under Node and records its listeners.
+_MINI_DOM = r"""
+const assert = require("node:assert/strict");
+const elements = new Map(), events = {};
+function element(tag) {
+  const hidden = new Set();
+  return {
+    tag, children: [], style: {}, dataset: {}, on: {},
+    set textContent(text) { this.text = text; this.children = []; },
+    get textContent() { return this.text; },
+    appendChild(child) { this.children.push(child); },
+    classList: { toggle(k, on) { on ? hidden.add(k) : hidden.delete(k); },
+      contains(k) { return hidden.has(k); }, add() {}, remove() {} },
+    setAttribute() {}, addEventListener(name, fn) { this.on[name] = fn; }, focus() {},
+  };
+}
+const get = id => {
+  if (!elements.has(id)) elements.set(id, element(id));
+  return elements.get(id);
+};
+const buttons = ["merge", "adapter", "cvector"].map(strategy => ({...element("button"), dataset:{strategy}}));
+global.document = {
+  querySelector() { return null; }, getElementById: get,
+  querySelectorAll(q) { return q === ".export-btn" ? buttons : []; },
+  createElement: element, createElementNS(ns, tag) { return element(tag); },
+};
+global.EventSource = class { addEventListener(name, fn) { events[name] = fn; } };
+"""
+
+
 class StudioSecurityUnitTests(unittest.TestCase):
     def test_loopback_host_detection_and_refusal(self) -> None:
         self.assertTrue(is_loopback_host("127.0.0.1"))
@@ -899,31 +929,6 @@ class StudioServerIntegrationTests(unittest.TestCase):
         self.assertEqual(len(script), 1)
         # Drive the actual EventSource handlers against a minimal DOM.
         harness = r"""
-const assert = require("node:assert/strict");
-const elements = new Map(), events = {};
-function element(tag) {
-  const hidden = new Set();
-  return {
-    tag, children: [], style: {}, dataset: {},
-    set textContent(text) { this.text = text; this.children = []; },
-    get textContent() { return this.text; },
-    appendChild(child) { this.children.push(child); },
-    classList: { toggle(k, on) { on ? hidden.add(k) : hidden.delete(k); },
-      contains(k) { return hidden.has(k); }, add() {}, remove() {} },
-    setAttribute() {}, addEventListener() {}, dispatchEvent() {},
-  };
-}
-const get = id => {
-  if (!elements.has(id)) elements.set(id, element(id));
-  return elements.get(id);
-};
-const buttons = ["merge", "adapter", "cvector"].map(strategy => ({...element("button"), dataset:{strategy}}));
-global.document = {
-  querySelector() { return null; }, getElementById: get,
-  querySelectorAll(q) { return q === ".export-btn" ? buttons : []; },
-  createElement: element, createElementNS(ns, tag) { return element(tag); },
-};
-global.EventSource = class { addEventListener(name, fn) { events[name] = fn; } };
 const initial = { status:"idle", event_id:0, job_id:null, kl_budget:.25, progress:{} };
 global.fetch = async () => ({ ok:true, json:async () => initial });
 setImmediate(() => {
@@ -942,6 +947,13 @@ setImmediate(() => {
   send("complete", {job_id:"old",event_id:8,selected_trial_number:1});
   send("selection", {job_id:"new",event_id:6,selected_trial_number:1});
   assert.match(get("verdict-text").textContent, /#2.*zero/);
+  // A measured result shows its lowest retention. The tile stays empty otherwise.
+  assert.equal(get("kpi-quant").textContent, "—");
+  send("selection", {job_id:"new", event_id:8, selected_trial_number:2, selected_trial:{
+    ...current.trials[1], verdict:{summary:"zero", quant_survival:{
+      nf4_cosine_retention:.91, fp8_cosine_retention:.98, passed:true, verdict:"PASS"}}}});
+  assert.equal(get("kpi-quant").textContent, "91%");
+  assert.equal(get("verdict-quant").textContent, "PASS");
   send("snapshot", {...current, event_id:9, job_id:"later", demo_mode:false,
     trials:[], status:"cancelled", selected_trial_number:null});
   assert.equal(get("pareto-list").children.length, 0);
@@ -950,8 +962,80 @@ setImmediate(() => {
 });
 """
         subprocess.run(
-            ["node", "-"], input=harness + script[0], text=True, check=True, timeout=5
+            ["node", "-"],
+            input=_MINI_DOM + harness + script[0],
+            text=True,
+            check=True,
+            timeout=5,
         )
+
+    @unittest.skipUnless(
+        shutil.which("node"), "Node required to execute the embedded UI"
+    )
+    def test_folder_drop_reads_batches_and_counts_only_sibling_shards(self) -> None:
+        html = studio_ui.render_studio_html("test")
+        script = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)[0]
+        harness = r"""
+const posts = [];
+const initial = { status:"idle", event_id:0, job_id:null, kl_budget:.25, progress:{} };
+global.fetch = async (path, init) => {
+  if (init.body) posts.push([path, JSON.parse(init.body)]);
+  return { ok:true, json:async () => init.body ? {model:"my-moe", source_type:"uploaded_metadata"} : initial };
+};
+const file = (name, size, text) => ({ name, isDirectory:false,
+  file(done) { done({ name, size, text:async () => text }); } });
+// Chrome returns directory entries in batches, so hand out one entry at a time.
+const dir = (name, children) => ({ name, isDirectory:true, createReader() {
+  const left = [...children];
+  return { readEntries(done) { done(left.splice(0, 1)); } };
+} });
+const root = dir("models", [dir("my-moe", [
+  file("a.safetensors", 3), file("config.json", 1, '{"model_type":"qwen3_moe"}'),
+  file("b.safetensors", 2), file("README.md", 7),
+  dir("original", [file("copy.safetensors", 99), file("config.json", 1, "{}")]),
+])]);
+setImmediate(async () => {
+  get("drop-zone").on.drop({ preventDefault() {}, dataTransfer:{
+    items:[{ kind:"file", webkitGetAsEntry:() => root }], files:[], getData:() => "" } });
+  await new Promise(done => setTimeout(done, 20));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "/api/inspect");
+  assert.deepEqual(posts[0][1], { model:"my-moe", quantization:"auto",
+    config_json:{model_type:"qwen3_moe"}, shard_sizes:[3,2] });
+  // A dropped folder has no real path, so a live run must not start with its name.
+  get("demo-mode-toggle").checked = false;
+  await get("run-btn").on.click();
+  assert.equal(posts.length, 1);
+  assert.match(get("run-error").textContent, /full path/);
+});
+"""
+        subprocess.run(
+            ["node", "-"],
+            input=_MINI_DOM + harness + script,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+    def test_page_keeps_strict_csp_and_text_only_rendering(self) -> None:
+        html = studio_ui.render_studio_html("test", version='"><u>x', nonce="n")
+        self.assertEqual(re.findall(r"<script[^>]*>", html), ['<script nonce="n">'])
+        self.assertNotIn("<u>x", html)
+        self.assertIsNone(re.search(r"<[^>]+\son[a-z]+\s*=", html))
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(sink, html)
+        # The SVG namespace is an identifier. No other absolute URL may be loaded.
+        self.assertIsNone(
+            re.search(
+                r"(?:src|href)=[\"\']https?:|url\(|@import",
+                html.replace("url(#dz-grad)", ""),
+            )
+        )
+        self.assertIn(':root[data-theme="light"]', html)
+        self.assertIn("prefers-reduced-motion: reduce", html)
+        # Every element the script looks up by a literal ID exists exactly once.
+        for used in set(re.findall(r'\$\("([a-z0-9-]+)"\)', html)):
+            self.assertEqual(html.count(f'id="{used}"'), 1, used)
 
     def test_index_html_csrf_meta_and_zero_external_cdn(self) -> None:
         status, headers, body = _http_request(f"{self.base_url}/")

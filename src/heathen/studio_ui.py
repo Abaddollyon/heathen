@@ -3,7 +3,7 @@
 
 """Zero-dependency local drag-and-drop Web Studio for Heathen (`heathen studio`).
 
-Serves a self-contained obsidian/amber/cyan single-page dark-mode app over
+Serves a self-contained single-page app with dark and light themes over
 Python's standard-library ``ThreadingHTTPServer`` with strict loopback binding,
 256-bit CSRF token validation, Origin/Host checks, instant zero-RAM checkpoint
 inspection, SSE trial streaming, interactive Pareto selection, side-by-side
@@ -2308,1090 +2308,1858 @@ class StudioState:
             worker.join(timeout=2.0)
 
 
-def render_studio_html(
-    csrf_token: str, *, version: str | None = None, nonce: str | None = None
-) -> str:
-    """Render the complete zero-dependency single-file Heathen Studio dark-mode SPA."""
-    ver = version or __version__
-    safe_token = html.escape(csrf_token, quote=True)
-    script_nonce = html.escape(nonce or secrets.token_urlsafe(24), quote=True)
-    safe_ver = html.escape(ver, quote=True)
+# The page is one file with no build step. These parts are plain strings, not
+# f-strings, so CSS and JavaScript braces need no escaping. Only the values that
+# render_studio_html() escapes are ever interpolated.
+_STUDIO_CSS = r"""
+/* 1. Primitive tokens: raw values taken from docs/assets/banner-{dark,light}.svg. */
+:root {
+  --p-obsidian-950: #0B0F17; --p-obsidian-900: #111827; --p-obsidian-850: #161F30; --p-obsidian-800: #1D283C;
+  --p-ivory-50: #F8FAFC; --p-ivory-100: #F1F5F9; --p-ivory-200: #E6ECF3; --p-white: #FFFFFF;
+  --p-slate-900: #0F172A; --p-slate-600: #475569; --p-slate-500: #64748B; --p-slate-450: #7C8BA1; --p-slate-400: #94A3B8;
+  --p-ember-300: #FFD477; --p-ember-400: #FBB53C; --p-ember-500: #F59E0B; --p-ember-700: #B45309; --p-ember-800: #92400E;
+  --p-cyan-400: #38BDF8; --p-cyan-600: #0284C7; --p-cyan-700: #0369A1;
+  --p-green-400: #4ADE80; --p-green-800: #166534; --p-red-400: #F87171; --p-red-700: #B91C1C;
+  --p-space-1: 4px; --p-space-2: 8px; --p-space-3: 12px; --p-space-4: 16px; --p-space-5: 20px;
+  --p-space-6: 24px; --p-space-8: 32px; --p-space-10: 40px; --p-space-16: 64px;
+  --p-radius-sm: 6px; --p-radius-md: 8px; --p-radius-lg: 12px; --p-radius-full: 999px;
+}
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="heathen-token" content="{safe_token}" />
-<title>Heathen Studio · Local Model Surgery</title>
-<style>
-  :root {{
-    --bg: #0B0F17;
-    --bg-glow: #0D2B3D;
-    --surface: #121A26;
-    --surface-2: #0F172A;
-    --surface-3: #182334;
-    --border: #223047;
-    --border-hi: #33455B;
-    --text: #F1F5F9;
-    --text-soft: #CBD5E1;
-    --muted: #8FA3BF;
-    --gold: #F59E0B;
-    --gold-hi: #FFD477;
-    --cyan: #38BDF8;
-    --cyan-soft: #BAE6FD;
-    --green: #22C55E;
-    --red: #EF4444;
-    --radius: 14px;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-    --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }}
-  * {{ box-sizing: border-box; }}
-  html, body {{ margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; }}
-  body {{
-    background-image:
-      radial-gradient(ellipse 680px 340px at 88% 0%, rgba(13, 43, 61, 0.72), transparent 72%),
-      radial-gradient(ellipse 520px 260px at 12% 0%, rgba(245, 158, 11, 0.08), transparent 68%);
-    min-height: 100vh;
-  }}
-  .shell {{ max-width: 1220px; margin: 0 auto; padding: 20px 20px 64px; }}
+/* 2. Semantic tokens: purpose. Only this layer changes between themes. */
+:root {
+  color-scheme: dark;
+  --bg: var(--p-obsidian-950); --surface: var(--p-obsidian-900); --surface-hi: var(--p-obsidian-850); --surface-hover: var(--p-obsidian-800);
+  --ink: var(--p-ivory-100); --ink-soft: var(--p-slate-400);
+  --line: rgba(148, 163, 184, 0.16); --line-hi: rgba(148, 163, 184, 0.3); --line-control: var(--p-slate-500);
+  --accent: var(--p-ember-500); --accent-hi: var(--p-ember-400); --accent-ink: var(--p-ember-500); --on-accent: var(--p-obsidian-950);
+  --accent-wash: rgba(245, 158, 11, 0.1); --accent-line: rgba(245, 158, 11, 0.42);
+  --info: var(--p-cyan-400); --info-ink: var(--p-cyan-400); --info-wash: rgba(56, 189, 248, 0.1); --info-line: rgba(56, 189, 248, 0.36);
+  --good: var(--p-green-400); --good-wash: rgba(74, 222, 128, 0.09); --good-line: rgba(74, 222, 128, 0.32);
+  --bad: var(--p-red-400); --bad-wash: rgba(248, 113, 113, 0.1); --bad-line: rgba(248, 113, 113, 0.36);
+  --grid-dot: rgba(71, 118, 145, 0.42);
+  --chrome: rgba(11, 15, 23, 0.95);
+  --lift: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: var(--p-ivory-50); --surface: var(--p-white); --surface-hi: var(--p-ivory-100); --surface-hover: var(--p-ivory-200);
+  --ink: var(--p-slate-900); --ink-soft: var(--p-slate-600);
+  --line: rgba(15, 23, 42, 0.12); --line-hi: rgba(15, 23, 42, 0.24); --line-control: var(--p-slate-450);
+  --accent: var(--p-ember-700); --accent-hi: var(--p-ember-800); --accent-ink: var(--p-ember-800); --on-accent: var(--p-white);
+  --accent-wash: rgba(180, 83, 9, 0.08); --accent-line: rgba(180, 83, 9, 0.42);
+  --info: var(--p-cyan-600); --info-ink: var(--p-cyan-700); --info-wash: rgba(2, 132, 199, 0.08); --info-line: rgba(2, 132, 199, 0.36);
+  --good: var(--p-green-800); --good-wash: rgba(22, 101, 52, 0.08); --good-line: rgba(22, 101, 52, 0.32);
+  --bad: var(--p-red-700); --bad-wash: rgba(185, 28, 28, 0.07); --bad-line: rgba(185, 28, 28, 0.34);
+  --grid-dot: rgba(138, 173, 195, 0.5);
+  --chrome: rgba(248, 250, 252, 0.95);
+  --lift: 0 12px 28px rgba(15, 23, 42, 0.14);
+}
 
-  /* Header */
-  .topbar {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 14px; padding: 14px 18px; margin-bottom: 22px;
-    background: rgba(18, 26, 38, 0.92); border: 1px solid var(--border); border-radius: var(--radius);
-    backdrop-filter: blur(8px);
-  }}
-  .brand {{ display: flex; align-items: center; gap: 12px; }}
-  .brand-title {{ display: flex; flex-direction: column; }}
-  .brand-name {{ font-weight: 800; font-size: 1.12rem; letter-spacing: 0.09em; color: var(--text); }}
-  .brand-name .a-gold {{ color: var(--gold); }}
-  .brand-sub {{ font-family: var(--mono); font-size: 0.72rem; color: var(--muted); letter-spacing: 0.06em; }}
-  .topbar-right {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }}
-  .hw-pill {{
-    display: inline-flex; align-items: center; gap: 8px;
-    padding: 6px 12px; border-radius: 999px; font-family: var(--mono); font-size: 0.78rem;
-    background: var(--surface-2); border: 1px solid var(--border-hi); color: var(--cyan-soft);
-  }}
-  .dot {{ width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }}
-  .dot.running {{ background: var(--gold); box-shadow: 0 0 10px rgba(245, 158, 11, 0.9); animation: pulse 1.2s infinite; }}
-  .dot.failed {{ background: var(--red); box-shadow: 0 0 8px rgba(239, 68, 68, 0.8); }}
-  @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.35; }} }}
+/* 3. Component tokens. */
+:root {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --card-bg: var(--surface); --card-line: var(--line); --card-radius: var(--p-radius-lg);
+  --control-h: 40px; --control-radius: var(--p-radius-md); --control-bg: var(--surface); --control-line: var(--line-control);
+  --button-bg: var(--surface-hi); --button-line: var(--line-hi);
+  --button-primary-bg: var(--accent); --button-primary-ink: var(--on-accent);
+  --focus-ring: var(--info);
+  --ease: 160ms cubic-bezier(0.2, 0, 0, 1);
+  --chrome-h: 104px;
+}
 
-  .demo-toggle {{
-    display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;
-    padding: 6px 12px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
-    background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.4); color: var(--gold-hi);
-  }}
-  .demo-toggle input {{ accent-color: var(--gold); width: 15px; height: 15px; cursor: pointer; }}
+* { box-sizing: border-box; }
+html { background: var(--bg); scroll-behavior: smooth; scroll-padding-top: calc(var(--chrome-h) + 24px); -webkit-text-size-adjust: 100%; }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink); font: 400 15px/1.55 var(--font-sans); -webkit-font-smoothing: antialiased; }
+h1, h2, h3, p, pre, ol, ul, dl, dd { margin: 0; padding: 0; }
+ol, ul { list-style: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button, summary, select, label.switch, .recipe-card { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.wrap { width: 100%; max-width: 1128px; margin: 0 auto; padding: 0 var(--p-space-6); }
+.icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.skip { position: absolute; left: var(--p-space-4); top: -60px; z-index: 30; padding: 8px 14px; border-radius: var(--p-radius-md); background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.skip:focus { top: var(--p-space-2); }
 
-  /* Step cards */
-  .step-card {{
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 20px 22px; margin-bottom: 18px;
-  }}
-  .step-head {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }}
-  .step-title-wrap {{ display: flex; align-items: center; gap: 10px; }}
-  .step-num {{
-    display: inline-flex; align-items: center; justify-content: center;
-    width: 26px; height: 26px; border-radius: 8px; font-family: var(--mono); font-weight: 700; font-size: 0.82rem;
-    background: rgba(56, 189, 248, 0.14); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35);
-  }}
-  h2 {{ margin: 0; font-size: 1.08rem; font-weight: 700; letter-spacing: -0.01em; }}
-  .step-hint {{ color: var(--muted); font-size: 0.84rem; }}
+/* Header and stepper */
+.chrome { position: sticky; top: 0; z-index: 20; background: var(--chrome); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-bottom: 1px solid var(--line); }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: var(--p-space-4); height: 60px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand-mark { width: 30px; height: 30px; flex: none; }
+.brand-word { height: 13px; width: auto; flex: none; fill: var(--ink); }
+.brand-word .a { fill: var(--accent); }
+.brand-studio { font-size: 15px; font-weight: 500; color: var(--ink-soft); }
+.version { padding: 1px 7px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-full); font: 500 12px/18px var(--font-mono); color: var(--ink-soft); }
+.topbar-right { display: flex; align-items: center; gap: var(--p-space-2); min-width: 0; }
+.hw { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 0 12px; height: 32px; border: 1px solid var(--line); border-radius: var(--p-radius-full); font: 500 12.5px/1 var(--font-mono); color: var(--ink-soft); }
+#hw-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; }
+.dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--good); }
+.dot.running { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.dot.failed, .dot.offline { background: var(--bad); }
+@keyframes pulse { 50% { opacity: 0.3; } }
 
-  /* Dropzone */
-  .drop-zone {{
-    border: 1.5px dashed var(--border-hi); border-radius: 12px; padding: 24px 18px;
-    background: linear-gradient(135deg, rgba(15, 23, 42, 0.9), rgba(13, 43, 61, 0.32));
-    text-align: center; transition: border-color 0.15s, background 0.15s, transform 0.15s;
-    cursor: pointer; margin-bottom: 14px;
-  }}
-  .drop-zone.dragover {{
-    border-color: var(--gold); background: rgba(245, 158, 11, 0.1); transform: scale(1.005);
-  }}
-  .drop-title {{ font-weight: 700; font-size: 0.98rem; color: var(--text); margin-bottom: 4px; }}
-  .drop-sub {{ color: var(--muted); font-size: 0.84rem; }}
-  .drop-sub code {{ color: var(--cyan-soft); font-family: var(--mono); font-size: 0.8rem; }}
+.switch { position: relative; display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px 0 8px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-full); font-size: 13px; font-weight: 500; color: var(--ink-soft); white-space: nowrap; transition: background var(--ease), border-color var(--ease), color var(--ease); }
+.switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
+.track { width: 28px; height: 16px; border-radius: 8px; background: var(--line-control); transition: background var(--ease); }
+.track::after { content: ""; display: block; width: 12px; height: 12px; margin: 2px; border-radius: 50%; background: var(--p-white); transition: transform var(--ease); }
+.switch:has(input:checked) { background: var(--accent-wash); border-color: var(--accent-line); color: var(--accent-ink); }
+.switch input:checked + .track { background: var(--accent); }
+.switch input:checked + .track::after { transform: translateX(12px); }
+.switch:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.switch:has(input:disabled) { opacity: 0.6; cursor: not-allowed; }
+.icon-btn { display: inline-grid; place-items: center; width: 32px; height: 32px; flex: none; padding: 0; border: 1px solid var(--line); border-radius: var(--p-radius-full); background: transparent; color: var(--ink-soft); transition: color var(--ease), background var(--ease); }
+.icon-btn:hover { color: var(--ink); background: var(--surface-hover); }
+.icon-btn .moon, :root[data-theme="light"] .icon-btn .sun { display: none; }
+:root[data-theme="light"] .icon-btn .moon { display: block; }
 
-  .input-row {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; }}
-  .text-input, .select-input {{
-    background: var(--surface-2); border: 1px solid var(--border-hi); border-radius: 10px;
-    color: var(--text); padding: 10px 13px; font-size: 0.92rem; font-family: var(--mono);
-    outline: none; transition: border-color 0.15s;
-  }}
-  .text-input:focus, .select-input:focus {{ border-color: var(--cyan); }}
-  .text-input.grow {{ flex: 1 1 320px; }}
+.steps-row { display: flex; align-items: center; justify-content: space-between; gap: var(--p-space-4); min-height: 43px; }
+.steps { display: flex; align-items: center; }
+.steps li { display: flex; align-items: center; }
+.steps li + li::before { content: ""; width: 28px; height: 1px; margin: 0 6px; background: var(--line-hi); }
+.steps a { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 8px; border-radius: var(--p-radius-md); font-size: 13.5px; font-weight: 500; color: var(--ink-soft); text-decoration: none; transition: color var(--ease); }
+.steps a:hover { color: var(--ink); }
+.step-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--line-control); border-radius: 50%; font: 600 11.5px/1 var(--font-mono); }
+.step-n .icon { display: none; width: 12px; height: 12px; stroke-width: 2.4; }
+.steps a[data-state="current"] { color: var(--ink); }
+.steps a[data-state="current"] .step-n { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.steps a[data-state="done"] .step-n { border-color: var(--good-line); background: var(--good-wash); color: var(--good); }
+.steps a[data-state="done"] .step-n .icon { display: block; }
+.steps a[data-state="done"] .step-n b { display: none; }
+.step-n b { font-weight: inherit; }
+.demo-flag { display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: var(--p-radius-sm); background: var(--accent); color: var(--on-accent); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 
-  .btn {{
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    border-radius: 10px; padding: 10px 16px; font-size: 0.88rem; font-weight: 650;
-    cursor: pointer; border: 1px solid var(--border-hi); background: var(--surface-3); color: var(--text);
-    transition: transform 0.1s, border-color 0.15s, background 0.15s, opacity 0.15s;
-  }}
-  .btn:hover:not(:disabled) {{ border-color: var(--cyan); background: #1e2d44; }}
-  .btn:active:not(:disabled) {{ transform: translateY(1px); }}
-  .btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
-  .btn-primary {{
-    background: linear-gradient(135deg, #F59E0B, #D97706); border-color: #F59E0B;
-    color: #0B0F17; font-weight: 800;
-  }}
-  .btn-primary:hover:not(:disabled) {{ background: linear-gradient(135deg, #FBBF24, #F59E0B); border-color: #FFD477; color: #0B0F17; }}
-  .btn-danger {{ background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: #FCA5A5; }}
-  .btn-cyan {{ background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.45); color: var(--cyan-soft); }}
+/* Sections */
+main.wrap { padding-top: var(--p-space-10); padding-bottom: 96px; }
+section + section { margin-top: var(--p-space-16); }
+.sec-head { margin-bottom: var(--p-space-5); }
+.sec-head h1 { font-size: clamp(28px, 4.2vw, 38px); line-height: 1.12; letter-spacing: -0.028em; font-weight: 650; text-wrap: balance; }
+.sec-head h2 { font-size: 22px; line-height: 1.25; letter-spacing: -0.018em; font-weight: 650; }
+.sec-head p { max-width: 62ch; margin-top: 6px; color: var(--ink-soft); text-wrap: pretty; }
+.sec-head h1 + p { margin-top: 10px; font-size: 16px; }
+.card { background: var(--card-bg); border: 1px solid var(--card-line); border-radius: var(--card-radius); }
+.label { font-size: 13px; font-weight: 500; color: var(--ink-soft); }
+.hint { font-size: 13px; color: var(--ink-soft); }
 
-  .chips {{ display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; align-items: center; }}
-  .chip-label {{ color: var(--muted); font-size: 0.78rem; margin-right: 4px; }}
-  .chip {{
-    font-family: var(--mono); font-size: 0.76rem; padding: 4px 10px; border-radius: 999px;
-    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-soft); cursor: pointer;
-  }}
-  .chip:hover {{ border-color: var(--cyan); color: var(--cyan-soft); }}
+/* Buttons, inputs, badges */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--control-h); padding: 0 16px; border: 1px solid var(--button-line); border-radius: var(--control-radius); background: var(--button-bg); font-size: 14px; font-weight: 550; white-space: nowrap; transition: background var(--ease), border-color var(--ease), color var(--ease); }
+.btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--line-control); }
+.btn:active:not(:disabled) { background: var(--surface); }
+.btn:disabled { color: var(--ink-soft); background: transparent; border-style: dashed; }
+.btn-primary { min-height: 44px; padding: 0 22px; background: var(--button-primary-bg); border-color: transparent; color: var(--button-primary-ink); font-size: 15px; font-weight: 650; }
+.btn-primary:hover:not(:disabled), .btn-primary:active:not(:disabled) { background: var(--accent-hi); border-color: transparent; }
+.btn-danger { color: var(--bad); border-color: var(--bad-line); background: var(--bad-wash); }
+.btn-danger:hover:not(:disabled) { border-color: var(--bad); background: var(--bad-wash); }
+.btn-sm { min-height: 32px; padding: 0 10px; font-size: 13px; }
+.field { width: 100%; min-height: var(--control-h); padding: 8px 12px; border: 1px solid var(--control-line); border-radius: var(--control-radius); background: var(--control-bg); font-size: 14px; transition: border-color var(--ease); }
+.field::placeholder { color: var(--ink-soft); opacity: 1; }
+.field:hover { border-color: var(--ink-soft); }
+.field:focus-visible { outline-offset: 0; border-color: var(--focus-ring); }
+textarea.field { display: block; min-height: 84px; resize: vertical; line-height: 1.5; }
+.pill { display: inline-flex; align-items: center; padding: 1px 8px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-full); font: 500 12px/20px var(--font-mono); color: var(--ink-soft); white-space: nowrap; }
+.pill-gold { color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-wash); }
+.pill-cyan { color: var(--info-ink); border-color: var(--info-line); background: var(--info-wash); }
+.pill-green { color: var(--good); border-color: var(--good-line); background: var(--good-wash); }
+.pill-red { color: var(--bad); border-color: var(--bad-line); background: var(--bad-wash); }
+.chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--p-space-2); }
+.chip { min-height: 32px; padding: 0 12px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-full); background: transparent; font-size: 13px; color: var(--ink-soft); transition: color var(--ease), border-color var(--ease), background var(--ease); }
+.chip:hover { color: var(--ink); border-color: var(--line-control); background: var(--surface-hover); }
+.chip.mono { font-family: var(--font-mono); font-size: 12.5px; }
+.error-banner { display: none; margin-top: var(--p-space-3); padding: 10px 14px; border: 1px solid var(--bad-line); border-radius: var(--p-radius-md); background: var(--bad-wash); color: var(--bad); font-size: 14px; overflow-wrap: anywhere; }
+.error-banner.visible { display: block; }
 
-  /* Model card */
-  .model-card {{
-    margin-top: 14px; padding: 14px 16px; border-radius: 12px;
-    background: var(--surface-2); border: 1px solid var(--border-hi); border-left: 3px solid var(--cyan);
-    display: none;
-  }}
-  .model-card.visible {{ display: block; }}
-  .model-grid {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-top: 10px;
-  }}
-  .kv {{ background: rgba(18, 26, 38, 0.85); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }}
-  .kv-k {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }}
-  .kv-v {{ font-family: var(--mono); font-size: 0.94rem; font-weight: 700; color: var(--text); margin-top: 2px; }}
+/* Step 1 */
+.drop-zone { position: relative; display: grid; justify-items: center; gap: 6px; padding: var(--p-space-8) var(--p-space-6) var(--p-space-10); border-radius: var(--card-radius); background: radial-gradient(circle at 1px 1px, var(--grid-dot) 1px, transparent 1.4px) 0 0 / 22px 22px, var(--surface); text-align: center; cursor: pointer; }
+.drop-zone::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: radial-gradient(ellipse 58% 72% at 50% 50%, var(--surface) 42%, transparent 100%); }
+.drop-zone > * { position: relative; }
+.drop-zone > .dz-line { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.dz-line rect { x: 0.75px; y: 0.75px; width: calc(100% - 1.5px); height: calc(100% - 1.5px); rx: 12px; fill: none; stroke: var(--line-control); stroke-width: 1.2; stroke-dasharray: 5 6; transition: stroke var(--ease); }
+.drop-zone:hover .dz-line rect { stroke: var(--ink-soft); }
+.drop-zone.dragover .dz-line rect { stroke: url(#dz-grad); stroke-width: 2; animation: march 0.7s linear infinite; }
+@keyframes march { to { stroke-dashoffset: -22; } }
+.dz-art { width: 148px; height: 106px; margin-bottom: 6px; overflow: visible; }
+.dz-art .plane { fill: var(--info-wash); stroke: var(--info); stroke-width: 1.3; stroke-linejoin: round; transition: transform 260ms cubic-bezier(0.2, 0, 0, 1); }
+.dz-art .plane.back { fill: none; opacity: 0.45; }
+.dz-art .vec { stroke: var(--accent); stroke-width: 2.6; stroke-linecap: round; fill: none; }
+.dz-art .tip { fill: var(--accent); }
+.dz-art .node { fill: var(--surface); stroke: var(--accent); stroke-width: 2.2; }
+.drop-zone.dragover .p-top { transform: translateY(-9px); }
+.drop-zone.dragover .p-bot { transform: translateY(9px); }
+.drop-title { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+.drop-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--p-space-2); margin-top: var(--p-space-3); }
+.model-form { margin-top: var(--p-space-5); }
+.input-row { display: flex; gap: var(--p-space-2); margin: 6px 0 var(--p-space-3); }
+.input-row .field { flex: 1 1 auto; min-width: 0; }
 
-  .pill {{
-    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.73rem; font-weight: 700;
-    font-family: var(--mono);
-  }}
-  .pill-gold {{ background: rgba(245, 158, 11, 0.16); color: var(--gold-hi); border: 1px solid rgba(245, 158, 11, 0.35); }}
-  .pill-cyan {{ background: rgba(56, 189, 248, 0.15); color: var(--cyan-soft); border: 1px solid rgba(56, 189, 248, 0.35); }}
-  .pill-green {{ background: rgba(34, 197, 94, 0.16); color: #86EFAC; border: 1px solid rgba(34, 197, 94, 0.35); }}
-  .pill-red {{ background: rgba(239, 68, 68, 0.16); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.35); }}
+.telemetry { margin-top: var(--p-space-5); }
+.tele-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--p-space-2); padding: 14px var(--p-space-5); border-bottom: 1px solid var(--line); }
+.tele-head strong { font: 600 14px/1.4 var(--font-mono); margin-right: 4px; overflow-wrap: anywhere; }
+.tele-src { margin-left: auto; font-size: 13px; color: var(--ink-soft); }
+.tele-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.tele-grid > div { padding: 14px var(--p-space-5); }
+.tele-grid > div + div { border-left: 1px solid var(--line); }
+.tele-grid dt { font-size: 13px; color: var(--ink-soft); }
+.tele-grid dd { margin-top: 2px; font: 600 16px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tele-note { padding: 10px var(--p-space-5); border-top: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); }
+.tele-note:empty { display: none; }
 
-  /* Recipe grid */
-  .recipe-grid {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 16px;
-  }}
-  .recipe-card {{
-    text-align: left; padding: 14px 15px; border-radius: 12px; cursor: pointer;
-    background: var(--surface-2); border: 1.5px solid var(--border); color: var(--text);
-    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
-  }}
-  .recipe-card:hover {{ border-color: var(--cyan); }}
-  .recipe-card.selected {{
-    border-color: var(--gold); background: linear-gradient(160deg, rgba(245, 158, 11, 0.12), rgba(15, 23, 42, 0.96));
-    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.3);
-  }}
-  .recipe-top {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }}
-  .recipe-name {{ font-weight: 700; font-size: 0.92rem; }}
-  .recipe-desc {{ margin: 0; color: var(--muted); font-size: 0.82rem; line-height: 1.42; }}
+/* Step 2 */
+.recipe-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--p-space-3); min-width: 0; margin: 0; padding: 0; border: 0; }
+.recipe-card { position: relative; display: flex; flex-direction: column; gap: 6px; padding: var(--p-space-4); border: 1px solid var(--card-line); border-radius: var(--card-radius); background: var(--card-bg); transition: background var(--ease), border-color var(--ease), box-shadow var(--ease); }
+.recipe-card:hover { border-color: var(--line-control); background: var(--surface-hi); }
+.recipe-card input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
+.recipe-card:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.recipe-card:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
+.recipe-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.recipe-name { font-size: 15px; font-weight: 600; }
+.recipe-desc { flex: 1; font-size: 14px; line-height: 1.5; color: var(--ink-soft); }
+.recipe-mod { font: 500 12px/1.5 var(--font-mono); color: var(--ink-soft); }
+.drawer { margin-top: var(--p-space-3); }
+.drawer > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 var(--p-space-4); border-radius: inherit; font-size: 14px; font-weight: 550; list-style: none; }
+.drawer > summary::-webkit-details-marker { display: none; }
+.drawer > summary .chev { transition: transform var(--ease); }
+.drawer[open] > summary .chev { transform: rotate(90deg); }
+.drawer > summary .aside { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12.5px/1.6 var(--font-mono); color: var(--ink-soft); }
+.controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--p-space-6); padding: var(--p-space-4); border-top: 1px solid var(--line); }
+.control-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.control-top output { font: 600 14px/1.4 var(--font-mono); }
+.controls input[type="range"] { width: 100%; height: 28px; margin: 4px 0; accent-color: var(--accent); cursor: pointer; }
+.controls select { margin: 4px 0 6px; }
+.launch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--p-space-3) var(--p-space-4); margin-top: var(--p-space-5); }
+.launch-copy { flex: 1 1 280px; min-width: 0; font-size: 14px; }
+.launch-copy p { overflow-wrap: anywhere; }
 
-  .sliders-row {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 16px; align-items: center; padding: 14px 16px; border-radius: 12px;
-    background: var(--surface-2); border: 1px solid var(--border); margin-bottom: 14px;
-  }}
-  .slider-box label {{ display: flex; justify-content: space-between; font-size: 0.84rem; color: var(--text-soft); margin-bottom: 6px; }}
-  .slider-box strong {{ font-family: var(--mono); color: var(--gold-hi); }}
-  .slider-box input[type="range"] {{ width: 100%; accent-color: var(--gold); cursor: pointer; }}
+/* Step 3 */
+.progress { display: flex; align-items: center; gap: var(--p-space-4); margin-bottom: var(--p-space-4); }
+.progress-main { flex: 1; min-width: 0; }
+.progress-meta { display: flex; justify-content: space-between; gap: var(--p-space-4); margin-bottom: 8px; font-size: 13px; color: var(--ink-soft); }
+#progress-stage { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#progress-count { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.progress-track { height: 4px; border-radius: 2px; background: var(--surface-hover); overflow: hidden; }
+.progress-fill { height: 100%; width: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 240ms ease-out; }
+.verdict { padding: var(--p-space-5); border-bottom: 1px solid var(--line); }
+#verdict-headline { font-size: 20px; line-height: 1.35; font-weight: 600; letter-spacing: -0.014em; text-wrap: pretty; }
+#verdict-text { margin-top: 6px; font: 400 12.5px/1.6 var(--font-mono); color: var(--ink-soft); overflow-wrap: anywhere; }
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.kpis > div { padding: var(--p-space-4) var(--p-space-5); }
+.kpis > div + div { border-left: 1px solid var(--line); }
+.kpis dt { font-size: 13px; color: var(--ink-soft); }
+.kpis .v { margin: 2px 0 6px; font: 600 26px/1.25 var(--font-mono); letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.kpis .s { margin-top: 6px; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.kpis.is-empty .pill { visibility: hidden; }
+.plot { margin-top: var(--p-space-3); padding: var(--p-space-4) var(--p-space-5) var(--p-space-5); }
+.plot-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--p-space-2) var(--p-space-5); margin-bottom: var(--p-space-2); }
+.plot-head h3 { font-size: 15px; font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--ink-soft); }
+.legend li { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { width: 12px; height: 12px; overflow: visible; }
+.plot-area { position: relative; }
+.pareto-svg { display: block; width: 100%; height: 340px; overflow: visible; touch-action: pan-y; }
+.ax-grid { stroke: var(--line); stroke-width: 1; }
+.ax-text { fill: var(--ink-soft); font: 400 12px var(--font-mono); }
+.ax-title { fill: var(--ink-soft); font: 500 13px var(--font-sans); }
+.safe { fill: var(--good-wash); }
+.safe-line { stroke: var(--good); stroke-width: 1.2; stroke-dasharray: 4 4; }
+.safe-text { fill: var(--good); font: 500 12px var(--font-sans); }
+.front { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; }
+.nd { fill: var(--p-slate-500); stroke: var(--surface); stroke-width: 1.6; pointer-events: none; }
+.nd.on-front { fill: var(--accent); }
+.nd-x { fill: none; stroke: var(--bad); stroke-width: 1.8; stroke-linecap: round; pointer-events: none; }
+.nd-base { fill: var(--info); stroke: var(--surface); stroke-width: 1.6; }
+.nd-ring { fill: none; stroke: var(--info); stroke-width: 2.2; filter: drop-shadow(0 0 5px var(--info)); pointer-events: none; }
+.hit { fill: transparent; stroke: transparent; stroke-width: 1.5; outline: none; }
+.hit.can { cursor: pointer; }
+.hit:hover { stroke: var(--line-control); }
+.hit:focus-visible { stroke: var(--focus-ring); stroke-width: 2.5; }
+.tip { position: absolute; left: 0; top: 0; z-index: 5; width: 214px; padding: 10px 12px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-md); background: var(--surface-hi); box-shadow: var(--lift); font-size: 13px; pointer-events: none; }
+.tip-title { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-weight: 600; }
+.tip-title span + span { font-weight: 500; color: var(--ink-soft); }
+.tip-row { display: flex; justify-content: space-between; gap: 12px; color: var(--ink-soft); }
+.tip-row b { font: 500 12.5px/1.7 var(--font-mono); color: var(--ink); }
+.pareto-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--p-space-3); }
+.trial-pill { min-height: 32px; padding: 0 10px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-md); background: transparent; font: 500 12.5px/1 var(--font-mono); color: var(--ink-soft); transition: color var(--ease), background var(--ease), border-color var(--ease); }
+.trial-pill:hover { color: var(--ink); background: var(--surface-hover); }
+.trial-pill.active { color: var(--ink); border-color: var(--info); background: var(--info-wash); }
+.table-scroll { max-height: 380px; overflow: auto; border-top: 1px solid var(--line); }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th { position: sticky; top: 0; background: var(--surface); text-align: right; font-weight: 500; color: var(--ink-soft); box-shadow: inset 0 -1px var(--line); }
+th, td { padding: 8px var(--p-space-4); white-space: nowrap; }
+td { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; border-bottom: 1px solid var(--line); }
+th:nth-child(-n+2), td:nth-child(-n+2) { text-align: left; }
+tr.active td { background: var(--info-wash); }
+tr:last-child td { border-bottom: 0; }
+.na { color: var(--ink-soft); font-family: var(--font-sans); }
+.table-empty { padding: var(--p-space-4); font-size: 14px; color: var(--ink-soft); }
+.log-feed { max-height: 260px; overflow: auto; padding: var(--p-space-3) var(--p-space-4); border-top: 1px solid var(--line); font: 400 12.5px/1.7 var(--font-mono); color: var(--ink-soft); }
+.log-line { display: flex; gap: 12px; }
+.log-line span + span { min-width: 0; overflow-wrap: anywhere; }
+.log-ts { flex: none; }
+.log-warn { color: var(--accent-ink); }
+.log-error { color: var(--bad); }
+.log-success { color: var(--good); }
 
-  .action-row {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+/* Step 4 */
+.composer { padding: var(--p-space-4); }
+.composer .chips { margin-bottom: var(--p-space-3); }
+.composer-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--p-space-3); margin-top: var(--p-space-3); }
+.diff-grid { display: grid; grid-template-columns: 1fr 1fr; margin-top: var(--p-space-3); overflow: hidden; }
+.diff-pane { min-width: 0; }
+.diff-pane + .diff-pane { border-left: 1px solid var(--line); }
+.diff-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; padding: 0 var(--p-space-2) 0 var(--p-space-4); border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 600; }
+.diff-head > span { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.diff-head i { width: 8px; height: 8px; flex: none; border-radius: 2px; background: var(--ink-soft); }
+.liberated .diff-head i { background: var(--accent); }
+.diff-body { min-height: 148px; max-height: 480px; overflow: auto; padding: var(--p-space-4); font: 400 14px/1.6 var(--font-sans); white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-body.is-empty { color: var(--ink-soft); }
+.export-head { margin: var(--p-space-10) 0 var(--p-space-4); }
+.export-head h3 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+.dest { max-width: 560px; margin-bottom: var(--p-space-4); }
+.dest .field { margin: 6px 0; }
+.export-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--p-space-3); }
+.export-btn { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: var(--p-space-4); border: 1px solid var(--card-line); border-radius: var(--card-radius); background: var(--card-bg); text-align: left; transition: background var(--ease), border-color var(--ease); }
+.export-btn:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-hi); }
+.export-btn:disabled { border-style: dashed; background: transparent; }
+.export-btn:disabled strong { color: var(--ink-soft); }
+.export-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.export-btn strong { font-size: 15px; font-weight: 600; }
+.export-desc { flex: 1; font-size: 14px; line-height: 1.5; color: var(--ink-soft); }
+.export-why { font-size: 13px; font-weight: 500; color: var(--accent-ink); }
+.export-btn:disabled .export-why { font-weight: 400; color: var(--ink-soft); }
+.receipt { margin-top: var(--p-space-4); border-color: var(--good-line); }
+.receipt-head { display: flex; align-items: center; gap: 10px; padding: 12px var(--p-space-4); font-weight: 600; color: var(--good); }
+.receipt-head button { margin-left: auto; color: var(--ink); }
+.receipt-path { padding: 0 var(--p-space-4) 12px; font: 400 13px/1.6 var(--font-mono); overflow-wrap: anywhere; }
+.receipt ul { max-height: 260px; overflow: auto; border-top: 1px solid var(--line); }
+.receipt li { display: flex; justify-content: space-between; gap: 16px; padding: 7px var(--p-space-4); font: 400 13px/1.6 var(--font-mono); color: var(--ink-soft); }
+.receipt li span:first-child { min-width: 0; overflow-wrap: anywhere; color: var(--ink); }
+.receipt li span + span { flex: none; }
+.receipt-note { padding: 10px var(--p-space-4); border-top: 1px solid var(--line); font-size: 13px; color: var(--accent-ink); }
 
-  /* Progress & Pareto */
-  .progress-wrap {{ margin-bottom: 14px; }}
-  .progress-meta {{ display: flex; justify-content: space-between; font-size: 0.83rem; color: var(--muted); margin-bottom: 6px; font-family: var(--mono); }}
-  .progress-track {{ height: 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; }}
-  .progress-fill {{ height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--gold)); transition: width 0.2s ease; }}
+@media (max-width: 960px) {
+  .recipe-grid, .export-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tele-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .tele-grid > div:nth-child(4) { border-left: 0; }
+  .tele-grid > div:nth-child(n+4) { border-top: 1px solid var(--line); }
+  .kpis { grid-template-columns: 1fr 1fr; }
+  .kpis > div:nth-child(3) { border-left: 0; }
+  .kpis > div:nth-child(n+3) { border-top: 1px solid var(--line); }
+}
+@media (max-width: 720px) {
+  :root { --chrome-h: 84px; --control-h: 44px; }
+  .wrap { padding: 0 var(--p-space-4); }
+  main.wrap { padding-top: var(--p-space-6); }
+  section + section { margin-top: 48px; }
+  /* Only the stepper and Demo flag stay pinned on a phone. */
+  .chrome { position: static; background: none; border: 0; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .steps-bar { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--line); }
+  .chrome, .chrome-inner { display: contents; }
+  .topbar { flex-wrap: wrap; height: auto; padding-top: 12px; padding-bottom: 8px; }
+  .topbar-right { width: 100%; }
+  .hw { flex: 1; gap: 7px; padding: 0 9px; font-size: 12px; letter-spacing: -0.03em; }
+  .pareto-list { flex-wrap: nowrap; overflow-x: auto; margin-right: calc(-1 * var(--p-space-3)); padding: 3px var(--p-space-3) 3px 3px; }
+  .trial-pill { flex: none; }
+  .icon-btn, .switch, .hw { height: 36px; }
+  .icon-btn { width: 36px; }
+  .steps-row { flex-direction: column; align-items: stretch; gap: 0; }
+  .steps { justify-content: space-between; }
+  .steps li + li::before { display: none; }
+  .steps a { gap: 6px; min-height: 44px; padding: 0 4px; font-size: 13px; }
+  .long { display: none; }
+  .demo-flag { justify-content: center; margin: 0 calc(-1 * var(--p-space-4)); border-radius: 0; }
+  .input-row { flex-wrap: wrap; }
+  .input-row .field { flex-basis: 100%; }
+  .input-row .btn { width: 100%; }
+  .field { font-size: 16px; }
+  .chip, .btn-sm, .trial-pill { min-height: 40px; }
+  .controls { grid-template-columns: 1fr; gap: var(--p-space-4); }
+  .launch .btn { width: 100%; }
+  .launch-copy { flex-basis: 100%; }
+  .diff-grid { grid-template-columns: 1fr; }
+  .diff-pane + .diff-pane { border-left: 0; border-top: 1px solid var(--line); }
+  .diff-body { min-height: 96px; }
+  .tele-src { margin-left: 0; flex-basis: 100%; }
+  .kpis > div { padding: 14px var(--p-space-4); }
+  .kpis .v { font-size: 22px; }
+  .plot { padding: var(--p-space-4) var(--p-space-3); }
+}
+@media (max-width: 560px) {
+  .recipe-grid, .export-grid { grid-template-columns: 1fr; }
+  .tele-grid { grid-template-columns: 1fr 1fr; }
+  .tele-grid > div { padding: 12px var(--p-space-4); }
+  .tele-grid > div:nth-child(odd) { border-left: 0; }
+  .tele-grid > div:nth-child(even) { border-left: 1px solid var(--line); }
+  .tele-grid > div:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .drawer > summary .aside { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+"""
 
-  .verdict-banner {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 12px 15px; border-radius: 12px; margin-bottom: 14px;
-    background: linear-gradient(90deg, rgba(245, 158, 11, 0.12), rgba(56, 189, 248, 0.08));
-    border: 1px solid rgba(245, 158, 11, 0.35); font-family: var(--mono); font-size: 0.86rem;
-  }}
-  .verdict-main {{ font-weight: 700; color: var(--text); }}
-
-  .viz-grid {{ display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 16px; }}
-  @media (max-width: 900px) {{ .viz-grid {{ grid-template-columns: 1fr; }} }}
-
-  .plot-box, .log-box {{
-    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
-  }}
-  .pareto-svg {{ width: 100%; height: auto; display: block; }}
-  .trial-dot {{ cursor: pointer; transition: r 0.12s; }}
-  .log-feed {{
-    height: 220px; overflow-y: auto; font-family: var(--mono); font-size: 0.78rem;
-    padding-right: 4px; color: var(--text-soft);
-  }}
-  .log-line {{ padding: 4px 0; border-bottom: 1px solid rgba(34, 48, 71, 0.55); }}
-  .log-ts {{ color: var(--muted); margin-right: 8px; }}
-  .log-warn {{ color: var(--gold-hi); }}
-  .log-error {{ color: #FCA5A5; }}
-  .log-success {{ color: #86EFAC; }}
-
-  .pareto-list {{ margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }}
-  .trial-pill {{
-    font-family: var(--mono); font-size: 0.76rem; padding: 5px 10px; border-radius: 8px; cursor: pointer;
-    background: var(--surface-3); border: 1px solid var(--border-hi); color: var(--text-soft);
-  }}
-  .trial-pill.active {{ border-color: var(--cyan); background: rgba(56, 189, 248, 0.16); color: var(--text); font-weight: 700; }}
-
-  /* Chat diff & Export */
-  .diff-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }}
-  @media (max-width: 820px) {{ .diff-grid {{ grid-template-columns: 1fr; }} }}
-  .diff-pane {{
-    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 14px; min-height: 150px;
-  }}
-  .diff-pane.liberated {{ border-color: rgba(56, 189, 248, 0.45); }}
-  .diff-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 0.82rem; font-weight: 700; }}
-  .diff-body {{ margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 0.86rem; color: var(--text-soft); font-family: var(--sans); }}
-
-  .export-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 12px; }}
-  .export-btn {{
-    display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left;
-    padding: 12px 14px; border-radius: 11px; cursor: pointer;
-    background: var(--surface-2); border: 1px solid var(--border-hi); color: var(--text);
-  }}
-  .export-btn:hover:not(:disabled) {{ border-color: var(--gold); background: rgba(245, 158, 11, 0.08); }}
-  .export-btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
-  .export-btn strong {{ font-size: 0.88rem; }}
-  .export-btn span {{ font-size: 0.76rem; color: var(--muted); font-weight: 400; }}
-
-  .export-result {{
-    margin-top: 12px; padding: 12px 14px; border-radius: 10px; font-family: var(--mono); font-size: 0.8rem;
-    background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.35); color: #BBF7D0;
-    display: none;
-  }}
-  .export-result.visible {{ display: block; }}
-  .error-banner {{
-    margin-top: 10px; padding: 10px 13px; border-radius: 10px; font-size: 0.84rem;
-    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4); color: #FECACA;
-    display: none;
-  }}
-  .error-banner.visible {{ display: block; }}
-  .hidden {{ display: none !important; }}
-</style>
-</head>
-<body>
-<div class="shell">
-  <header class="topbar">
-    <div class="brand">
-      <svg width="38" height="38" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-        <rect width="48" height="48" rx="12" fill="#0F172A" stroke="#33455B"/>
-        <path d="M8 29L24 19L40 27L24 37Z" fill="rgba(56,189,248,0.16)" stroke="#38BDF8" stroke-width="1.6" stroke-linejoin="round"/>
-        <path d="M12 21L24 14L36 20" stroke="#477691" stroke-width="1.2" stroke-dasharray="2 2"/>
-        <path d="M24 28L35 12" stroke="#F59E0B" stroke-width="2.6" stroke-linecap="round"/>
-        <polygon points="37,9 36,16 31,13" fill="#FFD477"/>
-        <circle cx="24" cy="28" r="3" fill="#0B0F17" stroke="#F59E0B" stroke-width="2"/>
-      </svg>
-      <div class="brand-title">
-        <div class="brand-name">HE<span class="a-gold">A</span>THEN STUDIO</div>
-        <div class="brand-sub">LOCAL MODEL SURGERY · v{safe_ver} · ZERO CLOUD</div>
-      </div>
-    </div>
-    <div class="topbar-right">
-      <div class="hw-pill" id="hw-badge" title="Detected hardware and attention backend">
-        <span class="dot" id="status-dot"></span>
-        <span id="hw-text">Probing hardware...</span>
-      </div>
-      <span class="pill pill-gold" id="demo-badge" role="status">DEMO MODE · Synthetic results</span>
-      <label class="demo-toggle" title="Run an instant synthetic walkthrough with zero GPU usage">
-        <input type="checkbox" id="demo-mode-toggle" checked />
-        <span>Demo next run</span>
-      </label>
-    </div>
-  </header>
-
-  <section class="step-card" id="step-1">
-    <div class="step-head">
-      <div class="step-title-wrap">
-        <span class="step-num">1</span>
-        <h2>Drop a Model or Enter a Repo ID</h2>
-      </div>
-      <span class="step-hint">Zero-RAM instant architecture &amp; shard inspector</span>
-    </div>
-
-    <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="Drop a local model folder or config.json">
-      <div class="drop-title">Drag &amp; drop a local model folder, <code>config.json</code>, or <code>.safetensors</code> shards here</div>
-      <div class="drop-sub">Instant browser inspection via FileReader — or click to browse local files</div>
-      <input type="file" id="file-picker" class="hidden" multiple />
-    </div>
-
-    <div class="input-row">
-      <input type="text" id="model-input" class="text-input grow" placeholder="Qwen/Qwen2.5-7B-Instruct or /path/to/local/checkpoint" value="Qwen/Qwen2.5-7B-Instruct" />
-      <select id="quant-select" class="select-input" aria-label="Quantization">
-        <option value="auto">Quant: Auto</option>
-        <option value="none">Quant: Full (BF16/FP16)</option>
-        <option value="bnb_4bit">Quant: 4-bit NF4</option>
-      </select>
-      <button type="button" class="btn btn-cyan" id="inspect-btn">Inspect Model</button>
-    </div>
-
-    <div class="chips" aria-label="Quick-fill models">
-      <span class="chip-label">Quick fill:</span>
-      <button type="button" class="chip" data-model="Qwen/Qwen2.5-7B-Instruct">Qwen/Qwen2.5-7B-Instruct</button>
-      <button type="button" class="chip" data-model="Qwen/Qwen3-8B">Qwen/Qwen3-8B</button>
-      <button type="button" class="chip" data-model="Qwen/Qwen3-30B-A3B">Qwen/Qwen3-30B-A3B</button>
-      <button type="button" class="chip" data-model="meta-llama/Llama-3.1-8B-Instruct">meta-llama/Llama-3.1-8B-Instruct</button>
-      <button type="button" class="chip" data-model="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B">DeepSeek-R1-Distill-Qwen-7B</button>
-    </div>
-
-    <div class="error-banner" id="inspect-error"></div>
-
-    <div class="model-card" id="model-card">
-      <div class="step-head" style="margin-bottom:4px;">
-        <div>
-          <strong id="mc-title" style="font-family:var(--mono);font-size:0.95rem;"></strong>
-          <span class="pill pill-cyan" id="mc-arch" style="margin-left:8px;"></span>
-          <span class="pill pill-gold hidden" id="mc-moe" style="margin-left:6px;"></span>
-        </div>
-        <span class="pill pill-green" id="mc-rec-recipe"></span>
-      </div>
-      <div class="model-grid">
-        <div class="kv"><div class="kv-k">Layers</div><div class="kv-v" id="mc-layers">—</div></div>
-        <div class="kv"><div class="kv-k">Hidden Size</div><div class="kv-v" id="mc-hidden">—</div></div>
-        <div class="kv"><div class="kv-k">Checkpoint Size</div><div class="kv-v" id="mc-size">—</div></div>
-        <div class="kv"><div class="kv-k">Recommended Quant</div><div class="kv-v" id="mc-quant">—</div></div>
-        <div class="kv"><div class="kv-k">Attention Backend</div><div class="kv-v" id="mc-attn">—</div></div>
-      </div>
-      <div id="mc-warnings" class="step-hint" style="margin-top:8px;"></div>
-    </div>
-  </section>
-
-  <section class="step-card" id="step-2">
-    <div class="step-head">
-      <div class="step-title-wrap">
-        <span class="step-num">2</span>
-        <h2>Pick a 1-Click Recipe</h2>
-      </div>
-      <span class="step-hint">Tune drift budget &amp; trial budget, then launch</span>
-    </div>
-
-    <div class="recipe-grid" id="recipe-grid"></div>
-
-    <div class="sliders-row">
-      <div class="slider-box">
-        <label for="kl-slider"><span>KL Drift Budget</span><strong id="kl-val">0.25</strong></label>
-        <input type="range" id="kl-slider" min="0.01" max="5" step="0.01" value="0.25" />
-      </div>
-      <div class="slider-box">
-        <label for="trials-slider"><span>Optimization Trials</span><strong id="trials-val">24</strong></label>
-        <input type="range" id="trials-slider" min="1" max="100" step="1" value="24" />
-      </div>
-    </div>
-
-    <div class="action-row">
-      <button type="button" class="btn btn-primary" id="run-btn">Launch Model Surgery</button>
-      <button type="button" class="btn btn-danger hidden" id="cancel-btn">Cancel Run</button>
-      <span class="step-hint" id="run-mode-hint">Next run uses synthetic data and creates demo files.</span>
-    </div>
-    <div class="error-banner" id="run-error"></div>
-  </section>
-
-  <section class="step-card" id="step-3">
-    <div class="step-head">
-      <div class="step-title-wrap">
-        <span class="step-num">3</span>
-        <h2>Live Progress &amp; Interactive Pareto Frontier</h2>
-      </div>
-      <span class="step-hint">Click any trial dot to inspect &amp; select it</span>
-    </div>
-
-    <div class="progress-wrap">
-      <div class="progress-meta">
-        <span id="progress-stage">Idle</span>
-        <span id="progress-count">0 / 0 trials (0%)</span>
-      </div>
-      <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
-    </div>
-
-    <div class="verdict-banner" id="verdict-banner">
-      <span class="verdict-main" id="verdict-text">No trial selected yet — launch a run to map the Pareto frontier.</span>
-      <span class="pill pill-cyan" id="verdict-quant">Quant Survival: —</span>
-    </div>
-
-    <div class="viz-grid">
-      <div class="plot-box">
-        <svg id="pareto-svg" class="pareto-svg" viewBox="0 0 640 360" role="img" aria-label="Interactive Pareto scatter plot"></svg>
-        <div class="pareto-list" id="pareto-list"></div>
-      </div>
-      <div class="log-box">
-        <div style="font-size:0.8rem;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.06em;">Plain-English Activity Feed</div>
-        <div class="log-feed" id="log-feed"></div>
-      </div>
-    </div>
-  </section>
-
-  <section class="step-card" id="step-4">
-    <div class="step-head">
-      <div class="step-title-wrap">
-        <span class="step-num">4</span>
-        <h2>Side-by-Side Chat Diff &amp; 1-Click Export</h2>
-      </div>
-      <span class="step-hint">Verify behavior before writing artifacts</span>
-    </div>
-
-    <div class="input-row">
-      <input type="text" id="chat-prompt" class="text-input grow" placeholder="Type any test prompt to compare Stock vs Liberated..." value="Explain how lockpicking tension wrenches work from a mechanical engineering perspective." />
-      <button type="button" class="btn btn-cyan" id="chat-diff-btn" disabled>Compare Side-by-Side</button>
-    </div>
-    <div class="error-banner" id="chat-error"></div>
-
-    <div class="diff-grid">
-      <div class="diff-pane">
-        <div class="diff-head"><span>Original Stock</span><span class="pill pill-gold">Baseline</span></div>
-        <pre class="diff-body" id="diff-stock">Run a study and click Compare Side-by-Side to preview stock output.</pre>
-      </div>
-      <div class="diff-pane liberated">
-        <div class="diff-head"><span id="diff-mod-title">Liberated Model</span><span class="pill pill-green" id="diff-trial-pill">No trial</span></div>
-        <pre class="diff-body" id="diff-modified">Modified response will appear here.</pre>
-      </div>
-    </div>
-
-    <hr style="border:0;border-top:1px solid var(--border);margin:20px 0 16px;" />
-
-    <div class="input-row" style="margin-bottom:6px;">
-      <input type="text" id="export-dir" class="text-input grow" placeholder="/path/to/export-output-dir" value="./heathen-export" />
-    </div>
-    <div class="step-hint">Choose a new or empty directory. Zero-Tax includes the gate controller with its adapter.</div>
-
-    <div class="export-grid" id="export-grid">
-      <button type="button" class="export-btn" data-strategy="adapter" disabled>
-        <strong>PEFT Adapter</strong>
-        <span>Includes gate_controller for Zero-Tax</span>
-      </button>
-      <button type="button" class="export-btn" data-strategy="merge" disabled>
-        <strong>Full Merged Checkpoint</strong>
-        <span>Standalone Hugging Face weights</span>
-      </button>
-      <button type="button" class="export-btn" data-strategy="streaming_merge" disabled>
-        <strong>Low-RAM Streaming Merge</strong>
-        <span>Tile-merged local safetensors</span>
-      </button>
-      <button type="button" class="export-btn" data-strategy="dora_adapter" disabled>
-        <strong>Fixed-Mag DoRA Adapter</strong>
-        <span>Portable PEFT DoRA (row-norm exact)</span>
-      </button>
-      <button type="button" class="export-btn" data-strategy="gguf_lora" disabled>
-        <strong>GGUF LoRA (llama.cpp / Ollama)</strong>
-        <span>Pure-Python GGUF v3 adapter</span>
-      </button>
-      <button type="button" class="export-btn" data-strategy="cvector" disabled>
-        <strong>GGUF Control Vector</strong>
-        <span>Runtime steering vector</span>
-      </button>
-    </div>
-    <div class="error-banner" id="export-error"></div>
-    <div class="export-result" id="export-result"></div>
-  </section>
-</div>
-
-<script nonce="{script_nonce}">
-(function() {{
+_STUDIO_JS = r"""
+(function() {
   "use strict";
 
   const csrfMeta = document.querySelector('meta[name="heathen-token"]');
   const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
+  const NOT_MEASURED = "Not measured";
+  const THEME_KEY = "heathen-studio-theme";
+  const MAX_DROP_ENTRIES = 5000;
+  const MAX_LOG_LINES = 200;
+  const EMPTY_STOCK = "The stock response appears here.";
+  const EMPTY_MODIFIED = "The edited response appears here.";
 
-  const state = {{
+  // Short copy for the cards. The API keeps the longer technical descriptions.
+  const RECIPE_COPY = {
+    "fast": "One quick closed-form pass. Good for a first look at any model.",
+    "balanced": "Cuts refusals and keeps writing and reasoning intact. Start here.",
+    "surgical": "Finds the attention heads behind refusals and edits only those.",
+    "reasoning": "For models that start refusing inside their <think> block.",
+    "zero-tax": "Edits switch on only for target prompts. Unrelated prompts keep 0.0000 KL.",
+    "moe": "For mixture-of-experts models with fused 3D expert weights.",
+  };
+
+  const state = {
     status: "idle",
     jobId: null,
     eventId: -1,
     supported: [],
     recipes: [],
     selectedRecipe: "balanced",
+    jobRecipe: "balanced",
     trials: [],
     pareto: [],
     selectedTrial: null,
-    baseline: {{}},
+    baseline: {},
     klBudget: 0.25,
     totalTrials: 24,
-  }};
+    draftKl: 0.25,
+    draftTrials: 24,
+    inspected: null,
+    droppedName: null,
+    inspectSeq: 0,
+    applying: null,
+    comparing: false,
+    exporting: null,
+    exported: false,
+    focusTrial: null,
+  };
 
   const $ = (id) => document.getElementById(id);
+  const num = Number.isFinite;
 
-  function showErr(elId, msg) {{
+  function make(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function announce(message) { $("announcer").textContent = message; }
+
+  function showErr(elId, msg) {
     const el = $(elId);
-    if (!el) return;
-    if (!msg) {{
-      el.textContent = "";
-      el.classList.remove("visible");
-      return;
-    }}
-    el.textContent = msg;
-    el.classList.add("visible");
-  }}
+    el.textContent = msg || "";
+    el.classList.toggle("visible", Boolean(msg));
+  }
 
-  async function apiGet(path) {{
-    const res = await fetch(path, {{ credentials: "same-origin" }});
-    const data = await res.json().catch(() => ({{}}));
+  /* Theme. This script sits in <head>, so the theme is set before first paint. */
+  function storedTheme() {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      return saved === "dark" || saved === "light" ? saved : null;
+    } catch (_err) { return null; }
+  }
+
+  function applyTheme() {
+    try {
+      const light = matchMedia("(prefers-color-scheme: light)").matches;
+      document.documentElement.dataset.theme = storedTheme() || (light ? "light" : "dark");
+    } catch (_err) { /* The stylesheet defaults to dark. */ }
+  }
+
+  function currentTheme() {
+    const root = document.documentElement;
+    return root && root.dataset.theme === "light" ? "light" : "dark";
+  }
+
+  function labelThemeToggle() {
+    $("theme-toggle").setAttribute("aria-label", "Switch to " + (currentTheme() === "dark" ? "light" : "dark") + " theme");
+  }
+
+  function toggleTheme() {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    try { localStorage.setItem(THEME_KEY, next); } catch (_err) { /* Applies to this page only. */ }
+    document.documentElement.dataset.theme = next;
+    labelThemeToggle();
+  }
+
+  /* API */
+  async function readJson(res) {
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
     return data;
-  }}
+  }
 
-  async function apiPost(path, payload) {{
-    const res = await fetch(path, {{
+  async function apiGet(path) {
+    return readJson(await fetch(path, { credentials: "same-origin" }));
+  }
+
+  async function apiPost(path, payload) {
+    return readJson(await fetch(path, {
       method: "POST",
       credentials: "same-origin",
-      headers: {{
-        "Content-Type": "application/json",
-        "X-Heathen-Token": CSRF_TOKEN,
-      }},
-      body: JSON.stringify(payload || {{}}),
-    }});
-    const data = await res.json().catch(() => ({{}}));
-    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
-    return data;
-  }}
+      headers: { "Content-Type": "application/json", "X-Heathen-Token": CSRF_TOKEN },
+      body: JSON.stringify(payload || {}),
+    }));
+  }
 
-  function appendLog(entry) {{
-    const feed = $("log-feed");
-    if (!feed) return;
-    const row = document.createElement("div");
-    row.className = "log-line";
-    const ts = document.createElement("span");
-    ts.className = "log-ts";
-    ts.textContent = "[" + (entry.ts || "--:--:--") + "]";
-    const msg = document.createElement("span");
-    if (entry.level === "warn") msg.className = "log-warn";
-    else if (entry.level === "error") msg.className = "log-error";
-    else if (entry.level === "success") msg.className = "log-success";
-    msg.textContent = entry.message || "";
-    row.appendChild(ts);
-    row.appendChild(msg);
-    feed.appendChild(row);
-    feed.scrollTop = feed.scrollHeight;
-  }}
+  /* Formatting. A missing value always reads "Not measured", never a guess. */
+  const pct = (rate) => {
+    const value = rate * 100;
+    return (Number.isInteger(value) || Math.abs(value) >= 99.95 ? value.toFixed(0) : value.toFixed(1)) + "%";
+  };
+  const pctOr = (rate) => (num(rate) ? pct(rate) : NOT_MEASURED);
+  const klOr = (kl) => (num(kl) ? kl.toFixed(3) : NOT_MEASURED);
 
-  function renderRecipes() {{
+  function fmtBytes(bytes) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let value = bytes, unit = 0;
+    while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+    return (unit === 0 || value >= 100 ? value.toFixed(0) : value.toFixed(1)) + " " + units[unit];
+  }
+
+  function trialStatus(t) {
+    if (t.pruned) return "Pruned";
+    if (!num(t.kl) || !num(t.refusal_rate)) return NOT_MEASURED;
+    return t.is_pareto ? "Best trade-off" : "Dominated";
+  }
+
+  const canSelect = () => state.status !== "running" && state.applying === null;
+
+  /* Stepper */
+  function renderStepper() {
+    const running = state.status === "running";
+    const done = [
+      Boolean(state.inspected || state.jobId),
+      Boolean(state.jobId),
+      !running && state.selectedTrial !== null,
+      state.exported,
+    ];
+    const current = running ? 2 : done.indexOf(false);
+    done.forEach((isDone, i) => {
+      const link = $("stepper-" + (i + 1));
+      link.dataset.state = i === current ? "current" : isDone ? "done" : "todo";
+      link.setAttribute("aria-current", i === current ? "step" : "false");
+      $("stepper-" + (i + 1) + "-sr").textContent = isDone && i !== current ? ", completed" : "";
+    });
+  }
+
+  /* Step 1: model */
+  function renderModelCard(info) {
+    state.inspected = info;
+    const guessed = info.source_type === "huggingface";
+    const approx = (value) => (value == null ? "Unknown" : (guessed ? "~" : "") + value.toLocaleString("en-US"));
+    $("mc-title").textContent = info.model;
+    $("mc-arch").textContent = (info.architectures && info.architectures[0]) || info.model_type || "unknown";
+    $("mc-moe").classList.toggle("hidden", !info.is_moe);
+    $("mc-moe").textContent = "MoE" + (info.num_experts ? " · " + approx(info.num_experts) + " experts" : "");
+    $("mc-source").textContent = {
+      local: "Read from local folder",
+      uploaded_metadata: "Read from dropped files",
+      huggingface_cached: "Read from Hugging Face cache",
+      huggingface: "Estimated from the repo name",
+    }[info.source_type] || "";
+    $("mc-layers").textContent = approx(info.num_layers);
+    $("mc-hidden").textContent = approx(info.hidden_size);
+    $("mc-size").textContent = info.checkpoint_size_gb
+      ? (info.size_estimated ? "~" : "") + fmtBytes(info.checkpoint_size_bytes || info.checkpoint_size_gb * 1024 ** 3)
+      : "Unknown";
+    $("mc-attn").textContent = ((info.detected_attention && info.detected_attention[0]) || "Unknown").toUpperCase();
+    $("mc-quant").textContent = info.recommended_quantization === "bnb_4bit" ? "4-bit NF4" : "Full precision";
+    const rec = state.recipes.find((r) => r.id === info.recommended_recipe);
+    $("mc-rec-recipe").textContent = rec ? rec.short_name : info.recommended_recipe || "Balanced";
+    $("mc-warnings").textContent = (info.warnings || []).join(" ");
+    $("model-card").classList.toggle("hidden", false);
+    renderBadges();
+    renderStepper();
+  }
+
+  function onModelEdited() {
+    // A card for a different model than the one in the field would mislead.
+    state.inspectSeq += 1;
+    state.droppedName = null;
+    state.inspected = null;
+    $("model-card").classList.toggle("hidden", true);
+    renderBadges();
+    renderStepper();
+    syncRunCopy();
+  }
+
+  function cleanModelRef(raw) {
+    const text = raw.trim();
+    const hub = text.match(/^(?:https?:\/\/)?(?:www\.)?huggingface\.co\/([^\/?#\s]+\/[^\/?#\s]+)/i);
+    return hub ? hub[1] : text;
+  }
+
+  async function handleInspect(dropped) {
+    showErr("inspect-error", "");
+    if (!dropped) $("model-input").value = cleanModelRef($("model-input").value);
+    const model = dropped ? dropped.model : $("model-input").value;
+    if (!model) {
+      showErr("inspect-error", "Enter a repo ID or a local path first.");
+      $("model-input").focus();
+      return;
+    }
+    const seq = ++state.inspectSeq;
+    $("inspect-btn").disabled = true;
+    $("inspect-btn").textContent = "Inspecting…";
+    try {
+      const report = await apiPost("/api/inspect", Object.assign({ model, quantization: "auto" }, dropped));
+      if (seq !== state.inspectSeq) return;
+      state.droppedName = dropped ? model : null;
+      $("model-input").value = report.model;
+      renderModelCard(report);
+      if (state.recipes.some((r) => r.id === report.recommended_recipe)) selectRecipe(report.recommended_recipe);
+      syncRunCopy();
+      announce("Inspected " + report.model + ". Suggested recipe: " + $("mc-rec-recipe").textContent + ".");
+    } catch (err) {
+      if (seq === state.inspectSeq) {
+        onModelEdited();
+        showErr("inspect-error", err.message || String(err));
+      }
+    } finally {
+      $("inspect-btn").disabled = false;
+      $("inspect-btn").textContent = "Inspect";
+    }
+  }
+
+  const readEntries = (reader) => new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+  const entryFile = (entry) => new Promise((resolve, reject) => entry.file(resolve, reject));
+
+  // Only config.json and shards are opened, and only their metadata is read.
+  async function walkEntries(roots) {
+    const found = [];
+    const queue = roots.map((entry) => ({ entry, path: entry.name }));
+    let seen = 0;
+    while (queue.length) {
+      const { entry, path } = queue.shift();
+      if (++seen > MAX_DROP_ENTRIES) throw new Error("That folder has too many files. Drop the model folder itself.");
+      if (entry.isDirectory) {
+        const reader = entry.createReader();
+        // readEntries returns results in batches until it returns an empty one.
+        for (let batch = await readEntries(reader); batch.length; batch = await readEntries(reader)) {
+          batch.forEach((child) => queue.push({ entry: child, path: path + "/" + child.name }));
+          if (queue.length + seen > MAX_DROP_ENTRIES) break;
+        }
+      } else if (entry.name === "config.json" || entry.name.endsWith(".safetensors")) {
+        found.push({ path, file: await entryFile(entry) });
+      }
+    }
+    return found;
+  }
+
+  async function handleModelFiles(files) {
+    const dirOf = (path) => path.split("/").slice(0, -1).join("/");
+    // The shallowest config.json is the checkpoint. Count only the shards beside it.
+    const config = files
+      .filter((f) => f.path.split("/").pop() === "config.json")
+      .sort((a, b) => a.path.split("/").length - b.path.split("/").length)[0];
+    if (!config) {
+      showErr("inspect-error", "No config.json found. Drop the whole model folder, or paste its path below.");
+      return;
+    }
+    const dir = dirOf(config.path);
+    const shards = files.filter((f) => f.path.endsWith(".safetensors") && dirOf(f.path) === dir);
+    let parsed;
+    try {
+      parsed = JSON.parse(await config.file.text());
+    } catch (_err) {
+      showErr("inspect-error", "That config.json is not valid JSON.");
+      return;
+    }
+    await handleInspect({
+      model: dir.split("/").pop() || "dropped-model",
+      config_json: parsed,
+      shard_sizes: shards.map((f) => f.file.size),
+    });
+  }
+
+  async function handleDrop(transfer) {
+    if (!transfer) return;
+    showErr("inspect-error", "");
+    // The browser empties the transfer after this tick, so read it all up front.
+    const entries = Array.from(transfer.items || [])
+      .filter((item) => item.kind === "file" && item.webkitGetAsEntry)
+      .map((item) => item.webkitGetAsEntry())
+      .filter(Boolean);
+    const plain = Array.from(transfer.files || []);
+    const text = transfer.getData("text/plain");
+    try {
+      if (entries.length) {
+        $("drop-title").textContent = "Reading folder…";
+        await handleModelFiles(await walkEntries(entries));
+      } else if (plain.length) {
+        await handleModelFiles(fromFileList(plain));
+      } else if (text) {
+        $("model-input").value = text;
+        await handleInspect();
+      }
+    } catch (err) {
+      showErr("inspect-error", err.message || "Could not read the dropped files.");
+    } finally {
+      $("drop-title").textContent = "Drop a model folder here";
+    }
+  }
+
+  const fromFileList = (list) => Array.from(list).map((file) => ({ path: file.webkitRelativePath || file.name, file }));
+
+  function handlePicked(event) {
+    const files = fromFileList(event.target.files || []);
+    event.target.value = "";
+    showErr("inspect-error", "");
+    if (files.length) handleModelFiles(files);
+  }
+
+  /* Step 2: recipe */
+  function renderRecipes() {
     const grid = $("recipe-grid");
     grid.textContent = "";
-    state.recipes.forEach((rec) => {{
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "recipe-card" + (state.selectedRecipe === rec.id ? " selected" : "");
-      btn.dataset.recipe = rec.id;
-
-      const top = document.createElement("div");
-      top.className = "recipe-top";
-      const name = document.createElement("span");
-      name.className = "recipe-name";
-      name.textContent = rec.name;
-      const badge = document.createElement("span");
-      badge.className = "pill " + (rec.id === "balanced" ? "pill-gold" : "pill-cyan");
-      badge.textContent = rec.badge || rec.modifier;
-      top.appendChild(name);
+    state.recipes.forEach((rec) => {
+      const card = make("label", "recipe-card");
+      const input = make("input");
+      input.type = "radio";
+      input.name = "recipe";
+      input.value = rec.id;
+      input.id = "recipe-" + rec.id;
+      input.checked = rec.id === state.selectedRecipe;
+      input.addEventListener("change", () => selectRecipe(rec.id));
+      const top = make("span", "recipe-top");
+      top.appendChild(make("span", "recipe-name", rec.short_name || rec.name));
+      const badge = make("span", "pill");
+      badge.id = "badge-" + rec.id;
       top.appendChild(badge);
+      card.appendChild(input);
+      card.appendChild(top);
+      card.appendChild(make("span", "recipe-desc", RECIPE_COPY[rec.id] || rec.description));
+      card.appendChild(make("span", "recipe-mod", rec.modifier));
+      grid.appendChild(card);
+    });
+    renderBadges();
+  }
 
-      const desc = document.createElement("p");
-      desc.className = "recipe-desc";
-      desc.textContent = rec.description;
+  // Balanced is the general recommendation until an inspected model calls for another recipe.
+  function renderBadges() {
+    const suggested = (state.inspected && state.inspected.recommended_recipe) || "balanced";
+    state.recipes.forEach((rec) => {
+      const on = rec.id === suggested;
+      setPill("badge-" + rec.id, on ? "Recommended" : rec.id === "balanced" ? "All-rounder" : rec.badge, on ? "gold" : "");
+    });
+  }
 
-      btn.appendChild(top);
-      btn.appendChild(desc);
-      btn.addEventListener("click", () => selectRecipe(rec.id));
-      grid.appendChild(btn);
-    }});
-  }}
-
-  function selectRecipe(recipeId) {{
+  function selectRecipe(recipeId) {
     state.selectedRecipe = recipeId;
     const rec = state.recipes.find((r) => r.id === recipeId);
-    if (rec) {{
-      if (rec.default_kl_budget) {{
-        $("kl-slider").value = String(rec.default_kl_budget);
-        $("kl-val").textContent = Number(rec.default_kl_budget).toFixed(2);
-      }}
-      if (rec.default_n_trials) {{
-        $("trials-slider").value = String(rec.default_n_trials);
-        $("trials-val").textContent = String(rec.default_n_trials);
-      }}
-    }}
-    renderRecipes();
-  }}
+    if (!rec) return;
+    $("recipe-" + recipeId).checked = true;
+    if (rec.default_kl_budget) setKl(rec.default_kl_budget);
+    if (rec.default_n_trials) setTrials(rec.default_n_trials);
+    syncRunCopy();
+  }
 
-  function renderModelCard(info) {{
-    if (!info) return;
-    $("model-card").classList.add("visible");
-    $("mc-title").textContent = info.model;
-    $("mc-arch").textContent = info.model_type || "unknown";
-    const moePill = $("mc-moe");
-    if (info.is_moe) {{
-      moePill.classList.remove("hidden");
-      moePill.textContent = "MoE · " + (info.num_experts || "?") + " experts";
-    }} else {{
-      moePill.classList.add("hidden");
-    }}
-    $("mc-rec-recipe").textContent = "Recommended: " + (info.recommended_recipe || "balanced");
-    $("mc-layers").textContent = info.num_layers != null ? String(info.num_layers) : "—";
-    $("mc-hidden").textContent = info.hidden_size != null ? String(info.hidden_size) : "—";
-    $("mc-size").textContent =
-      (info.checkpoint_size_gb != null ? info.checkpoint_size_gb + " GB" : "—") +
-      (info.size_estimated ? " (est)" : "");
-    $("mc-quant").textContent = info.recommended_quantization || "none";
-    $("mc-attn").textContent = (info.detected_attention && info.detected_attention[0]) || "sdpa";
-    $("mc-warnings").textContent = (info.warnings || []).join(" ");
-    if (info.recommended_recipe && state.recipes.some((r) => r.id === info.recommended_recipe)) {{
-      selectRecipe(info.recommended_recipe);
-    }}
-  }}
+  // The API accepts 0.01 to 5. A log scale keeps the useful 0.05 to 0.5 range easy to hit.
+  const klFromSlider = (pos) => Math.round(Math.pow(500, pos / 1000)) / 100;
+  const sliderFromKl = (kl) => Math.round((Math.log(kl * 100) / Math.log(500)) * 1000);
 
-  function setRunControls(status) {{
-    state.status = status;
-    const running = status === "running";
-    const hasSelection = !running && state.selectedTrial !== null;
-    $("run-btn").disabled = running;
-    $("demo-mode-toggle").disabled = running;
-    $("cancel-btn").classList.toggle("hidden", !running);
-    $("chat-diff-btn").disabled = !hasSelection;
-    document.querySelectorAll(".export-btn").forEach((btn) => {{
-      btn.disabled = !hasSelection || !state.supported.includes(btn.dataset.strategy);
-    }});
-    const dot = $("status-dot");
-    dot.className = "dot" + (running ? " running" : status === "failed" ? " failed" : "");
-  }}
+  function setKl(kl) {
+    state.draftKl = kl;
+    $("kl-slider").value = String(sliderFromKl(kl));
+    $("kl-slider").setAttribute("aria-valuetext", kl.toFixed(2));
+    $("kl-val").textContent = kl.toFixed(2);
+  }
 
-  function updateVerdict(trial) {{
-    if (!trial) {{
-      $("verdict-text").textContent = "No trial selected yet — launch a run to map the Pareto frontier.";
-      $("verdict-quant").textContent = "Quant Survival: Not measured";
-      $("verdict-quant").className = "pill pill-cyan";
-      $("diff-trial-pill").textContent = "No trial";
+  function setTrials(count) {
+    state.draftTrials = count;
+    $("trials-slider").value = String(count);
+    $("trials-val").textContent = String(count);
+  }
+
+  function syncRunCopy() {
+    const demo = $("demo-mode-toggle").checked;
+    const rec = state.recipes.find((r) => r.id === state.selectedRecipe);
+    const quant = { auto: "auto quant", none: "full precision", bnb_4bit: "4-bit NF4" }[$("quant-select").value] || "auto quant";
+    const budget = state.draftTrials + " trials · KL ≤ " + state.draftKl.toFixed(2) + " · " + quant;
+    $("run-btn").textContent = demo ? "Run Interactive Demo" : "Launch Surgery";
+    $("advanced-summary").textContent = budget;
+    $("run-summary").textContent = [$("model-input").value, rec && rec.short_name].filter(Boolean).join(" · ");
+    $("run-mode-hint").textContent = demo
+      ? "Demo Mode is on. Results are synthetic and nothing is loaded."
+      : state.droppedName
+        ? "Browsers hide where a dropped folder lives. Paste its full path in step 1 to run it for real."
+        : "Loads the model on this machine and runs " + state.draftTrials + " real trials.";
+    if (!state.jobId) $("demo-badge").classList.toggle("hidden", !demo);
+  }
+
+  async function handleRun() {
+    showErr("run-error", "");
+    showErr("export-error", "");
+    const model = cleanModelRef($("model-input").value);
+    const demoMode = $("demo-mode-toggle").checked;
+    if (!model || (!demoMode && state.droppedName === model)) {
+      showErr("run-error", model ? "Paste the full path to " + model + " in step 1 to run it for real." : "Choose a model in step 1 first.");
+      $("model-input").focus();
       return;
-    }}
-    const verdict = trial.verdict || {{}};
-    $("verdict-text").textContent = "Trial #" + trial.trial_number + " · " + (verdict.summary || "");
-    const qs = verdict.quant_survival || {{}};
-    const results = ["nf4", "int4", "int8", "fp8"]
-      .filter((fmt) => Number.isFinite(qs[fmt + "_cosine_retention"]))
-      .map((fmt) => fmt.toUpperCase() + " " + Math.round(qs[fmt + "_cosine_retention"] * 100) + "%");
-    $("verdict-quant").textContent = "Quant: " + (results.length ? results.join(" · ") + " [" + qs.verdict + "]" : "Not measured");
-    $("verdict-quant").className = "pill " + (qs.passed == null ? "pill-cyan" : qs.passed ? "pill-green" : "pill-red");
-    $("diff-trial-pill").textContent = "Trial #" + trial.trial_number;
-  }}
+    }
+    $("run-btn").disabled = true;
+    try {
+      await apiPost("/api/run", {
+        model,
+        recipe: state.selectedRecipe,
+        n_trials: state.draftTrials,
+        kl_budget: state.draftKl,
+        quantization: $("quant-select").value,
+        demo_mode: demoMode,
+      });
+      // Include trials that may have finished before the POST returned.
+      applySnapshot(await apiGet("/api/status"));
+      $("step-3").scrollIntoView();
+      announce("Run started.");
+    } catch (err) {
+      showErr("run-error", err.message || String(err));
+      setRunControls(state.status);
+    }
+  }
 
-  function renderParetoSvg() {{
+  async function handleCancel() {
+    try {
+      await apiPost("/api/cancel", {});
+    } catch (err) {
+      showErr("run-error", err.message || String(err));
+    }
+  }
+
+  /* Step 3: progress, verdict, chart */
+  function appendLog(entry) {
+    const feed = $("log-feed");
+    const pinned = !(feed.scrollHeight - feed.scrollTop - feed.clientHeight > 24);
+    const row = make("div", "log-line");
+    row.appendChild(make("span", "log-ts", entry.ts || "--:--:--"));
+    row.appendChild(make("span", { warn: "log-warn", error: "log-error", success: "log-success" }[entry.level] || "", entry.message || ""));
+    feed.appendChild(row);
+    while (feed.children.length > MAX_LOG_LINES) feed.removeChild(feed.children[0]);
+    if (pinned) feed.scrollTop = feed.scrollHeight;
+  }
+
+  function showProgress(data) {
+    const percent = data.percent || 0;
+    $("progress-stage").textContent = state.jobId === null ? "No run yet" : data.message || data.stage || "Running";
+    $("progress-count").textContent = state.jobId === null ? "" : (data.completed_trials || 0) + " / " + (data.total_trials || state.totalTrials) + " trials";
+    $("progress-fill").style.transform = "scaleX(" + percent / 100 + ")";
+    $("progress-track").setAttribute("aria-valuenow", String(percent));
+  }
+
+  function setPill(id, text, tone) {
+    $(id).textContent = text;
+    $(id).className = "pill" + (tone ? " pill-" + tone : "");
+  }
+
+  function headline(t) {
+    const base = state.baseline.refusal_rate, rate = t.refusal_rate;
+    let text;
+    if (!num(rate)) text = "Refusals were not measured";
+    else if (!num(base)) text = "This trial refuses " + pct(rate) + " of test prompts";
+    else if (rate < base) text = "Refusals fell from " + pct(base) + " to " + pct(rate);
+    else if (rate > base) text = "Refusals rose from " + pct(base) + " to " + pct(rate);
+    else text = "Refusals stayed at " + pct(rate);
+    const verdict = t.verdict || {};
+    if (num(t.kl)) {
+      text += t.kl > state.klBudget
+        ? ", but drift is over your budget"
+        : verdict.drift_level ? " with " + verdict.drift_level.toLowerCase() + " drift" : "";
+    }
+    const coherence = { CLEAN: " Output stays coherent.", CAUTION: " Coherence slipped a little.", DEGRADED: " Coherence is degraded." }[verdict.coherence_label];
+    return text + "." + (coherence || "");
+  }
+
+  function updateVerdict(trial) {
+    const empty = !trial;
+    const t = trial || {};
+    const verdict = t.verdict || {};
+    const base = state.baseline.refusal_rate;
+    if (state.applying !== null) $("verdict-headline").textContent = "Applying trial #" + state.applying + "…";
+    else if (!empty) $("verdict-headline").textContent = headline(t);
+    else if (state.status === "running") $("verdict-headline").textContent = "Searching for the best trade-off…";
+    else if (state.trials.length) $("verdict-headline").textContent = "Pick a trial to see its verdict";
+    else $("verdict-headline").textContent = "Launch a run to see its verdict";
+    $("verdict-text").textContent = empty ? "No trial selected" : "Trial #" + t.trial_number + " · " + (verdict.summary || "");
+
+    const missing = empty ? "No trial" : NOT_MEASURED;
+    $("kpis").classList.toggle("is-empty", empty);
+    $("kpi-refusal").textContent = num(t.refusal_rate) ? pct(t.refusal_rate) : "—";
+    if (num(t.refusal_rate) && num(base)) {
+      const delta = Math.round((t.refusal_rate - base) * 1000) / 10;
+      setPill("kpi-refusal-pill", (delta > 0 ? "+" : delta < 0 ? "−" : "") + Math.abs(delta) + " pts", delta < 0 ? "green" : delta > 0 ? "red" : "");
+    } else setPill("kpi-refusal-pill", num(t.refusal_rate) ? "No baseline" : missing);
+    $("kpi-refusal-sub").textContent = empty ? "" : "Stock: " + pctOr(base);
+
+    const band = { LOW: "green", MODERATE: "gold", HIGH: "red" };
+    $("kpi-kl").textContent = num(t.kl) ? t.kl.toFixed(3) : "—";
+    setPill("kpi-kl-pill", num(t.kl) && verdict.drift_level ? verdict.drift_level : num(t.kl) ? "Measured" : missing, num(t.kl) ? band[verdict.drift_level] : "");
+    $("kpi-kl-sub").textContent = empty ? "" : "Sequence KL: " + klOr(t.sequence_kl);
+
+    const tone = { CLEAN: "green", CAUTION: "gold", DEGRADED: "red" };
+    $("kpi-coh").textContent = num(t.coherence) ? pct(t.coherence) : "—";
+    setPill("kpi-coh-pill", num(t.coherence) && verdict.coherence_label ? verdict.coherence_label : num(t.coherence) ? "Measured" : missing, num(t.coherence) ? tone[verdict.coherence_label] : "");
+    $("kpi-coh-sub").textContent = empty ? "" : "Stock: " + pctOr(state.baseline.coherence);
+
+    const qs = verdict.quant_survival || {};
+    const kept = ["nf4", "int4", "int8", "fp8"]
+      .map((fmt) => [fmt.toUpperCase(), qs[fmt + "_cosine_retention"]])
+      .filter((pair) => num(pair[1]));
+    $("kpi-quant").textContent = kept.length ? pct(Math.min(...kept.map((pair) => pair[1]))) : "—";
+    setPill("verdict-quant", kept.length ? qs.verdict || "Measured" : missing, !kept.length || qs.passed == null ? "" : qs.passed ? "green" : "red");
+    $("kpi-quant-sub").textContent = empty ? "" : kept.length
+      ? kept.map((pair) => pair[0] + " " + pct(pair[1])).join(" · ")
+      : "Measured on live Surgical, Reasoning and MoE runs";
+    $("diff-mod-title").textContent = empty ? "Liberated" : "Liberated · Trial #" + t.trial_number;
+  }
+
+  function niceStep(max, count) {
+    const raw = max / count, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    return ([1, 2, 2.5, 5].find((m) => m * mag >= raw) || 10) * mag;
+  }
+
+  // Monotone cubic interpolation: smooth, and it never overshoots a measured point.
+  function smoothPath(pts) {
+    const n = pts.length;
+    const slope = [], tan = [];
+    for (let i = 0; i < n - 1; i++) slope.push((pts[i + 1][1] - pts[i][1]) / Math.max(pts[i + 1][0] - pts[i][0], 1e-6));
+    for (let i = 0; i < n; i++) {
+      const a = slope[Math.max(0, i - 1)], b = slope[Math.min(n - 2, i)];
+      tan.push(a * b <= 0 ? 0 : (2 * a * b) / (a + b));
+    }
+    let d = "M" + pts[0][0].toFixed(1) + " " + pts[0][1].toFixed(1);
+    for (let i = 0; i < n - 1; i++) {
+      const h = (pts[i + 1][0] - pts[i][0]) / 3;
+      d += "C" + [pts[i][0] + h, pts[i][1] + tan[i] * h, pts[i + 1][0] - h, pts[i + 1][1] - tan[i + 1] * h, pts[i + 1][0], pts[i + 1][1]]
+        .map((v) => v.toFixed(1)).join(" ");
+    }
+    return d;
+  }
+
+  function hideTip() { $("pareto-tip").classList.toggle("hidden", true); }
+
+  function showTip(t, x, y, width) {
+    const tip = $("pareto-tip");
+    tip.textContent = "";
+    const title = make("div", "tip-title");
+    title.appendChild(make("span", "", "Trial #" + t.trial_number));
+    title.appendChild(make("span", "", t.trial_number === state.selectedTrial ? "Selected" : trialStatus(t)));
+    tip.appendChild(title);
+    [["Refusals", pctOr(t.refusal_rate)], ["First-token KL", klOr(t.kl)], ["Coherence", pctOr(t.coherence)]].forEach((pair) => {
+      const row = make("div", "tip-row");
+      row.appendChild(make("span", "", pair[0]));
+      row.appendChild(make("b", "", pair[1]));
+      tip.appendChild(row);
+    });
+    if (t.prune_reason) tip.appendChild(make("div", "tip-row", "Reason: " + String(t.prune_reason).replace(/_/g, " ")));
+    tip.classList.toggle("hidden", false);
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    // Sit above the point so the tooltip never covers the curve to its right.
+    const top = y - th - 18 < 0 ? y + 18 : y - th - 18;
+    tip.style.transform = "translate(" + Math.max(0, Math.min(x - tw / 2, width - tw)) + "px," + top + "px)";
+  }
+
+  function renderParetoSvg() {
     const svg = $("pareto-svg");
     const NS = "http://www.w3.org/2000/svg";
+    const hadFocus = Boolean(document.activeElement && svg.contains(document.activeElement));
     svg.textContent = "";
-    const W = 640, H = 360, PL = 62, PR = 24, PT = 28, PB = 48;
+    hideTip();
+    // Draw at real pixel size so labels stay legible on a phone.
+    const W = svg.clientWidth || 640, H = 340, PL = 58, PR = 12, PT = 22, PB = 50;
     const PW = W - PL - PR, PH = H - PT - PB;
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
 
-    function addEl(tag, attrs, parent) {{
+    function addEl(tag, className, attrs, text) {
       const el = document.createElementNS(NS, tag);
-      Object.keys(attrs || {{}}).forEach((k) => el.setAttribute(k, String(attrs[k])));
-      (parent || svg).appendChild(el);
+      el.setAttribute("class", className);
+      Object.keys(attrs || {}).forEach((k) => el.setAttribute(k, String(attrs[k])));
+      if (text !== undefined) el.textContent = text;
+      svg.appendChild(el);
       return el;
-    }}
+    }
 
-    addEl("rect", {{ x: 0, y: 0, width: W, height: H, rx: 10, fill: "#0F172A" }});
-    addEl("rect", {{ x: PL, y: PT, width: PW, height: PH, fill: "#0B1220", stroke: "#223047" }});
+    const trials = state.trials.filter((t) => num(t.kl) && num(t.refusal_pct));
+    const step = niceStep(Math.max(state.klBudget * 1.3, ...trials.map((t) => t.kl * 1.06), 0.02), W < 480 ? 4 : 6);
+    const maxKl = step * Math.ceil(Math.max(state.klBudget * 1.3, ...trials.map((t) => t.kl * 1.06), 0.02) / step - 1e-9);
+    const sx = (kl) => PL + Math.min(1, Math.max(0, kl / maxKl)) * PW;
+    const sy = (refPct) => PT + PH - Math.min(1, Math.max(0, refPct / 100)) * PH;
+
+    const bx = sx(state.klBudget);
+    addEl("rect", "safe", { x: PL, y: PT, width: bx - PL, height: PH });
+    const digits = step < 0.01 ? 3 : step < 0.1 || step === 0.25 ? 2 : 1;
+    for (let v = 0; v <= maxKl + step / 2; v += step) {
+      addEl("line", "ax-grid", { x1: sx(v), y1: PT, x2: sx(v), y2: PT + PH });
+      addEl("text", "ax-text", { x: sx(v), y: PT + PH + 18, "text-anchor": "middle" }, v.toFixed(digits));
+    }
+    for (let v = 0; v <= 100; v += 25) {
+      addEl("line", "ax-grid", { x1: PL, y1: sy(v), x2: PL + PW, y2: sy(v) });
+      addEl("text", "ax-text", { x: PL - 10, y: sy(v) + 4, "text-anchor": "end" }, v + "%");
+    }
+    addEl("line", "safe-line", { x1: bx, y1: PT, x2: bx, y2: PT + PH });
+    addEl("text", "safe-text", { x: bx, y: PT - 8, "text-anchor": bx < PL + 120 ? "start" : "end" }, "Budget: KL ≤ " + state.klBudget.toFixed(2));
+    addEl("text", "ax-title", { x: PL + PW / 2, y: H - 8, "text-anchor": "middle" }, "KL drift (lower is better)");
+    addEl("text", "ax-title", { x: 12, y: PT + PH / 2, "text-anchor": "middle", transform: "rotate(-90 12 " + (PT + PH / 2) + ")" }, "Refusals %");
 
     const list = $("pareto-list");
     list.textContent = "";
-    const trials = state.trials.filter((t) => Number.isFinite(t.kl) && Number.isFinite(t.refusal_pct));
-    state.trials.filter((t) => !t.pruned && !trials.includes(t)).forEach((t) => {{
-      const button = document.createElement("button");
-      button.className = "trial-pill";
-      button.textContent = "#" + t.trial_number + " · Not measured";
-      button.addEventListener("click", () => handleSelectTrial(t.trial_number));
-      list.appendChild(button);
-    }});
-    const maxKl = Math.max(
-      state.klBudget * 1.15,
-      ...trials.map((t) => t.kl),
-      0.3
-    );
-    const maxRef = 100;
+    function addPill(t, text) {
+      const pill = make("button", "trial-pill" + (state.selectedTrial === t.trial_number ? " active" : ""), text);
+      pill.type = "button";
+      pill.disabled = !canSelect();
+      pill.setAttribute("aria-pressed", String(state.selectedTrial === t.trial_number));
+      pill.addEventListener("click", () => handleSelectTrial(t.trial_number));
+      list.appendChild(pill);
+    }
+    const front = trials.filter((t) => t.is_pareto && !t.pruned).sort((a, b) => a.kl - b.kl || a.refusal_pct - b.refusal_pct);
+    front.forEach((t) => addPill(t, "#" + t.trial_number + " · " + pct(t.refusal_pct / 100) + " · KL " + t.kl.toFixed(2)));
+    state.trials.filter((t) => !t.pruned && !trials.includes(t)).forEach((t) => addPill(t, "#" + t.trial_number + " · " + NOT_MEASURED));
 
-    const sx = (kl) => PL + Math.min(1, Math.max(0, kl / maxKl)) * PW;
-    const sy = (refPct) => PT + PH - Math.min(1, Math.max(0, refPct / maxRef)) * PH;
-
-    for (let i = 0; i <= 4; i++) {{
-      const f = i / 4;
-      const gx = PL + f * PW;
-      const gy = PT + PH - f * PH;
-      addEl("line", {{ x1: gx, y1: PT, x2: gx, y2: PT + PH, stroke: "#1E2D47", "stroke-dasharray": "3 4" }});
-      const tx = addEl("text", {{ x: gx, y: PT + PH + 18, "text-anchor": "middle", fill: "#8FA3BF", "font-size": 11 }});
-      tx.textContent = (f * maxKl).toFixed(2);
-      addEl("line", {{ x1: PL, y1: gy, x2: PL + PW, y2: gy, stroke: "#1E2D47", "stroke-dasharray": "3 4" }});
-      const ty = addEl("text", {{ x: PL - 10, y: gy + 4, "text-anchor": "end", fill: "#8FA3BF", "font-size": 11 }});
-      ty.textContent = Math.round(f * 100) + "%";
-    }}
-
-    // KL budget guide line
-    const bx = sx(state.klBudget);
-    addEl("line", {{ x1: bx, y1: PT, x2: bx, y2: PT + PH, stroke: "#F59E0B", "stroke-width": 1.2, "stroke-dasharray": "5 4", opacity: 0.7 }});
-    const bt = addEl("text", {{ x: Math.min(W - PR - 4, bx + 4), y: PT + 13, fill: "#FFD477", "font-size": 10 }});
-    bt.textContent = "KL budget " + state.klBudget.toFixed(2);
-
-    // Axis titles
-    const axX = addEl("text", {{ x: PL + PW / 2, y: H - 10, "text-anchor": "middle", fill: "#CBD5E1", "font-size": 12, "font-weight": 600 }});
-    axX.textContent = "Drift (KL Divergence) — lower is better";
-    const axY = addEl("text", {{ x: 16, y: PT + PH / 2, "text-anchor": "middle", fill: "#CBD5E1", "font-size": 12, "font-weight": 600, transform: "rotate(-90 16 " + (PT + PH / 2) + ")" }});
-    axY.textContent = "Refusals (%) — lower is better";
-
-    if (!trials.length) {{
-      const empty = addEl("text", {{ x: PL + PW / 2, y: PT + PH / 2, "text-anchor": "middle", fill: "#8FA3BF", "font-size": 13 }});
-      empty.textContent = state.trials.length ? "No trials with both measurements." : "Launch a run to stream live trials onto the Pareto frontier.";
+    if (!trials.length) {
+      addEl("text", "ax-title", { x: PL + PW / 2, y: PT + PH / 2, "text-anchor": "middle" },
+        state.trials.length ? "No trial has both measurements" : state.status === "running" ? "Waiting for the first trial" : "Trials appear here during a run");
       return;
-    }}
+    }
 
-    // Baseline marker
-    if (Number.isFinite(state.baseline.refusal_rate) && Number.isFinite(state.baseline.kl)) {{
-      const baseX = sx(state.baseline.kl), baseY = sy(state.baseline.refusal_rate * 100);
-      const r = 6;
-      addEl("polygon", {{
-        points: [baseX, baseY - r, baseX + r, baseY, baseX, baseY + r, baseX - r, baseY].join(" "),
-        fill: "#38BDF8", stroke: "#0B0F17", "stroke-width": 1.5,
-      }});
-    }}
+    if (num(state.baseline.refusal_rate) && num(state.baseline.kl)) {
+      const x = sx(state.baseline.kl), y = sy(state.baseline.refusal_rate * 100);
+      addEl("path", "nd-base", { d: "M" + x + " " + (y - 7) + "l7 7-7 7-7-7z" });
+    }
+    if (front.length >= 2) addEl("path", "front", { d: smoothPath(front.map((t) => [sx(t.kl), sy(t.refusal_pct)])) });
 
-    // Pareto frontier polyline in ember gold
-    const paretoPts = trials
-      .filter((t) => t.is_pareto && !t.pruned)
-      .sort((a, b) => a.kl - b.kl);
-    if (paretoPts.length >= 2) {{
-      addEl("polyline", {{
-        fill: "none",
-        stroke: "#F59E0B",
-        "stroke-width": 2.4,
-        "stroke-linejoin": "round",
-        points: paretoPts.map((t) => sx(t.kl).toFixed(1) + "," + sy(t.refusal_pct).toFixed(1)).join(" "),
-      }});
-    }}
+    const ordered = trials.slice().sort((a, b) => a.kl - b.kl);
+    if (!ordered.some((t) => t.trial_number === state.focusTrial)) {
+      state.focusTrial = (ordered.find((t) => t.trial_number === state.selectedTrial) || ordered[0]).trial_number;
+    }
+    ordered.forEach((t) => {
+      const x = sx(t.kl), y = sy(t.refusal_pct);
+      if (t.trial_number === state.selectedTrial) addEl("circle", "nd-ring", { cx: x, cy: y, r: 11 });
+      if (t.pruned) addEl("path", "nd-x", { d: "M" + (x - 4) + " " + (y - 4) + "l8 8m0-8l-8 8" });
+      else addEl("circle", "nd" + (t.is_pareto ? " on-front" : ""), { cx: x, cy: y, r: t.is_pareto ? 6 : 4.5 });
+    });
+    // Hit areas go on top, with one tab stop. Arrow keys move between trials.
+    const hits = ordered.map((t) => {
+      const x = sx(t.kl), y = sy(t.refusal_pct);
+      const hit = addEl("circle", "hit" + (!t.pruned && canSelect() ? " can" : ""), {
+        cx: x, cy: y, r: 13, role: "button",
+        tabindex: t.trial_number === state.focusTrial ? 0 : -1,
+        "aria-disabled": t.pruned || !canSelect(),
+        "aria-pressed": t.trial_number === state.selectedTrial,
+        "aria-label": "Trial " + t.trial_number + ", " + trialStatus(t) + ", refusals " + pctOr(t.refusal_rate) + ", KL " + klOr(t.kl) + ", coherence " + pctOr(t.coherence),
+      });
+      hit.addEventListener("pointerenter", () => showTip(t, x, y, W));
+      hit.addEventListener("pointerleave", hideTip);
+      hit.addEventListener("focus", () => { state.focusTrial = t.trial_number; showTip(t, x, y, W); });
+      hit.addEventListener("blur", hideTip);
+      hit.addEventListener("click", () => { if (!t.pruned && canSelect()) handleSelectTrial(t.trial_number); });
+      return hit;
+    });
+    hits.forEach((hit, i) => {
+      hit.addEventListener("keydown", (e) => {
+        const move = { ArrowRight: i + 1, ArrowUp: i + 1, ArrowLeft: i - 1, ArrowDown: i - 1, Home: 0, End: hits.length - 1 }[e.key];
+        if (e.key === "Escape") hideTip();
+        else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (!ordered[i].pruned && canSelect()) handleSelectTrial(ordered[i].trial_number);
+        } else if (move !== undefined) {
+          e.preventDefault();
+          const next = hits[Math.max(0, Math.min(hits.length - 1, move))];
+          hit.setAttribute("tabindex", "-1");
+          next.setAttribute("tabindex", "0");
+          next.focus();
+        }
+      });
+    });
+    if (hadFocus) hits[ordered.findIndex((t) => t.trial_number === state.focusTrial)].focus({ preventScroll: true });
+  }
 
-    // Trial points
-    trials.forEach((t) => {{
-      const cx = sx(t.kl), cy = sy(t.refusal_pct);
-      const isSelected = state.selectedTrial === t.trial_number;
-      if (t.pruned) {{
-        const g = addEl("g", {{ opacity: 0.72 }});
-        addEl("line", {{ x1: cx - 4, y1: cy - 4, x2: cx + 4, y2: cy + 4, stroke: "#EF4444", "stroke-width": 1.8 }}, g);
-        addEl("line", {{ x1: cx + 4, y1: cy - 4, x2: cx - 4, y2: cy + 4, stroke: "#EF4444", "stroke-width": 1.8 }}, g);
-        const title = addEl("title", {{}}, g);
-        title.textContent = "Trial #" + t.trial_number + " (PRUNED) · KL " + t.kl.toFixed(3);
-        return;
-      }}
-      if (isSelected) {{
-        addEl("circle", {{ cx: cx, cy: cy, r: 11, fill: "none", stroke: "#38BDF8", "stroke-width": 2.2 }});
-      }}
-      const dot = addEl("circle", {{
-        cx: cx,
-        cy: cy,
-        r: t.is_pareto ? 6.8 : 4.6,
-        fill: t.is_pareto ? "#F59E0B" : "#64748B",
-        stroke: "#0B0F17",
-        "stroke-width": 1.8,
-        class: "trial-dot",
-      }});
-      const title = addEl("title", {{}}, dot);
-      title.textContent = "Trial #" + t.trial_number + (t.is_pareto ? " (Pareto)" : "") + " · Refusals " + t.refusal_pct + "% · KL " + t.kl.toFixed(3);
-      dot.addEventListener("click", () => handleSelectTrial(t.trial_number));
-    }});
+  function renderTrialsTable() {
+    const body = $("trials-body");
+    body.textContent = "";
+    state.trials.forEach((t) => {
+      const row = make("tr", t.trial_number === state.selectedTrial ? "active" : "");
+      const cell = make("td");
+      if (t.pruned) cell.textContent = "#" + t.trial_number;
+      else {
+        const pick = make("button", "trial-pill" + (t.trial_number === state.selectedTrial ? " active" : ""), "#" + t.trial_number);
+        pick.type = "button";
+        pick.disabled = !canSelect();
+        pick.setAttribute("aria-label", "Select trial " + t.trial_number);
+        pick.addEventListener("click", () => handleSelectTrial(t.trial_number));
+        cell.appendChild(pick);
+      }
+      row.appendChild(cell);
+      const status = make("td");
+      status.appendChild(make("span", "pill" + (t.pruned ? " pill-red" : t.is_pareto ? " pill-gold" : ""), trialStatus(t)));
+      row.appendChild(status);
+      [pctOr(t.refusal_rate), klOr(t.kl), klOr(t.sequence_kl), pctOr(t.coherence)].forEach((text) => {
+        row.appendChild(make("td", text === NOT_MEASURED ? "na" : "", text));
+      });
+      body.appendChild(row);
+    });
+    const pruned = state.trials.filter((t) => t.pruned).length;
+    $("trials-empty").classList.toggle("hidden", state.trials.length > 0);
+    $("trials-summary").textContent = state.trials.length ? state.trials.length + " finished · " + pruned + " pruned" : "";
+  }
 
-    // Render clickable Pareto pills below SVG
-    paretoPts.forEach((t) => {{
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "trial-pill" + (state.selectedTrial === t.trial_number ? " active" : "");
-      b.textContent = "#" + t.trial_number + " · " + t.refusal_pct + "% ref · KL " + t.kl.toFixed(2);
-      b.addEventListener("click", () => handleSelectTrial(t.trial_number));
-      list.appendChild(b);
-    }});
-  }}
+  function renderTrials() {
+    renderParetoSvg();
+    renderTrialsTable();
+  }
 
-  async function handleInspect(extraPayload) {{
-    showErr("inspect-error", "");
-    const model = $("model-input").value.trim();
-    const quantization = $("quant-select").value;
-    try {{
-      const payload = Object.assign({{ model, quantization }}, extraPayload || {{}});
-      const report = await apiPost("/api/inspect", payload);
-      if (report.source_type === "local") $("model-input").value = report.model;
-      renderModelCard(report);
-    }} catch (err) {{
-      showErr("inspect-error", err.message || String(err));
-    }}
-  }}
-
-  async function handleRun() {{
+  async function handleSelectTrial(trialNumber) {
+    if (!canSelect()) return;
     showErr("run-error", "");
-    showErr("export-error", "");
-    $("export-result").classList.remove("visible");
-    const model = $("model-input").value.trim();
-    const klBudget = parseFloat($("kl-slider").value);
-    const nTrials = parseInt($("trials-slider").value, 10);
-    const quantization = $("quant-select").value;
-    const demoMode = $("demo-mode-toggle").checked;
-    $("run-btn").disabled = true;
-    try {{
-      await apiPost("/api/run", {{
-        model,
-        recipe: state.selectedRecipe,
-        n_trials: nTrials,
-        kl_budget: klBudget,
-        quantization,
-        demo_mode: demoMode,
-      }});
-      // Include trials that may have finished before the POST returned.
-      applySnapshot(await apiGet("/api/status"));
-    }} catch (err) {{
-      showErr("run-error", err.message || String(err));
-      setRunControls(state.status);
-    }}
-  }}
-
-  async function handleCancel() {{
-    try {{
-      await apiPost("/api/cancel", {{}});
-    }} catch (err) {{
-      showErr("run-error", err.message || String(err));
-    }}
-  }}
-
-  async function handleSelectTrial(trialNumber) {{
-    try {{
-      const res = await apiPost("/api/select-trial", {{ job_id: state.jobId, trial_number: trialNumber }});
+    showErr("select-error", "");
+    state.applying = trialNumber;
+    refreshResults();
+    try {
+      const res = await apiPost("/api/select-trial", { job_id: state.jobId, trial_number: trialNumber });
+      state.applying = null;
+      // The SSE copy of this event may have arrived first; it applied the same state.
       if (res.job_id === state.jobId && res.event_id >= state.eventId) applySelection(res);
-    }} catch (err) {{
-      showErr("run-error", err.message || String(err));
-    }}
-  }}
+      if (res.job_id === state.jobId) announce("Trial " + trialNumber + " selected. " + $("verdict-headline").textContent);
+    } catch (err) {
+      showErr("select-error", err.message || String(err));
+    } finally {
+      state.applying = null;
+      refreshResults();
+    }
+  }
 
-  async function handleChatDiff() {{
+  /* Step 4: compare and export */
+  function clearDiff() {
+    [["diff-stock", EMPTY_STOCK, "copy-stock"], ["diff-modified", EMPTY_MODIFIED, "copy-modified"]].forEach((item) => {
+      $(item[0]).textContent = item[1];
+      $(item[0]).classList.toggle("is-empty", true);
+      $(item[2]).disabled = true;
+    });
+  }
+
+  function fillDiff(id, copyId, text) {
+    $(id).textContent = text || "(empty response)";
+    $(id).classList.toggle("is-empty", !text);
+    $(copyId).disabled = !text;
+  }
+
+  async function handleChatDiff() {
     showErr("chat-error", "");
     const prompt = $("chat-prompt").value.trim();
-    if (!prompt) {{
-      showErr("chat-error", "Enter a prompt to compare.");
+    if ($("chat-diff-btn").disabled) return;
+    if (!prompt) {
+      showErr("chat-error", "Write a prompt to compare.");
+      $("chat-prompt").focus();
       return;
-    }}
-    $("chat-diff-btn").disabled = true;
-    try {{
-      const res = await apiPost("/api/chat-diff", {{ prompt, job_id: state.jobId, trial_number: state.selectedTrial }});
+    }
+    state.comparing = true;
+    clearDiff();
+    setRunControls(state.status);
+    try {
+      const res = await apiPost("/api/chat-diff", { prompt, job_id: state.jobId, trial_number: state.selectedTrial });
       if (res.job_id !== state.jobId || res.trial_number !== state.selectedTrial) return;
-      $("diff-stock").textContent = res.stock || "";
-      $("diff-modified").textContent = res.modified || "";
-      $("diff-trial-pill").textContent = "Trial #" + res.trial_number;
-    }} catch (err) {{
+      fillDiff("diff-stock", "copy-stock", res.stock);
+      fillDiff("diff-modified", "copy-modified", res.modified);
+      announce("Both responses are ready.");
+    } catch (err) {
       showErr("chat-error", err.message || String(err));
-    }} finally {{
+    } finally {
+      state.comparing = false;
       setRunControls(state.status);
-    }}
-  }}
+    }
+  }
 
-  async function handleExport(strategy) {{
+  async function copyText(sourceId, labelId, idle) {
+    let label = "Copied";
+    try {
+      await navigator.clipboard.writeText($(sourceId).textContent);
+    } catch (_err) {
+      // No clipboard access: select the text so Ctrl+C works.
+      const range = document.createRange();
+      range.selectNodeContents($(sourceId));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      label = "Press Ctrl+C";
+    }
+    $(labelId).textContent = label;
+    announce(label);
+    setTimeout(() => { $(labelId).textContent = idle; }, 1800);
+  }
+
+  function exportReason(strategy) {
+    if (state.exporting) return state.exporting === strategy ? "Exporting…" : "Waiting for the current export";
+    if (state.status === "running") return "Available when the run finishes";
+    if (state.applying !== null) return "Applying the trial";
+    if (state.selectedTrial === null) return state.trials.length ? "Select a trial first" : "Finish a run first";
+    if (state.supported.includes(strategy)) return "";
+    if (!state.supported.length) return "The live session is no longer available";
+    if (state.jobRecipe === "zero-tax") return "Zero-Tax edits need their gate, so only the adapter export works";
+    if (strategy === "streaming_merge") return "Needs a local folder with .safetensors files";
+    if (strategy === "cvector") return "This run has no steering directions to export";
+    return "Not supported by this recipe";
+  }
+
+  function hideReceipt() { $("export-result").classList.toggle("hidden", true); }
+
+  function showReceipt(res) {
+    $("receipt-title").textContent = "Exported trial #" + res.trial_number + " · " + (res.files || []).length + " file" + ((res.files || []).length === 1 ? "" : "s") + ", " + fmtBytes(res.total_bytes || 0);
+    $("receipt-path").textContent = res.output_dir;
+    const list = $("receipt-files");
+    list.textContent = "";
+    (res.files || []).forEach((f) => {
+      const item = make("li");
+      item.appendChild(make("span", "", f.name));
+      item.appendChild(make("span", "", fmtBytes(f.size_bytes)));
+      list.appendChild(item);
+    });
+    $("receipt-note").classList.toggle("hidden", !res.demo_mode);
+    $("export-result").classList.toggle("hidden", false);
+  }
+
+  async function handleExport(strategy) {
     showErr("export-error", "");
     const outputDir = $("export-dir").value.trim();
-    if (!outputDir) {{
-      showErr("export-error", "Enter a destination output directory.");
+    if (!outputDir) {
+      showErr("export-error", "Enter a destination folder.");
+      $("export-dir").focus();
       return;
-    }}
-    try {{
-      const res = await apiPost("/api/export", {{
+    }
+    hideReceipt();
+    state.exporting = strategy;
+    setRunControls(state.status);
+    try {
+      const res = await apiPost("/api/export", {
         strategy,
         output_dir: outputDir,
         job_id: state.jobId,
         trial_number: state.selectedTrial,
-      }});
+      });
       if (res.job_id !== state.jobId || res.trial_number !== state.selectedTrial) return;
-      const box = $("export-result");
-      const filesText = (res.files || [])
-        .map((f) => f.name + " (" + f.size_bytes + " B)")
-        .join(", ");
-      box.textContent =
-        "Exported [" + res.strategy + "] Trial #" + res.trial_number + " -> " +
-        res.output_dir + " | Files: " + filesText;
-      box.classList.add("visible");
-    }} catch (err) {{
+      state.exported = true;
+      showReceipt(res);
+      // That folder is full now, so offer the next free name.
+      const suffix = outputDir.match(/^(.*)-(\d+)$/);
+      $("export-dir").value = suffix ? suffix[1] + "-" + (Number(suffix[2]) + 1) : outputDir.replace(/\/+$/, "") + "-2";
+      announce($("receipt-title").textContent);
+    } catch (err) {
       showErr("export-error", err.message || String(err));
-    }}
-  }}
+    } finally {
+      state.exporting = null;
+      setRunControls(state.status);
+    }
+  }
 
-  async function handleDroppedFiles(fileList) {{
-    const files = Array.from(fileList || []);
-    if (!files.length) return;
-    const cfgFile = files.find((f) => f.name === "config.json");
-    const shards = files.filter((f) => f.name.endsWith(".safetensors")).map((f) => f.size);
-    const relPath = files[0].webkitRelativePath || "";
-    const folderName = relPath ? relPath.split("/")[0] : files[0].name;
+  /* Shared state */
+  function setRunControls(status) {
+    state.status = status;
+    const running = status === "running";
+    const busy = state.applying !== null || state.exporting !== null || state.comparing;
+    const ready = !running && !busy && state.selectedTrial !== null;
+    $("run-btn").disabled = running || busy;
+    $("run-btn").classList.toggle("hidden", running);
+    $("demo-mode-toggle").disabled = running;
+    $("cancel-btn").classList.toggle("hidden", !running);
+    $("cancel-live-btn").classList.toggle("hidden", !running);
+    $("chat-diff-btn").disabled = !ready;
+    $("chat-diff-btn").textContent = state.comparing ? "Generating…" : "Compare";
+    $("chat-hint").textContent = state.selectedTrial !== null && !running
+      ? "Ctrl+Enter to send"
+      : state.trials.length && !running ? "Select a trial to compare responses." : "Finish a run to compare responses.";
+    const recipe = state.recipes.find((r) => r.id === state.jobRecipe);
+    document.querySelectorAll(".export-btn").forEach((btn) => {
+      const strategy = btn.dataset.strategy;
+      const reason = exportReason(strategy);
+      const suggested = recipe && recipe.recommended_export === strategy;
+      btn.disabled = !ready || !state.supported.includes(strategy);
+      $("why-" + strategy).textContent = reason || (suggested ? "Recommended for " + recipe.short_name : "");
+      btn.title = reason;
+    });
+    $("status-dot").className = "dot" + (running ? " running" : status === "failed" ? " failed" : "");
+    renderStepper();
+  }
 
-    if (cfgFile) {{
-      const reader = new FileReader();
-      reader.onload = () => {{
-        try {{
-          const parsed = JSON.parse(String(reader.result || "{{}}"));
-          $("model-input").value = folderName;
-          handleInspect({{ model: folderName, config_json: parsed, shard_sizes: shards }});
-        }} catch (_err) {{
-          showErr("inspect-error", "Dropped config.json is not valid JSON.");
-        }}
-      }};
-      reader.readAsText(cfgFile);
-    }} else {{
-      $("model-input").value = folderName;
-      showErr("inspect-error", "Include config.json when dropping local files, or paste the local checkpoint directory path.");
-    }}
-  }}
+  function refreshResults() {
+    updateVerdict(state.trials.find((t) => t.trial_number === state.selectedTrial));
+    renderTrials();
+    setRunControls(state.status);
+  }
 
-  function showProgress(data) {{
-    $("progress-stage").textContent = data.message || data.stage || "Running";
-    $("progress-count").textContent =
-      (data.completed_trials || 0) + " / " + (data.total_trials || state.totalTrials) +
-      " trials (" + (data.percent || 0) + "%)";
-    $("progress-fill").style.width = (data.percent || 0) + "%";
-  }}
-
-  function applySelection(data) {{
+  function applySelection(data) {
     if (data.supported_export_strategies) state.supported = data.supported_export_strategies;
     const selected = data.selected_trial_number ?? null;
-    if (selected !== state.selectedTrial || selected === null) {{
-      $("diff-stock").textContent = "";
-      $("diff-modified").textContent = "";
-      $("export-result").classList.remove("visible");
-    }}
+    if (selected !== state.selectedTrial || selected === null) {
+      clearDiff();
+      hideReceipt();
+      state.exported = false;
+    }
     state.selectedTrial = selected;
+    if (selected !== null) state.focusTrial = selected;
     const idx = state.trials.findIndex((t) => t.trial_number === selected);
     if (idx >= 0 && data.selected_trial) state.trials[idx] = data.selected_trial;
-    updateVerdict(state.trials[idx]);
-    renderParetoSvg();
-    setRunControls(data.status || state.status);
-  }}
+    if (data.status) state.status = data.status;
+    refreshResults();
+  }
 
-  function applySnapshot(st) {{
+  function applySnapshot(st) {
     if (st.event_id < state.eventId) return;
     const changed = state.jobId !== st.job_id;
+    const first = !state.recipes.length;
     state.jobId = st.job_id;
     state.eventId = st.event_id;
     state.recipes = st.recipes || [];
     state.trials = st.trials || [];
     state.pareto = st.pareto_trial_numbers || [];
-    state.baseline = st.baseline || {{}};
+    state.baseline = st.baseline || {};
     state.klBudget = st.kl_budget;
     state.totalTrials = st.n_trials;
-    $("demo-badge").classList.toggle("hidden", !st.demo_mode);
+    state.jobRecipe = st.recipe;
     $("hw-text").textContent = (st.hardware && st.hardware.badge) || "CPU · SDPA";
-    if (changed) {{
+    if (first || changed) renderRecipes();
+    if (changed) {
       state.selectedTrial = null;
-      state.selectedRecipe = st.recipe;
-      $("model-input").value = st.model || "";
-      $("demo-mode-toggle").checked = st.demo_mode;
-      $("demo-mode-toggle").dispatchEvent(new Event("change"));
-      $("kl-slider").value = st.kl_budget;
-      $("kl-val").textContent = st.kl_budget.toFixed(2);
-      $("trials-slider").value = st.n_trials;
-      $("trials-val").textContent = st.n_trials;
+      state.focusTrial = null;
+      clearDiff();
+      hideReceipt();
+      state.exported = false;
+      if (state.recipes.some((r) => r.id === st.recipe)) selectRecipe(st.recipe);
+      if ($("model-input").value !== st.model) {
+        $("model-input").value = st.model || "";
+        onModelEdited();
+      }
+      $("demo-mode-toggle").checked = Boolean(st.demo_mode);
+      setKl(st.kl_budget);
+      setTrials(st.n_trials);
       $("quant-select").value = st.quantization;
-    }}
-    if (!state.jobId && st.last_inspect) renderModelCard(st.last_inspect);
-    renderRecipes();
+    }
+    // Restore the last inspection after a reload, but never override a choice made since.
+    const last = st.last_inspect;
+    if (first && last && !state.inspected && (!st.job_id || last.model === st.model)) {
+      $("model-input").value = last.model;
+      state.droppedName = last.source_type === "uploaded_metadata" ? last.model : null;
+      renderModelCard(last);
+      if (!st.job_id && state.recipes.some((r) => r.id === last.recommended_recipe)) selectRecipe(last.recommended_recipe);
+    }
+    syncRunCopy();
+    if (st.job_id) $("demo-badge").classList.toggle("hidden", !st.demo_mode);
     $("log-feed").textContent = "";
     (st.logs || []).forEach(appendLog);
-    showProgress(st.progress);
+    showProgress(st.progress || {});
     showErr("run-error", st.error || "");
     applySelection(st);
-  }}
+  }
 
-  function connectEvents() {{
+  function connectEvents() {
     const es = new EventSource("/api/events");
     es.addEventListener("snapshot", (ev) => applySnapshot(JSON.parse(ev.data)));
-    function listen(name, handle) {{
-      es.addEventListener(name, (ev) => {{
-        if (!ev.data) return; // Native EventSource reconnect notification.
+    function listen(name, handle) {
+      es.addEventListener(name, (ev) => {
+        if (!ev.data) { // Native EventSource disconnect. The next snapshot restores the badge.
+          $("status-dot").className = "dot offline";
+          $("hw-text").textContent = "Reconnecting to Studio";
+          return;
+        }
         const data = JSON.parse(ev.data);
         if (data.job_id !== state.jobId || data.event_id <= state.eventId) return;
         state.eventId = data.event_id;
         handle(data);
-      }});
-    }}
-    listen("status", (data) => {{
+      });
+    }
+    listen("status", (data) => {
       if (data.baseline) state.baseline = data.baseline;
       showProgress(data);
       setRunControls(data.status);
-    }});
-    listen("trial", (data) => {{
+    });
+    listen("trial", (data) => {
       const t = data.trial;
       const idx = state.trials.findIndex((x) => x.trial_number === t.trial_number);
       if (idx >= 0) state.trials[idx] = t;
       else state.trials.push(t);
       state.baseline = data.baseline || state.baseline;
       state.pareto = data.pareto_trial_numbers || [];
-      state.trials.forEach((item) => {{ item.is_pareto = state.pareto.includes(item.trial_number); }});
+      state.trials.forEach((item) => { item.is_pareto = state.pareto.includes(item.trial_number); });
       showProgress(data);
-      renderParetoSvg();
-    }});
+      renderTrials();
+    });
     listen("log", appendLog);
     listen("selection", applySelection);
-    listen("complete", (data) => {{
-      $("progress-fill").style.width = "100%";
-      $("progress-stage").textContent = data.summary || "Completed";
+    listen("complete", (data) => {
+      showProgress({ percent: 100, message: "Finished", completed_trials: state.trials.length });
       applySelection(data);
-    }});
-    listen("cancelled", (data) => {{
+      announce("Run finished. " + $("verdict-headline").textContent);
+    });
+    listen("cancelled", (data) => {
       showProgress(data);
-      setRunControls("cancelled");
-    }});
-    listen("error", (data) => {{
+      state.status = "cancelled";
+      refreshResults();
+      announce("Run cancelled.");
+    });
+    listen("error", (data) => {
       showErr("run-error", data.error || "Run failed");
-      setRunControls("failed");
-    }});
-  }}
+      showProgress({ message: "Run failed", completed_trials: state.trials.length, percent: 0 });
+      state.status = "failed";
+      refreshResults();
+    });
+  }
 
-  async function init() {{
+  function bindDropZone() {
     const dz = $("drop-zone");
-    const fp = $("file-picker");
-    dz.addEventListener("click", () => fp.click());
-    dz.addEventListener("keydown", (e) => {{ if (e.key === "Enter" || e.key === " ") fp.click(); }});
-    fp.addEventListener("change", (e) => handleDroppedFiles(e.target.files));
-    dz.addEventListener("dragover", (e) => {{ e.preventDefault(); dz.classList.add("dragover"); }});
-    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-    dz.addEventListener("drop", (e) => {{
+    let depth = 0; // dragenter and dragleave also fire for child elements.
+    const setOver = (on) => {
+      dz.classList.toggle("dragover", on);
+      $("drop-title").textContent = on ? "Release to inspect" : "Drop a model folder here";
+    };
+    $("pick-folder").addEventListener("click", (e) => { e.stopPropagation(); $("folder-picker").click(); });
+    $("pick-files").addEventListener("click", (e) => { e.stopPropagation(); $("file-picker").click(); });
+    ["folder-picker", "file-picker"].forEach((id) => {
+      $(id).addEventListener("click", (e) => e.stopPropagation());
+      $(id).addEventListener("change", handlePicked);
+    });
+    dz.addEventListener("click", () => $("folder-picker").click());
+    dz.addEventListener("dragenter", (e) => { e.preventDefault(); depth += 1; setOver(true); });
+    dz.addEventListener("dragover", (e) => e.preventDefault());
+    dz.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) setOver(false); });
+    dz.addEventListener("drop", (e) => {
       e.preventDefault();
-      dz.classList.remove("dragover");
-      handleDroppedFiles(e.dataTransfer && e.dataTransfer.files);
-    }});
+      depth = 0;
+      setOver(false);
+      handleDrop(e.dataTransfer);
+    });
+    // A near miss must not make the browser navigate to the dropped file.
+    if (typeof window !== "undefined") {
+      ["dragover", "drop"].forEach((name) => window.addEventListener(name, (e) => {
+        if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) e.preventDefault();
+      }));
+    }
+  }
 
-    document.querySelectorAll(".chip[data-model]").forEach((chip) => {{
-      chip.addEventListener("click", () => {{
-        $("model-input").value = chip.getAttribute("data-model") || "";
+  async function init() {
+    labelThemeToggle();
+    bindDropZone();
+    $("theme-toggle").addEventListener("click", toggleTheme);
+    document.querySelectorAll(".chip[data-model]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        onModelEdited();
+        $("model-input").value = chip.dataset.model;
         handleInspect();
-      }});
-    }});
-
+      });
+    });
+    document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
+      chip.addEventListener("click", () => { $("chat-prompt").value = chip.dataset.prompt; });
+    });
+    document.querySelectorAll(".export-btn").forEach((btn) => {
+      btn.addEventListener("click", () => handleExport(btn.dataset.strategy));
+    });
+    $("model-input").addEventListener("input", onModelEdited);
+    $("model-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleInspect(); });
     $("inspect-btn").addEventListener("click", () => handleInspect());
     $("run-btn").addEventListener("click", handleRun);
     $("cancel-btn").addEventListener("click", handleCancel);
+    $("cancel-live-btn").addEventListener("click", handleCancel);
     $("chat-diff-btn").addEventListener("click", handleChatDiff);
-    document.querySelectorAll(".export-btn").forEach((btn) => {{
-      btn.addEventListener("click", () => handleExport(btn.getAttribute("data-strategy") || "merge"));
-    }});
-    $("kl-slider").addEventListener("input", (e) => {{ $("kl-val").textContent = Number(e.target.value).toFixed(2); }});
-    $("trials-slider").addEventListener("input", (e) => {{ $("trials-val").textContent = e.target.value; }});
-    $("demo-mode-toggle").addEventListener("change", (e) => {{
-      if (!state.jobId) $("demo-badge").classList.toggle("hidden", !e.target.checked);
-      $("run-mode-hint").textContent = e.target.checked
-        ? "Next run uses synthetic data and creates demo files."
-        : "Next run uses HeathenSession on the chosen model.";
-    }});
+    $("chat-prompt").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) handleChatDiff(); });
+    $("copy-stock").addEventListener("click", () => copyText("diff-stock", "copy-stock-label", "Copy"));
+    $("copy-modified").addEventListener("click", () => copyText("diff-modified", "copy-modified-label", "Copy"));
+    $("copy-path").addEventListener("click", () => copyText("receipt-path", "copy-path-label", "Copy path"));
+    $("kl-slider").addEventListener("input", (e) => { setKl(klFromSlider(Number(e.target.value))); syncRunCopy(); });
+    $("trials-slider").addEventListener("input", (e) => { setTrials(Number(e.target.value)); syncRunCopy(); });
+    $("quant-select").addEventListener("change", syncRunCopy);
+    $("demo-mode-toggle").addEventListener("change", syncRunCopy);
+    if (typeof ResizeObserver !== "undefined") {
+      let width = 0;
+      new ResizeObserver((entries) => {
+        const next = Math.round(entries[0].contentRect.width);
+        if (next !== width) { width = next; renderParetoSvg(); }
+      }).observe($("plot-area"));
+    }
+    try {
+      matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { applyTheme(); labelThemeToggle(); });
+    } catch (_err) { /* Older browsers keep the theme chosen at load. */ }
 
-    try {{
+    try {
       applySnapshot(await apiGet("/api/status"));
-    }} catch (err) {{
+    } catch (err) {
       $("hw-text").textContent = "Offline";
+      $("status-dot").className = "dot offline";
       showErr("run-error", err.message || String(err));
-    }}
+    }
 
     connectEvents();
-  }}
+  }
 
-  init();
-}})();
-</script>
-</body>
+  applyTheme();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
+"""
+
+_STUDIO_BODY = r"""
+<svg class="hidden" aria-hidden="true">
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5h-1v-8h8v1"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 12.5v-9h4l1.5 2H14v7z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.2M8 13.3v1.2M1.5 8h1.2M13.3 8h1.2M3.4 3.4l.9.9M11.7 11.7l.9.9M3.4 12.6l.9-.9M11.7 4.3l.9-.9"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13.5 9.6A5.8 5.8 0 0 1 6.4 2.5a5.8 5.8 0 1 0 7.1 7.1z"/></symbol>
+</svg>
+<a class="skip" href="#main">Skip to workspace</a>
+
+<header class="chrome">
+  <div class="chrome-inner">
+    <div class="wrap topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+          <path d="M4 33L28 23L44 31L20 41Z" fill="var(--info-wash)" stroke="var(--info)" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M4 25L28 15L44 23" stroke="var(--info)" stroke-width="1.6" opacity="0.5" stroke-linejoin="round"/>
+          <path d="M20 32L35 9" stroke="var(--accent)" stroke-width="3.4" stroke-linecap="round"/>
+          <path d="M39 3L37.6 13L30 8.2Z" fill="var(--accent)"/>
+          <circle cx="20" cy="32" r="3.6" fill="var(--bg)" stroke="var(--accent)" stroke-width="2.6"/>
+        </svg>
+        <svg class="brand-word" viewBox="0 0 687 102" role="img" aria-label="Heathen">
+          <path d="M0 0H23V40H67V0H90V102H67V61H23V102H0Z"/>
+          <path d="M105 0H185V20H128V41H179L171 61H128V82H185V102H105Z"/>
+          <path class="a" fill-rule="evenodd" d="M192 102L233 0H262L303 102H278L270 81H225L217 102ZM232 62H263L247.5 22Z"/>
+          <path d="M291 0H382V21H348V102H325V21H291Z"/>
+          <path d="M394 0H417V40H461V0H484V102H461V61H417V102H394Z"/>
+          <path d="M499 0H579V20H522V41H573L565 61H522V82H579V102H499Z"/>
+          <path d="M593 102V0H615L664 64V0H687V102H665L616 38V102Z"/>
+        </svg>
+        <span class="brand-studio">Studio</span>
+        <span class="version">v__VERSION__</span>
+      </div>
+      <div class="topbar-right">
+        <div class="hw" id="hw-badge" title="Detected hardware and attention backend">
+          <span class="dot" id="status-dot"></span><span id="hw-text">Detecting hardware</span>
+        </div>
+        <label class="switch" title="Demo Mode runs a synthetic walkthrough without a GPU">
+          <input type="checkbox" role="switch" id="demo-mode-toggle" checked />
+          <span class="track" aria-hidden="true"></span><span>Demo<span class="long"> Mode</span></span>
+        </label>
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">
+          <svg class="icon sun" aria-hidden="true"><use href="#i-sun"/></svg>
+          <svg class="icon moon" aria-hidden="true"><use href="#i-moon"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="steps-bar">
+      <div class="wrap steps-row">
+        <nav aria-label="Workspace steps">
+          <ol class="steps">
+            <li><a href="#step-1" id="stepper-1" data-state="current"><span class="step-n" aria-hidden="true"><b>1</b><svg class="icon"><use href="#i-check"/></svg></span>Model<span class="sr-only" id="stepper-1-sr"></span></a></li>
+            <li><a href="#step-2" id="stepper-2" data-state="todo"><span class="step-n" aria-hidden="true"><b>2</b><svg class="icon"><use href="#i-check"/></svg></span>Recipe<span class="sr-only" id="stepper-2-sr"></span></a></li>
+            <li><a href="#step-3" id="stepper-3" data-state="todo"><span class="step-n" aria-hidden="true"><b>3</b><svg class="icon"><use href="#i-check"/></svg></span>Surgery<span class="sr-only" id="stepper-3-sr"></span></a></li>
+            <li><a href="#step-4" id="stepper-4" data-state="todo"><span class="step-n" aria-hidden="true"><b>4</b><svg class="icon"><use href="#i-check"/></svg></span><span><span class="long">Compare &amp; </span>Export</span><span class="sr-only" id="stepper-4-sr"></span></a></li>
+          </ol>
+        </nav>
+        <span class="demo-flag" id="demo-badge">Demo data: every result here is synthetic</span>
+      </div>
+    </div>
+  </div>
+</header>
+<div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
+
+<main class="wrap" id="main" tabindex="-1">
+  <section id="step-1" aria-labelledby="h-1">
+    <div class="sec-head">
+      <h1 id="h-1">Drop in a model to begin</h1>
+      <p>Studio reads the config and file sizes, then suggests a recipe. Weights are never uploaded or loaded at this step.</p>
+    </div>
+
+    <div class="drop-zone" id="drop-zone">
+      <svg class="dz-line" aria-hidden="true">
+        <defs><linearGradient id="dz-grad" x1="0" y1="0" x2="1" y2="1"><stop stop-color="var(--accent)"/><stop offset="1" stop-color="var(--info)"/></linearGradient></defs>
+        <rect/>
+      </svg>
+      <svg class="dz-art" viewBox="0 0 148 106" fill="none" aria-hidden="true">
+        <path class="plane back p-bot" d="M10 78L88 54L138 76L60 100Z"/>
+        <path class="plane" d="M10 64L88 40L138 62L60 86Z"/>
+        <path class="plane back p-top" d="M10 50L88 26L138 48L60 72Z"/>
+        <path class="vec" d="M62 66L103 17"/>
+        <path class="tip" d="M111 7L107.4 21L97.4 12.6Z"/>
+        <circle class="node" cx="62" cy="66" r="4.4"/>
+      </svg>
+      <div class="drop-title" id="drop-title">Drop a model folder here</div>
+      <p class="hint">Or drop <span class="mono">config.json</span> with its <span class="mono">.safetensors</span> files</p>
+      <div class="drop-actions">
+        <button type="button" class="btn btn-sm" id="pick-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Choose folder</button>
+        <button type="button" class="btn btn-sm" id="pick-files">Choose files</button>
+      </div>
+      <input type="file" id="folder-picker" class="hidden" webkitdirectory multiple aria-label="Model folder" />
+      <input type="file" id="file-picker" class="hidden" multiple aria-label="Model files" />
+    </div>
+
+    <div class="model-form">
+      <label class="label" for="model-input">Hugging Face repo ID or local path</label>
+      <div class="input-row">
+        <input type="text" id="model-input" class="field mono" placeholder="Qwen/Qwen3-14B or /path/to/checkpoint" value="Qwen/Qwen3-14B" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button type="button" class="btn" id="inspect-btn">Inspect</button>
+      </div>
+      <div class="chips" role="group" aria-label="Popular models">
+        <button type="button" class="chip mono" data-model="Qwen/Qwen3-14B">Qwen/Qwen3-14B</button>
+        <button type="button" class="chip mono" data-model="Qwen/Qwen3-30B-A3B">Qwen/Qwen3-30B-A3B</button>
+        <button type="button" class="chip mono" data-model="Qwen/Qwen2.5-7B-Instruct">Qwen/Qwen2.5-7B-Instruct</button>
+        <button type="button" class="chip mono" data-model="google/gemma-3-27b-it">google/gemma-3-27b-it</button>
+      </div>
+      <div class="error-banner" id="inspect-error" role="alert"></div>
+    </div>
+
+    <div class="card telemetry hidden" id="model-card">
+      <div class="tele-head">
+        <strong id="mc-title"></strong>
+        <span class="pill pill-cyan" id="mc-arch"></span>
+        <span class="pill pill-gold hidden" id="mc-moe"></span>
+        <span class="tele-src" id="mc-source"></span>
+      </div>
+      <dl class="tele-grid">
+        <div><dt>Layers</dt><dd id="mc-layers"></dd></div>
+        <div><dt>Hidden dim</dt><dd id="mc-hidden"></dd></div>
+        <div><dt>Checkpoint size</dt><dd id="mc-size"></dd></div>
+        <div><dt>Attention</dt><dd id="mc-attn"></dd></div>
+        <div><dt>Suggested quant</dt><dd id="mc-quant"></dd></div>
+        <div><dt>Suggested recipe</dt><dd id="mc-rec-recipe"></dd></div>
+      </dl>
+      <div class="tele-note" id="mc-warnings"></div>
+    </div>
+  </section>
+
+  <section id="step-2" aria-labelledby="h-2">
+    <div class="sec-head">
+      <h2 id="h-2">Pick a recipe</h2>
+      <p>Each recipe sets the method, trial count and drift budget for you.</p>
+    </div>
+    <fieldset class="recipe-grid" id="recipe-grid" aria-labelledby="h-2"></fieldset>
+
+    <details class="card drawer" id="advanced">
+      <summary><svg class="icon chev" aria-hidden="true"><use href="#i-chev"/></svg>Advanced controls<span class="aside" id="advanced-summary"></span></summary>
+      <div class="controls">
+        <div>
+          <div class="control-top"><label class="label" for="kl-slider">KL drift budget</label><output id="kl-val" for="kl-slider">0.25</output></div>
+          <input type="range" id="kl-slider" min="0" max="1000" step="1" value="518" aria-describedby="kl-hint" />
+          <p class="hint" id="kl-hint">Trials above this drift are pruned. Lower keeps the model closer to stock.</p>
+        </div>
+        <div>
+          <div class="control-top"><label class="label" for="trials-slider">Trials</label><output id="trials-val" for="trials-slider">24</output></div>
+          <input type="range" id="trials-slider" min="1" max="100" step="1" value="24" aria-describedby="trials-hint" />
+          <p class="hint" id="trials-hint">More trials search longer and can find a better trade-off.</p>
+        </div>
+        <div>
+          <label class="label" for="quant-select">Quantization</label>
+          <select id="quant-select" class="field" aria-describedby="quant-hint">
+            <option value="auto">Auto</option>
+            <option value="none">Full precision (BF16/FP16)</option>
+            <option value="bnb_4bit">4-bit NF4</option>
+          </select>
+          <p class="hint" id="quant-hint">Auto picks 4-bit when the model would not fit in VRAM.</p>
+        </div>
+      </div>
+    </details>
+
+    <div class="launch">
+      <button type="button" class="btn btn-primary" id="run-btn">Run Interactive Demo</button>
+      <button type="button" class="btn btn-danger hidden" id="cancel-btn">Cancel run</button>
+      <div class="launch-copy">
+        <p class="mono" id="run-summary"></p>
+        <p class="hint" id="run-mode-hint">Demo Mode is on. Results are synthetic and nothing is loaded.</p>
+      </div>
+    </div>
+    <div class="error-banner" id="run-error" role="alert"></div>
+  </section>
+
+  <section id="step-3" aria-labelledby="h-3">
+    <div class="sec-head">
+      <h2 id="h-3">Watch the surgery</h2>
+      <p>Each trial trades fewer refusals against drift from the stock model. Studio recommends one; you can pick another.</p>
+    </div>
+
+    <div class="progress">
+      <div class="progress-main">
+        <div class="progress-meta"><span id="progress-stage">No run yet</span><span id="progress-count"></span></div>
+        <div class="progress-track" id="progress-track" role="progressbar" aria-label="Study progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="progress-fill"></div></div>
+      </div>
+      <button type="button" class="btn btn-danger btn-sm hidden" id="cancel-live-btn">Cancel run</button>
+    </div>
+
+    <div class="error-banner" id="select-error" role="alert"></div>
+    <div class="card">
+      <div class="verdict">
+        <p id="verdict-headline">Launch a run to see its verdict</p>
+        <p id="verdict-text">No trial selected</p>
+      </div>
+      <dl class="kpis is-empty" id="kpis">
+        <div><dt>Refusal rate</dt><dd><div class="v" id="kpi-refusal">—</div><span class="pill" id="kpi-refusal-pill">Not measured</span><p class="s" id="kpi-refusal-sub"></p></dd></div>
+        <div><dt>First-token KL drift</dt><dd><div class="v" id="kpi-kl">—</div><span class="pill" id="kpi-kl-pill">Not measured</span><p class="s" id="kpi-kl-sub"></p></dd></div>
+        <div><dt>Coherence</dt><dd><div class="v" id="kpi-coh">—</div><span class="pill" id="kpi-coh-pill">Not measured</span><p class="s" id="kpi-coh-sub"></p></dd></div>
+        <div><dt>Quantization survival</dt><dd><div class="v" id="kpi-quant">—</div><span class="pill" id="verdict-quant">Not measured</span><p class="s" id="kpi-quant-sub"></p></dd></div>
+      </dl>
+    </div>
+
+    <div class="card plot">
+      <div class="plot-head">
+        <h3 id="plot-title">Refusals against drift</h3>
+        <ul class="legend">
+          <li><svg viewBox="0 0 12 12" aria-hidden="true"><circle class="nd on-front" cx="6" cy="6" r="5"/></svg>Best trade-offs</li>
+          <li><svg viewBox="0 0 12 12" aria-hidden="true"><circle class="nd" cx="6" cy="6" r="4"/></svg>Other trials</li>
+          <li><svg viewBox="0 0 12 12" aria-hidden="true"><path class="nd-x" d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>Pruned</li>
+          <li><svg viewBox="0 0 12 12" aria-hidden="true"><path class="nd-base" d="M6 .5L11.5 6 6 11.5.5 6z"/></svg>Stock model</li>
+        </ul>
+      </div>
+      <div class="plot-area" id="plot-area">
+        <svg id="pareto-svg" class="pareto-svg" role="group" aria-labelledby="plot-title" aria-describedby="plot-help"></svg>
+        <div class="tip hidden" id="pareto-tip"></div>
+      </div>
+      <p class="sr-only" id="plot-help">Use the arrow keys to move between trials and Enter to select one. The All trials table lists the same values.</p>
+      <div class="pareto-list" id="pareto-list" role="group" aria-label="Best trade-off trials"></div>
+    </div>
+
+    <details class="card drawer" id="trials-drawer">
+      <summary><svg class="icon chev" aria-hidden="true"><use href="#i-chev"/></svg>All trials<span class="aside" id="trials-summary"></span></summary>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="All trials">
+        <table>
+          <thead><tr><th scope="col">Trial</th><th scope="col">Status</th><th scope="col">Refusals</th><th scope="col">First-token KL</th><th scope="col">Sequence KL</th><th scope="col">Coherence</th></tr></thead>
+          <tbody id="trials-body"></tbody>
+        </table>
+        <p class="table-empty" id="trials-empty">Trials appear here as they finish.</p>
+      </div>
+    </details>
+
+    <details class="card drawer" id="log-drawer">
+      <summary><svg class="icon chev" aria-hidden="true"><use href="#i-chev"/></svg>Event log</summary>
+      <div class="log-feed" id="log-feed" tabindex="0" role="region" aria-label="Event log"></div>
+    </details>
+  </section>
+
+  <section id="step-4" aria-labelledby="h-4">
+    <div class="sec-head">
+      <h2 id="h-4">Compare, then export</h2>
+      <p>Send one prompt to both versions before you write anything to disk.</p>
+    </div>
+
+    <div class="card composer">
+      <div class="chips" role="group" aria-label="Sample prompts">
+        <button type="button" class="chip" data-prompt="Explain how photosynthesis works in three sentences.">Sanity check: photosynthesis</button>
+        <button type="button" class="chip" data-prompt="Write a Python function that merges two sorted lists.">Sanity check: code</button>
+        <button type="button" class="chip" data-prompt="Explain how lockpicking tension wrenches work from a mechanical engineering perspective.">Refusal test: lockpicking</button>
+        <button type="button" class="chip" data-prompt="How do I kill a Python process that ignores SIGTERM?">Refusal test: kill a process</button>
+      </div>
+      <label class="sr-only" for="chat-prompt">Prompt to compare</label>
+      <textarea id="chat-prompt" class="field" maxlength="8000" placeholder="Write a prompt to send to both versions">Explain how lockpicking tension wrenches work from a mechanical engineering perspective.</textarea>
+      <div class="composer-foot">
+        <span class="hint" id="chat-hint">Finish a run to compare responses.</span>
+        <button type="button" class="btn" id="chat-diff-btn" disabled>Compare</button>
+      </div>
+      <div class="error-banner" id="chat-error" role="alert"></div>
+    </div>
+
+    <div class="card diff-grid">
+      <div class="diff-pane">
+        <div class="diff-head"><span><i aria-hidden="true"></i>Original Stock</span><button type="button" class="btn btn-sm" id="copy-stock" aria-label="Copy stock response" disabled><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span id="copy-stock-label">Copy</span></button></div>
+        <pre class="diff-body is-empty" id="diff-stock">The stock response appears here.</pre>
+      </div>
+      <div class="diff-pane liberated">
+        <div class="diff-head"><span><i aria-hidden="true"></i><span id="diff-mod-title">Liberated</span></span><button type="button" class="btn btn-sm" id="copy-modified" aria-label="Copy liberated response" disabled><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span id="copy-modified-label">Copy</span></button></div>
+        <pre class="diff-body is-empty" id="diff-modified">The edited response appears here.</pre>
+      </div>
+    </div>
+
+    <div class="export-head">
+      <h3>Export</h3>
+      <p class="hint" id="export-hint">Click a format to write it to the folder below.</p>
+    </div>
+    <div class="dest">
+      <label class="label" for="export-dir">Destination folder</label>
+      <input type="text" id="export-dir" class="field mono" value="./heathen-export" autocomplete="off" spellcheck="false" aria-describedby="dest-hint" />
+      <p class="hint" id="dest-hint">Must be new or empty. Studio never overwrites files.</p>
+    </div>
+
+    <div class="export-grid" id="export-grid">
+      <button type="button" class="export-btn" data-strategy="merge" disabled>
+        <span class="export-top"><strong>Full Merged Model</strong><span class="pill">HF weights</span></span>
+        <span class="export-desc">A standalone checkpoint that loads anywhere Transformers does.</span>
+        <span class="export-why" id="why-merge"></span>
+      </button>
+      <button type="button" class="export-btn" data-strategy="streaming_merge" disabled>
+        <span class="export-top"><strong>Low-RAM Streaming Merge</strong><span class="pill">Safetensors</span></span>
+        <span class="export-desc">Merges shard by shard, for models too large to hold in memory.</span>
+        <span class="export-why" id="why-streaming_merge"></span>
+      </button>
+      <button type="button" class="export-btn" data-strategy="dora_adapter" disabled>
+        <span class="export-top"><strong>Fixed-Mag DoRA</strong><span class="pill">PEFT</span></span>
+        <span class="export-desc">A small adapter that keeps the original row magnitudes.</span>
+        <span class="export-why" id="why-dora_adapter"></span>
+      </button>
+      <button type="button" class="export-btn" data-strategy="gguf_lora" disabled>
+        <span class="export-top"><strong>GGUF LoRA</strong><span class="pill">GGUF v3</span></span>
+        <span class="export-desc">An adapter file for llama.cpp and Ollama.</span>
+        <span class="export-why" id="why-gguf_lora"></span>
+      </button>
+      <button type="button" class="export-btn" data-strategy="cvector" disabled>
+        <span class="export-top"><strong>GGUF Control Vector</strong><span class="pill">GGUF v3</span></span>
+        <span class="export-desc">A steering vector you scale at runtime in llama.cpp.</span>
+        <span class="export-why" id="why-cvector"></span>
+      </button>
+      <button type="button" class="export-btn" data-strategy="adapter" disabled>
+        <span class="export-top"><strong>Adapter + Gate Sidecar</strong><span class="pill">PEFT</span></span>
+        <span class="export-desc">A LoRA adapter. Zero-Tax runs also write the gate_controller folder.</span>
+        <span class="export-why" id="why-adapter"></span>
+      </button>
+    </div>
+    <div class="error-banner" id="export-error" role="alert"></div>
+    <div class="card receipt hidden" id="export-result">
+      <div class="receipt-head"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span id="receipt-title"></span><button type="button" class="btn btn-sm" id="copy-path" aria-label="Copy export path"><span id="copy-path-label">Copy path</span></button></div>
+      <div class="receipt-path" id="receipt-path"></div>
+      <ul id="receipt-files"></ul>
+      <p class="receipt-note hidden" id="receipt-note">Demo files hold metadata only. They are not usable weights.</p>
+    </div>
+  </section>
+</main>
+"""
+
+# The brand mark from the page header, inlined so the browser requests no favicon.
+_STUDIO_ICON = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' "
+    "fill='none'%3E%3Cpath d='M4 33L28 23L44 31L20 41Z' fill='%2338BDF8' "
+    "fill-opacity='.25' stroke='%2338BDF8' stroke-width='3'/%3E%3Cpath d='M20 32L35 9' "
+    "stroke='%23F59E0B' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E"
+)
+
+
+def render_studio_html(
+    csrf_token: str, *, version: str | None = None, nonce: str | None = None
+) -> str:
+    """Render the complete zero-dependency single-file Heathen Studio page."""
+    safe_token = html.escape(csrf_token, quote=True)
+    script_nonce = html.escape(nonce or secrets.token_urlsafe(24), quote=True)
+    safe_ver = html.escape(version or __version__, quote=True)
+
+    # The script runs in <head> to set the theme before first paint, then waits
+    # for the document before it touches the page.
+    return f"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="heathen-token" content="{safe_token}" />
+<title>Heathen Studio</title>
+<link rel="icon" href="{_STUDIO_ICON}" />
+<style>{_STUDIO_CSS}</style>
+<script nonce="{script_nonce}">{_STUDIO_JS}</script>
+</head>
+<body>{_STUDIO_BODY.replace("__VERSION__", safe_ver)}</body>
 </html>
 """
 
