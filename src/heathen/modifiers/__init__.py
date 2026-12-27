@@ -12,27 +12,42 @@ if TYPE_CHECKING:
     from .abliteration import Abliteration
     from .ara import ARA
     from .cascaded_ara import CascadedARA
+    from .cot_budget import CoTBudget
     from .gated_lora import GatedLoRA
+    from .laser import LASER
     from .leace import LEACE
+    from .rmu import RMU
+    from .router_surgery import RouterSurgery
     from .subspace_ablation import SubspaceAblation
+    from .task_vector import TaskVector
 
 # Public name -> submodule that defines it.
 _EXPORTS = {
     "ARA": ".ara",
     "Abliteration": ".abliteration",
     "CascadedARA": ".cascaded_ara",
+    "CoTBudget": ".cot_budget",
     "GatedLoRA": ".gated_lora",
+    "LASER": ".laser",
     "LEACE": ".leace",
+    "RMU": ".rmu",
+    "RouterSurgery": ".router_surgery",
     "SubspaceAblation": ".subspace_ablation",
+    "TaskVector": ".task_vector",
 }
 
 __all__ = [
     "ARA",
+    "LASER",
     "LEACE",
+    "RMU",
     "Abliteration",
     "CascadedARA",
+    "CoTBudget",
     "GatedLoRA",
+    "RouterSurgery",
     "SubspaceAblation",
+    "TaskVector",
 ]
 
 

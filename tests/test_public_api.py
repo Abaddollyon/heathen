@@ -32,7 +32,7 @@ from heathen.config import ExportStrategy, QuantizationMethod, Settings
 from heathen.export import read_gguf_cvector, read_gguf_lora
 from heathen.model import Model
 from heathen.modifier import Modifier
-from heathen.modifiers.gated_lora import ConditionalGateController
+from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
 from heathen.scorer import Scorer
 
 SOURCE_DIR = Path(heathen.__file__).resolve().parents[1]
@@ -42,6 +42,7 @@ HEATHEN_EXPORTS = {
     "HereticSession": "heathen.session",
     "StudyResult": "heathen.session",
     "Settings": "heathen.config",
+    "StudioServer": "heathen.studio_ui",
     "ExportStrategy": "heathen.config",
     "QuantizationMethod": "heathen.config",
     "CompositeModifier": "heathen.composite",
@@ -53,14 +54,25 @@ HEATHEN_EXPORTS = {
     "SurgicalPlan": "heathen.surgical",
     "SurgicalVerification": "heathen.surgical",
     "TraitCartridge": "heathen.cartridges",
+    "apply_projector_ablation": "heathen.multimodal",
+    "build_backbone_offload_plan": "heathen.offload",
+    "build_recipe_settings": "heathen.recipes",
     "discover_architecture": "heathen.arch",
     "discover_fused_moe_targets": "heathen.moe_surgery",
+    "discover_multimodal_projectors": "heathen.multimodal",
     "estimate_fisher_curvature": "heathen.fisher",
+    "estimate_model_memory": "heathen.offload",
+    "format_trial_verdict": "heathen.recipes",
+    "get_recipe": "heathen.recipes",
+    "launch_studio": "heathen.studio_ui",
+    "list_recipes": "heathen.recipes",
     "compute_layer_tomography": "heathen.tomography",
     "compose_cartridges": "heathen.cartridges",
     "harvest_onset_activations": "heathen.harvest",
     "collect_capability_basis": "heathen.nullspace",
     "orthogonalize_cartridges": "heathen.cartridges",
+    "recommend_trial": "heathen.recipes",
+    "render_recipes_table": "heathen.recipes",
     "soup_edit_plans": "heathen.soup",
     "scale_edit_plan": "heathen.soup",
     "check_quantization_survival": "heathen.quant_check",
@@ -71,9 +83,14 @@ MODIFIER_EXPORTS = {
     "Abliteration": "heathen.modifiers.abliteration",
     "ARA": "heathen.modifiers.ara",
     "CascadedARA": "heathen.modifiers.cascaded_ara",
+    "CoTBudget": "heathen.modifiers.cot_budget",
     "GatedLoRA": "heathen.modifiers.gated_lora",
+    "LASER": "heathen.modifiers.laser",
     "LEACE": "heathen.modifiers.leace",
+    "RMU": "heathen.modifiers.rmu",
+    "RouterSurgery": "heathen.modifiers.router_surgery",
     "SubspaceAblation": "heathen.modifiers.subspace_ablation",
+    "TaskVector": "heathen.modifiers.task_vector",
 }
 
 SCORER_EXPORTS = {
@@ -245,6 +262,27 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("usage: heathen", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_studio_help_and_recipes_subcommands(self) -> None:
+        studio_res = _run_python(
+            "import sys\n"
+            "sys.argv = ['heathen', 'studio', '--help']\n"
+            "from heathen.main import main\n"
+            "main()"
+        )
+        self.assertEqual(studio_res.returncode, 0, studio_res.stderr)
+        self.assertIn("usage: heathen studio", studio_res.stdout)
+        self.assertIn("--open-browser", studio_res.stdout)
+
+        recipes_res = _run_python(
+            "import sys\n"
+            "sys.argv = ['heathen', 'recipes']\n"
+            "from heathen.main import main\n"
+            "main()"
+        )
+        self.assertEqual(recipes_res.returncode, 0, recipes_res.stderr)
+        self.assertIn("balanced", recipes_res.stdout)
+        self.assertIn("zero-tax", recipes_res.stdout)
 
 
 class ExportStrategyTests(unittest.TestCase):
@@ -504,11 +542,19 @@ class ExportStrategyTests(unittest.TestCase):
             )
 
     def test_cli_gated_lora_sidecar_and_static_export_warnings(self) -> None:
+        delta = GatedDeltaSpec(
+            module_name="model.layers.0.self_attn.o_proj",
+            layer_index=0,
+            lora_a=torch.ones(2, 8),
+            lora_b=torch.ones(8, 2),
+            scaling=1.0,
+        )
         controller = ConditionalGateController(
             condition_vectors={0: torch.ones(8)},
             threshold=0.25,
             temperature=0.05,
             deadzone=0.2,
+            deltas={delta.module_name: delta},
         )
         modifier = SimpleNamespace(controller=controller)
         with tempfile.TemporaryDirectory() as directory:
@@ -544,6 +590,21 @@ class ExportStrategyTests(unittest.TestCase):
         self.assertFalse(
             cli._warn_static_gated_export(ExportStrategy.MERGE, SimpleNamespace())
         )
+
+    def test_inplace_modifiers_disable_lora_only_exports(self) -> None:
+        laser = object.__new__(heathen.modifiers.LASER)
+        router = object.__new__(heathen.modifiers.RouterSurgery)
+        for mod in (laser, router):
+            with self.subTest(modifier=type(mod).__name__):
+                with tempfile.TemporaryDirectory() as directory:
+                    choices = self._select(
+                        model_path=directory, row_scales=True, modifier=mod
+                    )
+                self.assertFalse(choices[ExportStrategy.MERGE].disabled)
+                self.assertTrue(choices[ExportStrategy.ADAPTER].disabled)
+                self.assertTrue(choices[ExportStrategy.DORA_ADAPTER].disabled)
+                self.assertTrue(choices[ExportStrategy.STREAMING_MERGE].disabled)
+                self.assertTrue(choices[ExportStrategy.GGUF_LORA].disabled)
 
     def test_export_strategy_docs_include_gguf_lora(self) -> None:
         desc = Settings.model_fields["export_strategy"].description or ""

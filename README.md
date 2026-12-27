@@ -18,15 +18,16 @@
 
 Heathen (`heathen-llm`) is an AGPL-3.0-or-later fork of [Heretic](https://github.com/p-e-w/heretic) by Philipp Emanuel Weidmann and contributors. The [`archived-upstream` branch](https://github.com/Abaddollyon/heathen/tree/archived-upstream) preserves v2.2.0.dev0 at [`cd315cb`](https://github.com/p-e-w/heretic/commit/cd315cb). See [NOTICE](NOTICE) for attribution and modifications.
 
-[Quickstart](#installation-and-quickstart) · [Benchmark](#rtx-3060-12-gb-benchmark) · [Model support](#architecture-and-attention-support) · [Exports](#export-formats) · [Presets](#built-in-config-presets)
+[Quickstart](#installation-and-quickstart) · [Web Studio](#local-web-studio) · [User Guide](docs/GUIDE.md) · [Benchmark](#rtx-3060-12-gb-benchmark) · [Model support](#architecture-and-attention-support) · [Exports](#export-formats) · [Presets](#built-in-config-presets)
 
 ## Why Heathen
 
 | Feature | Archived Heretic v2.2 | Heathen v3.0 |
 | --- | --- | --- |
 | Fixed-magnitude ARA | Arbitrary-Rank Ablation rescales rows inside the optimization loss only. | Live evaluation, merged weights and PEFT DoRA use the same row scaling when `preserve_row_magnitudes = true`. |
-| Deployment | In-memory merge or LoRA adapter. | Merge safetensors shard by shard, save fixed-magnitude DoRA, refit plain LoRA or write a GGUF control vector. |
-| Modifiers | One modifier per study, ARA or abliteration. | `LEACE` erases a linear concept. `SubspaceAblation` removes multiple directions. `CascadedARA` fits each block to activations from earlier edits. Stack stages with `CompositeModifier`. |
+| Deployment | In-memory merge or LoRA adapter. | Merge safetensors shard by shard, save fixed-magnitude DoRA, refit plain LoRA, write `llama.cpp` GGUF v3 LoRA adapters (`"gguf_lora"`) or GGUF control vectors (`"cvector"`), and compose orthogonal [Trait Cartridges](src/heathen/cartridges.py). |
+| Modifiers | One modifier per study, ARA or abliteration. | 11 built-in modifiers: `ARA`, `CascadedARA`, `LEACE`, `SubspaceAblation`, `GatedLoRA` (zero-tax conditional gating), `CoTBudget`, `LASER`, `RouterSurgery`, `TaskVector`, `RMU`, and `Abliteration` — plus [Fused 3D MoE Surgery](src/heathen/moe_surgery.py), [Fisher curvature](src/heathen/fisher.py), and [Multimodal projector surgery](src/heathen/multimodal.py). Stack stages with `CompositeModifier`. |
+| Workflow & UI | CLI + TOML config only. | Drag-and-drop local [Web Studio](src/heathen/studio_ui.py) (`heathen studio`), 6 one-line [curated recipes](src/heathen/recipes.py) (`heathen recipes`), closed-loop [`SurgicalPipeline`](src/heathen/surgical.py), and [200B–600B+ offload planning](src/heathen/offload.py). |
 | [Circuit tomography](src/heathen/tomography.py) | Edits target whole projection matrices. | Rank heads by cross-validated probe AUC. Head-selective editing in `selected_block` mode leaves other heads' `o_proj` columns byte-identical. |
 | [Mid-CoT harvesting](src/heathen/harvest.py) | Captures activations at the prompt boundary. | Locate refusal onset inside `<think>…</think>` and collect activations at specific tokens, including in multi-turn chats. |
 | [AlphaSteer](src/heathen/nullspace.py) | ARA penalizes changes on reference prompts. | Project edits into the null space of a capability basis or penalize their overlap with it. |
@@ -70,6 +71,17 @@ uv venv --python 3.12
 | Apple Silicon with MPS, macOS 14+ | `uv sync --locked` |
 
 For CUDA and ROCm, `--no-sources` lets `--torch-backend` override the project's CPU wheel source. Use the activated environment below. A plain `uv run` can resync it to the CPU lockfile.
+
+### Local Web Studio
+
+Launch the zero-dependency, loopback-secured drag-and-drop Studio UI in your browser:
+
+```bash
+source .venv/bin/activate
+heathen studio --open-browser
+```
+
+Drop a local checkpoint folder (or paste a Hugging Face model ID), pick one of the six curated recipes (`heathen recipes`), watch the live Pareto frontier, compare Stock vs. Modified replies side by side, and export in one click. See the 3-minute [User Guide](docs/GUIDE.md) for a plain-English walkthrough.
 
 ### Interactive CLI
 
@@ -142,6 +154,7 @@ Call `session.apply_trial(trial)` before `session.export(output_dir, strategy=..
 | Streaming safetensors merge | `"streaming_merge"` | Merge tiles one shard at a time. Supply a local unquantized checkpoint via `snapshot_dir=` or the model path. |
 | Fixed-magnitude PEFT DoRA | `"dora_adapter"` | Keep original row magnitudes in a portable adapter. `"adapter"` selects DoRA when row scales are active and plain LoRA otherwise. |
 | SVD-refit LoRA | `heathen.export.export_svd_refit_lora` | Approximate an edit at a chosen rank and inspect relative Frobenius error and row-norm drift. |
+| GGUF v3 LoRA adapter | `"gguf_lora"` | Pure-Python `llama.cpp` / Ollama-compatible `.gguf` LoRA adapter with RoPE permutation, 3D expert stacking, and fixed-magnitude SVD refit ([`gguf_lora.py`](src/heathen/export/gguf_lora.py)). |
 | GGUF v3 control vector | `"cvector"` | Pass a `.gguf` file path, layer directions and a model hint. The pure-Python [reader and writer](src/heathen/export/cvector.py) handle control vectors for `llama.cpp`. |
 
 ## Built-in config presets
@@ -165,7 +178,7 @@ Use `heathen` for the CLI and Python imports. The plugin loader maps legacy `her
 
 ## Documentation
 
-[Migration guide](docs/migration_v2_to_v3.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[User Guide](docs/GUIDE.md) · [Migration guide](docs/migration_v2_to_v3.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 

@@ -81,6 +81,17 @@ def check_patchable(
     """
     ranges = []
     for name, param in {**(others or {}), **selected}.items():
+        # Check internal memory overlap before general patchability so expanded/aliased
+        # tensors always report the specific "share memory" diagnostic.
+        span: tuple[int, int] | None = None
+        if not param.is_meta and param.layout == torch.strided:
+            try:
+                span = _byte_range(param)
+            except ValueError as error:
+                if name in selected:
+                    raise ValueError(
+                        f"{name} can't be patched in place: {error}"
+                    ) from None
         # Parameters without data, such as those of offloaded modules, have no address.
         usable = not param.is_meta and _is_patchable(param)
         if name in selected:
@@ -96,12 +107,6 @@ def check_patchable(
                 raise RuntimeError(f"{name} is already patched by another modifier")
         elif not usable:
             continue
-        try:
-            span = _byte_range(param)
-        except ValueError as error:
-            if name not in selected:
-                continue
-            raise ValueError(f"{name} can't be patched in place: {error}") from None
         if span is not None:
             ranges.append((str(param.device), *span, name))
 

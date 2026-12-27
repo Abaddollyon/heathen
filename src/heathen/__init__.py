@@ -28,11 +28,28 @@ if TYPE_CHECKING:
         FusedMoEHookManager,
         discover_fused_moe_targets,
     )
+    from .multimodal import (
+        apply_projector_ablation,
+        discover_multimodal_projectors,
+    )
     from .nullspace import collect_capability_basis
+    from .offload import (
+        build_backbone_offload_plan,
+        estimate_model_memory,
+    )
     from .quant_check import check_quantization_survival
+    from .recipes import (
+        build_recipe_settings,
+        format_trial_verdict,
+        get_recipe,
+        list_recipes,
+        recommend_trial,
+        render_recipes_table,
+    )
     from .report import generate_html_report
     from .session import HeathenSession, HereticSession, StudyResult
     from .soup import scale_edit_plan, soup_edit_plans
+    from .studio_ui import StudioServer, launch_studio
     from .surgical import (
         SurgicalConfig,
         SurgicalPipeline,
@@ -54,22 +71,34 @@ _EXPORTS = {
     "HereticSession": ".session",
     "QuantizationMethod": ".config",
     "Settings": ".config",
+    "StudioServer": ".studio_ui",
     "StudyResult": ".session",
     "SurgicalConfig": ".surgical",
     "SurgicalPipeline": ".surgical",
     "SurgicalPlan": ".surgical",
     "SurgicalVerification": ".surgical",
     "TraitCartridge": ".cartridges",
+    "apply_projector_ablation": ".multimodal",
+    "build_backbone_offload_plan": ".offload",
+    "build_recipe_settings": ".recipes",
     "check_quantization_survival": ".quant_check",
     "collect_capability_basis": ".nullspace",
     "compose_cartridges": ".cartridges",
     "compute_layer_tomography": ".tomography",
     "discover_architecture": ".arch",
     "discover_fused_moe_targets": ".moe_surgery",
+    "discover_multimodal_projectors": ".multimodal",
     "estimate_fisher_curvature": ".fisher",
+    "estimate_model_memory": ".offload",
+    "format_trial_verdict": ".recipes",
     "generate_html_report": ".report",
+    "get_recipe": ".recipes",
     "harvest_onset_activations": ".harvest",
+    "launch_studio": ".studio_ui",
+    "list_recipes": ".recipes",
     "orthogonalize_cartridges": ".cartridges",
+    "recommend_trial": ".recipes",
+    "render_recipes_table": ".recipes",
     "scale_edit_plan": ".soup",
     "soup_edit_plans": ".soup",
 }
@@ -84,6 +113,7 @@ __all__ = [
     "HereticSession",
     "QuantizationMethod",
     "Settings",
+    "StudioServer",
     "StudyResult",
     "SurgicalConfig",
     "SurgicalPipeline",
@@ -91,16 +121,27 @@ __all__ = [
     "SurgicalVerification",
     "TraitCartridge",
     "__version__",
+    "apply_projector_ablation",
+    "build_backbone_offload_plan",
+    "build_recipe_settings",
     "check_quantization_survival",
     "collect_capability_basis",
     "compose_cartridges",
     "compute_layer_tomography",
     "discover_architecture",
     "discover_fused_moe_targets",
+    "discover_multimodal_projectors",
     "estimate_fisher_curvature",
+    "estimate_model_memory",
+    "format_trial_verdict",
     "generate_html_report",
+    "get_recipe",
     "harvest_onset_activations",
+    "launch_studio",
+    "list_recipes",
     "orthogonalize_cartridges",
+    "recommend_trial",
+    "render_recipes_table",
     "scale_edit_plan",
     "soup_edit_plans",
 ]

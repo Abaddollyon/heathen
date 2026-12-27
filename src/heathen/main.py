@@ -27,13 +27,87 @@ for stream in (sys.stdout, sys.stderr):
 from .config import Settings
 
 
+def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
+    """Handle lightweight subcommands (`studio`, `recipes`) without importing ML deps."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return False
+
+    cmd = args[0]
+    if cmd == "studio":
+        import argparse
+        import threading
+
+        parser = argparse.ArgumentParser(
+            prog="heathen studio",
+            description="Launch the local drag-and-drop Heathen Web Studio.",
+        )
+        parser.add_argument(
+            "--host",
+            default="127.0.0.1",
+            help="Loopback bind host (default: 127.0.0.1).",
+        )
+        parser.add_argument(
+            "--port",
+            type=int,
+            default=8765,
+            help="Bind port (default: 8765; 0 picks an ephemeral port).",
+        )
+        parser.add_argument(
+            "--open-browser",
+            action="store_true",
+            help="Open Heathen Studio automatically in your default web browser.",
+        )
+        parsed = parser.parse_args(args[1:])
+
+        from .studio_ui import launch_studio
+
+        server = launch_studio(
+            host=parsed.host,
+            port=parsed.port,
+            open_browser=parsed.open_browser,
+        )
+        sys.stdout.write(
+            f"Heathen Studio running at {server.url} (Press Ctrl+C to stop)\n"
+        )
+        sys.stdout.flush()
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            sys.stdout.write("\nStopping Heathen Studio...\n")
+            sys.stdout.flush()
+        finally:
+            server.stop()
+        return True
+
+    if cmd == "recipes":
+        import argparse
+
+        parser = argparse.ArgumentParser(
+            prog="heathen recipes",
+            description="Print Heathen's curated model-surgery recipes.",
+        )
+        parser.parse_args(args[1:])
+
+        from .recipes import render_recipes_table
+
+        sys.stdout.write(render_recipes_table() + "\n")
+        sys.stdout.flush()
+        return True
+
+    return False
+
+
 def _is_help_invocation() -> bool:
     args = sys.argv[1:]
     return "-h" in args or "--help" in args
 
 
-# Parse and handle CLI help before importing heavyweight ML/runtime dependencies.
-if _is_help_invocation():
+# Parse lightweight subcommands or CLI help before importing heavyweight ML/runtime dependencies.
+if len(sys.argv) > 1 and sys.argv[1] in ("studio", "recipes"):
+    if _dispatch_fast_subcommand():
+        raise SystemExit(0)
+elif _is_help_invocation():
     Settings()
 
 
@@ -214,6 +288,22 @@ def save_gguf_lora(
     return lora_manifest
 
 
+def _is_inplace_weight_modifier(modifier: Any) -> bool:
+    """Return True if ``modifier`` (or a composite stage) patches weights in place."""
+    if modifier is None:
+        return False
+    cls_name = type(modifier).__name__
+    if cls_name in ("LASER", "RouterSurgery"):
+        return True
+    stages = getattr(modifier, "stages", None)
+    if stages is not None:
+        return any(
+            _is_inplace_weight_modifier(getattr(stage, "modifier", stage))
+            for stage in stages
+        )
+    return False
+
+
 def obtain_export_strategy(
     settings: Settings,
     model: Model,
@@ -278,6 +368,11 @@ def obtain_export_strategy(
 
         print()
 
+    inplace_only = _is_inplace_weight_modifier(modifier)
+    inplace_reason = (
+        "modifier patches weights in place; use full merge" if inplace_only else None
+    )
+
     choices = [
         Choice(
             title="Merge the LoRA and export the full model"
@@ -291,6 +386,7 @@ def obtain_export_strategy(
         Choice(
             title="Export the LoRA only (can be merged later)",
             value=ExportStrategy.ADAPTER,
+            disabled=inplace_reason,
         ),
     ]
 
@@ -300,6 +396,7 @@ def obtain_export_strategy(
             Choice(
                 title="Streaming low-RAM safetensors merge (local checkpoint)",
                 value=ExportStrategy.STREAMING_MERGE,
+                disabled=inplace_reason,
             )
         )
 
@@ -308,9 +405,12 @@ def obtain_export_strategy(
             title="Export portable fixed-magnitude DoRA adapter (row-scale exact)",
             value=ExportStrategy.DORA_ADAPTER,
             # Additive edits can't be represented as fixed-magnitude DoRA.
-            disabled=None
-            if model.get_active_row_scales()
-            else "requires a modifier that preserves row norms",
+            disabled=inplace_reason
+            or (
+                None
+                if model.get_active_row_scales()
+                else "requires a modifier that preserves row norms"
+            ),
         )
     )
 
@@ -319,6 +419,7 @@ def obtain_export_strategy(
             Choice(
                 title="Export GGUF v3 LoRA adapter (llama.cpp / Ollama compatible)",
                 value=ExportStrategy.GGUF_LORA,
+                disabled=inplace_reason,
             )
         )
 
@@ -1903,6 +2004,9 @@ def run():
 
 
 def main():
+    if _dispatch_fast_subcommand():
+        return
+
     rich.traceback.install()
 
     try:
