@@ -291,6 +291,12 @@ class Settings(BaseModel):
         return self
 
 
+# Share of a direction's norm that has to lie outside of the protected subspace. Anything
+# below is mostly made up of the damping and the estimation error of that subspace, so
+# scaling it up to a unit vector would yield an edit of the protected capability.
+_PROTECTED_DIRECTION_FLOOR = 0.05
+
+
 def _orthonormal_rows(matrix: Tensor, noise: float) -> Tensor:
     if matrix.numel() == 0:
         return matrix.new_empty((0, matrix.shape[1]))
@@ -313,6 +319,8 @@ def compute_overthinking_subspace(
 
     Row 0 points along the mean shift ``mu_overthinking - mu_concise`` (after
     optional null-space projection against ``reasoning`` capability activations).
+    If less than 5% of its norm remains after that projection, then the direction
+    belongs to the protected subspace, and the result is empty, so nothing is edited.
     When ``subspace_rank > 1``, additional rows capture top principal directions
     of the remaining overthinking contrast.
     """
@@ -382,14 +390,16 @@ def compute_overthinking_subspace(
         # Re-orthonormalize while preserving row 0 alignment with raw_diff.
         row0 = projected[0]
         row0_norm = torch.linalg.vector_norm(row0).item()
-        if row0_norm <= noise:
+        # Rows of the basis are unit vectors, so the noise of activations doesn't apply.
+        original_norm = torch.linalg.vector_norm(basis[0]).item()
+        if row0_norm <= _PROTECTED_DIRECTION_FLOOR * original_norm:
             return torch.empty((0, d_model), dtype=torch.float32)
         unit0 = (row0 / row0_norm).unsqueeze(0)
         if float((unit0[0] @ raw_diff).item()) < 0.0:
             unit0 = -unit0
         if projected.shape[0] > 1:
             tail = projected[1:] - (projected[1:] @ unit0.T) @ unit0
-            tail_ortho = _orthonormal_rows(tail, noise)
+            tail_ortho = _orthonormal_rows(tail, _PROTECTED_DIRECTION_FLOOR)
             basis = torch.cat((unit0, tail_ortho), dim=0)[:subspace_rank]
         else:
             basis = unit0

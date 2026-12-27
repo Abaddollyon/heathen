@@ -40,7 +40,43 @@ from heathen.nullspace import (
 from heathen.utils import Prompt, batchify, format_dataset_specification, print
 
 _PEFT_PREFIX = "base_model.model."
-_LAYER_SUFFIX = re.compile(r"(?:^|\.)((?:layers|h|blocks)\.\d+\..+)$")
+_LAYER_NAME = re.compile(
+    r"^(?:(?P<prefix>.*?)\.)?(?P<suffix>(?:layers|h|blocks)\.\d+\..+)$"
+)
+# Paths in front of the layers of a text decoder. Encoders of other modalities, and
+# further decoders such as those of speech, have layers with the same names in them.
+_DECODER_PREFIXES = {
+    "",
+    "model",
+    "model.language_model",
+    "model.language_model.model",
+    "model.text_model",
+    "model.decoder",
+    "language_model",
+    "language_model.model",
+    "text_model",
+    "decoder",
+    "transformer",
+    "gpt_neox",
+    "backbone",
+    "thinker.model",
+}
+_FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+# Tensors stored next to quantized weights, which are meaningless without them.
+_QUANTIZATION_SUFFIXES = (
+    "weight_scale",
+    "weight_scale_inv",
+    "weight_scale_2",
+    "weight_zero_point",
+    "weight_packed",
+    "weight_format",
+    "weight.absmax",
+    "weight.nested_absmax",
+    "weight.quant_map",
+    "scale_weight",
+    "SCB",
+    "qweight",
+)
 
 # The functions below are shared with the other modifiers of this family.
 
@@ -71,12 +107,21 @@ def residual_writers(model: Model) -> Iterator[tuple[int, str, int, str, Any]]:
 
 @torch.no_grad()
 def capture_token_inputs(
-    model: Model, names: Sequence[str], prompts: list[Prompt], *, tokens_per_prompt: int
+    model: Model,
+    names: Sequence[str],
+    prompts: list[Prompt],
+    *,
+    tokens_per_prompt: int,
+    on_call: Callable[[str, tuple[Any, ...], dict[str, Any], Any, Tensor], None]
+    | None = None,
 ) -> dict[str, Tensor]:
     """Return FP32 inputs of modules for the last tokens of each prompt, without padding.
 
     The result maps names within the base model to tensors of shape (token, component).
     Modules that don't process every token, such as individual experts, are left out.
+
+    If given, `on_call` receives the name, arguments, keyword arguments and output of each
+    call, and a mask of the captured tokens among the flattened ones.
     """
     base = unwrap_model(model)
     rows: dict[str, list[Tensor]] = {}
@@ -106,6 +151,22 @@ def capture_token_inputs(
 
             return hook
 
+        def make_output_hook(
+            name: str, mask: Tensor
+        ) -> Callable[[nn.Module, tuple[Any, ...], dict[str, Any], Any], None]:
+            def hook(
+                module: nn.Module,
+                args: tuple[Any, ...],
+                kwargs: dict[str, Any],
+                out: Any,
+            ) -> None:
+                inputs = args[0] if args else next(iter(kwargs.values()))
+                if inputs.shape[:-1].numel() == mask.numel():
+                    assert on_call is not None
+                    on_call(name, args, kwargs, out, mask.flatten())
+
+            return hook
+
         handles = []
         try:
             for name in names:
@@ -114,6 +175,12 @@ def capture_token_inputs(
                         make_hook(name, mask), with_kwargs=True
                     )
                 )
+                if on_call is not None:
+                    handles.append(
+                        base.get_submodule(name).register_forward_hook(
+                            make_output_hook(name, mask), with_kwargs=True
+                        )
+                    )
             model.generate(batch, max_new_tokens=1, use_cache=False)
         finally:
             for handle in handles:
@@ -128,7 +195,28 @@ def linear_weight(module: Any) -> Tensor:
     if quant_state is not None:
         # 4-bit quantization.
         weight = BNB_F.dequantize_4bit(weight.data, quant_state)
+    if weight.dtype not in _FLOAT_DTYPES:
+        raise ValueError(f"Can't dequantize a weight of type {weight.dtype}")
     return weight.detach().to(torch.float32)
+
+
+def relative_rank_tolerance(shape: Sequence[int]) -> float:
+    """Return the singular value, relative to the largest, that counts as zero in FP64.
+
+    This must not depend on the dtype that a matrix was stored in: the usual tolerance
+    eps * max(shape) exceeds 1 for BF16 matrices with 128 rows, which rejects all singular
+    values. The lower bound covers the rounding errors of FP32 matrices.
+    """
+    return min(max(1e-6, torch.finfo(torch.float64).eps * max(shape)), 0.5)
+
+
+def reject_rescaled_protection(protected: bool, preserve_row_magnitudes: bool) -> None:
+    if protected and preserve_row_magnitudes:
+        # The rescaled rows of W itself change the outputs for protected inputs.
+        raise ValueError(
+            "Capability inputs can't be protected if preserve_row_magnitudes is set, "
+            "because rescaling the rows changes the outputs for all inputs"
+        )
 
 
 def resolve_capability_bases(
@@ -155,9 +243,9 @@ def resolve_capability_bases(
         if not columns.any():
             continue
         U, S, _ = torch.linalg.svd(columns.detach().cpu().double(), full_matrices=False)
-        # Rounding errors of the given columns must not count as further dimensions,
-        # because their span would then quickly become the entire input space.
-        kept = S > torch.finfo(columns.dtype).eps * max(columns.shape) * S[0]
+        # Rounding errors of the given columns should not count as further dimensions.
+        # Protecting too many of them is still safer than dropping a given one.
+        kept = S > relative_rank_tolerance(columns.shape) * S[0]
         energy = S[kept].square().sum().item()
         resolved[name] = CapabilityBasis(U[:, kept], S[kept], energy, 0.0, d_in)
     if bases:
@@ -258,18 +346,63 @@ class SafetensorsCheckpoint(Mapping[str, Tensor]):
         return len(self._files)
 
 
+def resolve_checkpoint_keys(
+    weights: Mapping[str, Any], module_names: Sequence[str]
+) -> dict[str, str]:
+    """Map modules of the decoder to the keys of their weights in a checkpoint.
+
+    The path in front of the layer list may differ, e.g. between a text-only checkpoint
+    and a multimodal one. It is then replaced by another known path of a text decoder,
+    which has to be the same for all modules, and has to provide all of them.
+    """
+    exact = {name: f"{name}.weight" for name in module_names}
+    if all(key in weights for key in exact.values()):
+        return exact
+
+    matches = {name: _LAYER_NAME.match(key) for name, key in exact.items()}
+    suffixes = {name: match["suffix"] for name, match in matches.items() if match}
+    prefixes = {match["prefix"] for match in matches.values() if match}
+    if len(suffixes) == len(exact) and len(prefixes) == 1:
+        found = []
+        for prefix in sorted(_DECODER_PREFIXES):
+            keys = {
+                name: f"{prefix}.{suffix}" if prefix else suffix
+                for name, suffix in suffixes.items()
+            }
+            if all(key in weights for key in keys.values()):
+                found.append(keys)
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise KeyError(
+                "The checkpoint has several decoders that match the model, such as "
+                f"{next(iter(found[0].values()))} and {next(iter(found[1].values()))}"
+            )
+    missing = next(key for key in exact.values() if key not in weights)
+    raise KeyError(f"No unambiguous weight for {missing} in the checkpoint")
+
+
 def find_weight(weights: Mapping[str, Tensor], module_name: str) -> Tensor:
     """Return the weight of a module, whose path may differ before the layer list."""
-    key = f"{module_name}.weight"
-    if key in weights:
-        return weights[key]
-    match = _LAYER_SUFFIX.search(key)
-    if match:
-        suffix = match.group(1)
-        found = [k for k in weights if k == suffix or k.endswith(f".{suffix}")]
-        if len(found) == 1:
-            return weights[found[0]]
-    raise KeyError(f"No unambiguous weight for {module_name} in the checkpoint")
+    key = resolve_checkpoint_keys(weights, [module_name])[module_name]
+    return read_weight(weights, key)
+
+
+def read_weight(weights: Mapping[str, Tensor], key: str) -> Tensor:
+    """Return a weight, whose values must be those that the model computes with."""
+    stem = key.removesuffix("weight")
+    companions = [
+        stem + suffix for suffix in _QUANTIZATION_SUFFIXES if stem + suffix in weights
+    ]
+    weight = weights[key].detach()
+    quantized = weight.is_quantized or weight.dtype not in _FLOAT_DTYPES
+    if quantized or companions:
+        reason = companions[0] if companions else str(weight.dtype)
+        raise ValueError(
+            f"{key} is quantized ({reason}). Its raw values can't be compared to other "
+            "weights, so convert the checkpoint to an unquantized one first."
+        )
+    return weight
 
 
 @torch.no_grad()
@@ -341,7 +474,8 @@ class Settings(BaseModel):
     weights_sha256: str | None = Field(
         default=None,
         description=(
-            "Digest of all tensors used from the source and base checkpoints. "
+            "Digest of all tensors used from the source and base checkpoints, or from the "
+            "loaded model if there is no base checkpoint. "
             "Determined automatically if not set, and verified otherwise."
         ),
     )
@@ -367,7 +501,8 @@ class Settings(BaseModel):
         default=False,
         description=(
             "Whether to rescale the rows of the modified matrices to their original "
-            "magnitudes. Null-space projections are exact only if this is disabled."
+            "magnitudes. This changes the outputs for all inputs, so it can't be "
+            "combined with the protection of capability inputs."
         ),
     )
 
@@ -395,6 +530,9 @@ class Settings(BaseModel):
     def _validate_ranges(self) -> Settings:
         if self.min_alpha > self.max_alpha:
             raise ValueError("min_alpha must not exceed max_alpha")
+        reject_rescaled_protection(
+            self.capability_prompts is not None, self.preserve_row_magnitudes
+        )
         return self
 
 
@@ -458,6 +596,14 @@ class TaskVector(Modifier[TaskVectorParameters]):
         if self.settings.base_model is not None:
             base = SafetensorsCheckpoint(self.settings.base_model)
         assert source is not None
+        reject_rescaled_protection(
+            bool(self.capability_bases) or self.settings.capability_prompts is not None,
+            self.settings.preserve_row_magnitudes,
+        )
+        # Resolve all names first, which is cheap and detects unsuitable checkpoints.
+        names = [name for *_, name, _ in residual_writers(model)]
+        source_keys = resolve_checkpoint_keys(source, names)
+        base_keys = {} if base is None else resolve_checkpoint_keys(base, names)
 
         bases = self._load_capability_bases(ctx)
         print()
@@ -466,17 +612,25 @@ class TaskVector(Modifier[TaskVectorParameters]):
         self.retained_energy = {}
         digest = hashlib.sha256()
 
-        def load(weights: Mapping[str, Tensor], name: str, device: Any) -> Tensor:
-            weight = find_weight(weights, name).detach()
-            digest.update(f"{name}:{weight.dtype}:{tuple(weight.shape)};".encode())
+        def pin(label: str, weight: Tensor) -> None:
+            digest.update(f"{label}:{weight.dtype}:{tuple(weight.shape)};".encode())
             data = weight.cpu().contiguous().flatten().view(torch.uint8)
             digest.update(memoryview(data.numpy()))
-            return weight.to(device, torch.float32)
+
+        def load(weights: Mapping[str, Tensor], key: str, name: str) -> Tensor:
+            weight = read_weight(weights, key)
+            pin(name, weight)
+            return weight.to(live.device, torch.float32)
 
         for *_, name, module in residual_writers(model):
             live = linear_weight(module)
-            old = live if base is None else load(base, name, live.device)
-            new = load(source, name, live.device)
+            if base is None:
+                # The result depends on the loaded model just like on a checkpoint.
+                pin(f"live:{name}", live)
+                old = live
+            else:
+                old = load(base, base_keys[name], name)
+            new = load(source, source_keys[name], name)
             if new.shape != live.shape:
                 raise ValueError(
                     f"The source of {name} has shape {tuple(new.shape)}, "

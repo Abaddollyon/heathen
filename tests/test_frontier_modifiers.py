@@ -16,7 +16,12 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from torch import Tensor, nn
+from torch.overrides import TorchFunctionMode
 from transformers import (
+    DeepseekV3Config,
+    DeepseekV3ForCausalLM,
+    GptOssConfig,
+    GptOssForCausalLM,
     LlamaConfig,
     LlamaForCausalLM,
     MixtralConfig,
@@ -36,12 +41,26 @@ from heathen.config import (
 from heathen.model import Model
 from heathen.modifier import Modifier
 from heathen.modifiers import laser, rmu, router_surgery, task_vector
-from heathen.modifiers.laser import LASER, LASERParameters, ReversibleWeightPatcher
-from heathen.modifiers.rmu import RMU, RMUParameters, solve_rmu_update
+from heathen.modifiers.laser import (
+    LASER,
+    LASERParameters,
+    ReversibleWeightPatcher,
+    check_patchable,
+)
+from heathen.modifiers.rmu import (
+    RMU,
+    RMUParameters,
+    mean_singular_energy,
+    solve_rmu_update,
+)
 from heathen.modifiers.router_surgery import (
+    RouterCall,
     RouterSurgery,
     RouterSurgeryParameters,
+    capture_routing,
     discover_routers,
+    read_routing,
+    realize_router_shift,
     routing_probabilities,
     solve_router_shift,
 )
@@ -51,6 +70,9 @@ from heathen.modifiers.task_vector import (
     TaskVectorParameters,
     capture_token_inputs,
     compute_task_vector_factors,
+    find_weight,
+    resolve_capability_bases,
+    resolve_checkpoint_keys,
 )
 from heathen.nullspace import collect_capability_basis
 from heathen.plugin import Context, load_plugin
@@ -103,6 +125,48 @@ def _mixtral() -> PreTrainedModel:
     return MixtralForCausalLM(
         MixtralConfig(**COMMON, intermediate_size=16, num_local_experts=EXPERTS)
     )
+
+
+def _gpt_oss() -> PreTrainedModel:
+    model = GptOssForCausalLM(
+        GptOssConfig(
+            **COMMON,
+            intermediate_size=16,
+            num_local_experts=EXPERTS,
+            num_experts_per_tok=2,
+        )
+    )
+    for name, parameter in model.named_parameters():
+        if name.endswith("router.bias"):
+            nn.init.normal_(parameter)
+    return model
+
+
+def _deepseek_v3() -> PreTrainedModel:
+    options: dict[str, Any] = {**COMMON, "head_dim": 4, "num_key_value_heads": 4}
+    model = DeepseekV3ForCausalLM(
+        DeepseekV3Config(
+            **options,
+            intermediate_size=32,
+            moe_intermediate_size=16,
+            first_k_dense_replace=0,
+            n_routed_experts=EXPERTS,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            n_group=2,
+            topk_group=1,
+            kv_lora_rank=8,
+            q_lora_rank=8,
+            qk_rope_head_dim=4,
+            qk_nope_head_dim=4,
+            v_head_dim=4,
+        )
+    )
+    for name, buffer in model.named_buffers():
+        if name.endswith("e_score_correction_bias"):
+            # Large enough to select other experts than the logits suggest.
+            buffer.copy_(torch.linspace(0.3, -0.3, EXPERTS))
+    return model
 
 
 def make_context(build: Callable[[], PreTrainedModel]) -> tuple[Context, Model]:
@@ -376,6 +440,125 @@ class LASERTests(FrontierTestCase):
             first.patch("p", parameter, torch.full((3,), float("inf")))
         self.assertTrue(torch.equal(parameter, torch.ones(3)))
 
+    def test_failures_roll_back_every_weight(self) -> None:
+        modifier = self.make()
+        parameters = LASERParameters(0.0, 1.0, 0.25, "both")
+        original = ReversibleWeightPatcher.patch
+        for error in (RuntimeError("boom"), KeyboardInterrupt("boom")):
+            calls = 0
+
+            def fail(*args: Any, error: BaseException = error) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 4:
+                    raise error
+                original(*args)
+
+            with (
+                self.subTest(error=type(error)),
+                patch.object(ReversibleWeightPatcher, "patch", fail),
+                self.assertRaisesRegex(type(error), "boom"),
+            ):
+                modifier.modify_model(self.ctx, parameters)
+            self.assertEqual(calls, 4)
+            self.assertEqual(max_diff(base_state(self.model), self.stock), 0.0)
+            self.assertFalse(modifier.last_reports)
+            self.assertFalse(modifier._patcher.patched_names)
+        modifier.modify_model(self.ctx, parameters)
+        self.assertEqual(len(modifier.last_reports), 6)
+        self.assert_restored(modifier)
+
+    def test_unsuitable_weights_are_found_before_the_first_edit(self) -> None:
+        def replace_last(tensor: Tensor) -> None:
+            base = laser.unwrap_model(self.model)
+            module = cast(Any, base.get_submodule(modifier._targets[-1].name))
+            getattr(module, "base_layer", module).weight = nn.Parameter(
+                tensor, requires_grad=False
+            )
+
+        shape = (HIDDEN, 40)
+        first = "model.layers.0.mlp.down_proj.weight"
+        with torch.inference_mode():
+            inference = torch.randn(shape)
+        for reason, value in (
+            ("inference", lambda _: inference),
+            ("meta", lambda _: torch.empty(shape, device="meta")),
+            ("int8", lambda _: torch.ones(shape, dtype=torch.int8)),
+            ("share memory", lambda _: torch.randn(HIDDEN, 1).expand(shape)),
+            ("share memory", lambda weight: weight.view(shape)),
+        ):
+            with self.subTest(reason=reason):
+                self.ctx, self.model = make_context(self.build)
+                modifier = self.make()
+                live = dict(self.model.model.named_parameters())
+                weight = live[
+                    "base_model.model." + first.replace(".weight", ".base_layer.weight")
+                ]
+                replace_last(value(weight.detach()))
+                with (
+                    patch.object(ReversibleWeightPatcher, "patch") as patched,
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    modifier.modify_model(
+                        self.ctx, LASERParameters(0.0, 1.0, 0.25, "mlp")
+                    )
+                patched.assert_not_called()
+                self.assertTrue(torch.equal(weight, self.stock[first]))
+
+    def test_memory_overlaps(self) -> None:
+        storage = torch.randn(8, 6)
+        rows = {"a": storage[:4], "b": storage[4:]}
+        check_patchable(rows)
+        check_patchable({"a": storage.T, "scalar": torch.ones(())})
+        check_patchable({"empty": storage[:0], "a": storage})
+        for overlapping in (
+            {"a": storage[:5], "b": storage[4:]},
+            {"a": storage, "b": storage.T},
+            {"a": storage, "b": storage},
+            # The range in between doesn't hide the one that contains it.
+            {"a": storage, "b": storage[1:2], "c": storage[5:6]},
+        ):
+            with self.assertRaisesRegex(ValueError, "share memory"):
+                check_patchable(overlapping)
+        for repeated in (
+            torch.ones(1, 6).expand(8, 6),
+            torch.ones(8, 1).expand(8, 6),
+            torch.arange(10.0).unfold(0, 4, 1),
+        ):
+            with self.assertRaisesRegex(ValueError, "share memory"):
+                check_patchable({"a": repeated})
+        # Editing a part of an unselected parameter would change that one, too.
+        with self.assertRaisesRegex(ValueError, "share memory"):
+            check_patchable({"b": storage[2:3]}, {"a": storage, "c": torch.ones(2)})
+        # Overlaps among parameters that aren't edited don't matter.
+        check_patchable({"d": torch.ones(2)}, {"a": storage, "b": storage})
+
+    def test_restoring_continues_after_a_failure(self) -> None:
+        class Stubborn(nn.Parameter):
+            broken = False
+
+            def copy_(self, other: Tensor, non_blocking: bool = False) -> Tensor:
+                if self.broken:
+                    raise OSError("unavailable")
+                return super().copy_(other, non_blocking)
+
+        parameters = {name: Stubborn(torch.ones(3)) for name in "abc"}
+        patcher = ReversibleWeightPatcher()
+        with patch.object(laser, "_is_patchable", return_value=True):
+            with self.assertRaisesRegex(ValueError, "original"), patcher.transaction():
+                for name, parameter in parameters.items():
+                    patcher.patch(name, parameter, torch.zeros(3))
+                parameters["b"].broken = True
+                raise ValueError("original")
+        for name in "ac":
+            self.assertTrue(torch.equal(parameters[name], torch.ones(3)))
+        self.assertEqual(patcher.patched_names, ["b"])
+        with self.assertRaisesRegex(RuntimeError, "b"):
+            patcher.restore()
+        parameters["b"].broken = False
+        patcher.restore()
+        self.assertTrue(torch.equal(parameters["b"], torch.ones(3)))
+
     def test_contract(self) -> None:
         modifier = self.make()
         self.assertTrue(modifier.reproducible)
@@ -458,9 +641,146 @@ class RouterSolverTests(unittest.TestCase):
             self.solve()
 
 
+class RouterRealizationTests(unittest.TestCase):
+    """Edits are validated with the router itself, in its own precision."""
+
+    def setUp(self) -> None:
+        rng = torch.random.get_rng_state()
+        self.addCleanup(torch.random.set_rng_state, rng)
+        torch.manual_seed(5)
+
+    def realize(
+        self, router: nn.Module, good: Tensor, bad: Tensor, limit: float, **options: Any
+    ) -> Any:
+        weight = cast(Tensor, router.weight)
+        call = RouterCall((bad.to(weight.dtype),), {})
+        masses = [call.replay(router, x, weight).mass for x in (good, bad)]
+        objective = options.pop("objective", "suppress")
+        shift = solve_router_shift(
+            weight,
+            good,
+            bad,
+            max_logit_shift=limit,
+            expert_count=2,
+            preservation_weight=options.pop("preservation_weight", 1.0),
+            objective=objective,
+            good_mass=masses[0],
+            bad_mass=masses[1],
+        )
+        assert shift is not None
+        return realize_router_shift(
+            router, call, shift, good, bad, max_logit_shift=limit, objective=objective
+        )
+
+    def test_bound_holds_after_rounding(self) -> None:
+        accepted = 0
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            for limit in (0.3, 1.0, 6.0):
+                for objective in ("suppress", "awaken"):
+                    router = nn.Linear(32, EXPERTS, dtype=dtype)
+                    nn.init.normal_(router.weight, std=0.5)
+                    nn.init.normal_(cast(Tensor, router.bias), std=3)
+                    original = router.weight.detach().clone()
+                    good = torch.randn(40, 32).to(dtype).float()
+                    bad = (torch.randn(30, 32) + torch.randn(32)).to(dtype).float()
+                    realized = self.realize(
+                        router, good, bad, limit, objective=objective
+                    )
+                    self.assertTrue(torch.equal(router.weight, original))
+                    if realized is None:
+                        continue
+                    accepted += 1
+                    shift, edited = realized
+                    self.assertEqual(edited.dtype, dtype)
+                    with torch.no_grad():
+                        for x in (good, bad):
+                            before = router(x.to(dtype)).double()
+                            after = nn.functional.linear(
+                                x.to(dtype), edited, router.bias
+                            ).double()
+                            self.assertLessEqual(
+                                (after - before).abs().max().item(), limit
+                            )
+                        # `x` is still the bad inputs.
+                        mass = after.softmax(-1) - before.softmax(-1)
+                    change = mass.mean(0) @ shift.expert_shift.abs()
+                    sign = -1 if objective == "suppress" else 1
+                    self.assertGreaterEqual(sign * change.item(), -1e-6)
+                    self.assertLessEqual(shift.realized_logit_shift, limit)
+        self.assertGreater(accepted, 12)
+
+    def test_shifts_in_the_wrong_direction_are_rejected(self) -> None:
+        router = nn.Linear(8, EXPERTS, bias=False)
+        offset = torch.zeros(8)
+        offset[0] = 1
+        # Both means are on the same side, so that a probe along their difference, which
+        # only separates the prompts, has the opposite sign for bad prompts.
+        good = 0.01 * torch.randn(20, 8) - 5 * offset
+        bad = 0.01 * torch.randn(20, 8) - 2 * offset
+        for objective in ("suppress", "awaken"):
+            options: Any = {"objective": objective, "preservation_weight": 0.0}
+            self.assertIsNotNone(self.realize(router, -good, -bad + 10, 4.0, **options))
+            self.assertIsNone(self.realize(router, good, bad, 4.0, **options))
+
+    def test_routing_that_moves_the_wrong_way_is_rejected(self) -> None:
+        class Contrary(nn.Module):
+            """Prefers the experts with the lowest logits."""
+
+            def __init__(self, weight: nn.Parameter) -> None:
+                super().__init__()
+                self.weight = weight
+
+            def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+                logits = x @ self.weight.T
+                weights, indices = (-logits).softmax(-1).topk(2)
+                return logits, weights, indices
+
+        good, bad = torch.randn(40, 16), torch.randn(30, 16) + 2 * torch.randn(16)
+        plain = nn.Linear(16, EXPERTS, bias=False)
+        contrary = Contrary(cast(nn.Parameter, plain.weight))
+        self.assertIsNotNone(self.realize(plain, good, bad, 4.0))
+        self.assertIsNone(self.realize(contrary, good, bad, 4.0))
+
+    def test_output_formats(self) -> None:
+        x, weight = torch.randn(5, 8), torch.randn(EXPERTS, 8)
+        logits = x @ weight.T
+        top, indices = logits.topk(2)
+        weights = top.softmax(-1)
+        mass = torch.zeros(5, EXPERTS).scatter(1, indices, weights)
+        # As returned by Mixtral, Granite and Gemma 4, respectively.
+        for output in (
+            (logits, weights, indices),
+            (indices, weights, logits),
+            (logits.softmax(-1), weights, indices),
+        ):
+            routing = read_routing(output, x, weight)
+            torch.testing.assert_close(routing.mass, mass.double())
+            torch.testing.assert_close(routing.logits.float(), logits)
+            assert routing.selected is not None
+            self.assertTrue(torch.equal(routing.selected, indices))
+        # Llama 4 returns a score for every expert, which is zero if it isn't selected.
+        scores = torch.zeros(5, EXPERTS).scatter(1, indices, top.sigmoid())
+        routing = read_routing((scores, logits), x, weight)
+        torch.testing.assert_close(routing.mass, scores.double())
+        # A mask selects tokens of the output, which may have more dimensions.
+        mask = torch.tensor([True, False, True, True, False])
+        batched = (logits[None], weights[None], indices[None])
+        routing = read_routing(batched, x[mask], weight, mask=mask)
+        torch.testing.assert_close(routing.mass, mass[mask].double())
+        # Linear gates leave the selection to the block.
+        routing = read_routing(logits, x, weight)
+        torch.testing.assert_close(
+            routing.mass, routing_probabilities(x, weight), atol=1e-6, rtol=1e-5
+        )
+
+
 class RouterSurgeryTests(FrontierTestCase):
     build = staticmethod(_qwen3_moe)
     router_names = tuple(f"model.layers.{i}.mlp.gate" for i in range(3))
+    top_k = 2
+    # Whether the weights of experts change gradually with the logits. If not, then small
+    # changes of these can already change the weights that good prompts give the experts.
+    gradual = True
 
     def make(self, **settings: Any) -> RouterSurgery:
         modifier = RouterSurgery(
@@ -499,16 +819,89 @@ class RouterSurgeryTests(FrontierTestCase):
             )
         self.assertEqual(count_hooks(self.model), 0)
 
+    def test_calibration_uses_the_actual_selection(self) -> None:
+        base = laser.unwrap_model(self.model)
+        for prompts in (GOOD, BAD):
+            inputs, routings, calls = capture_routing(
+                self.model, self.router_names, prompts, tokens_per_prompt=4
+            )
+            for name in self.router_names:
+                router = cast(Any, base.get_submodule(name))
+                with torch.no_grad():
+                    logits, weights, indices = router(inputs[name])
+                routing = routings[name]
+                selected = cast(Tensor, routing.selected)
+                self.assertEqual(selected.shape, (len(inputs[name]), self.top_k))
+                self.assertTrue(
+                    torch.equal(selected.sort(dim=1)[0], indices.sort(dim=1)[0])
+                )
+                expected = torch.zeros(len(selected), EXPERTS)
+                expected.scatter_(1, indices, weights.float())
+                torch.testing.assert_close(
+                    routing.mass.float(), expected, atol=1e-4, rtol=1e-4
+                )
+                torch.testing.assert_close(
+                    routing.logits.float(), logits.float(), atol=1e-4, rtol=1e-4
+                )
+                replayed = calls[name].replay(router, inputs[name], router.weight)
+                torch.testing.assert_close(
+                    replayed.mass, routing.mass, atol=1e-4, rtol=1e-4
+                )
+        self.assertEqual(count_hooks(self.model), 0)
+
+    def test_failures_roll_back_every_router(self) -> None:
+        modifier = self.make()
+        parameters = RouterSurgeryParameters(0.0, 1.0, 6.0, 2, 1.0)
+        modifier.modify_model(self.ctx, parameters)
+        self.assertGreater(len(modifier.last_shifts), 1)
+        modifier.reset_model(self.ctx)
+        with (
+            patch.object(
+                router_surgery,
+                "solve_router_shift",
+                side_effect=[*self.solutions(modifier, parameters), OSError("boom")],
+            ),
+            self.assertRaisesRegex(OSError, "boom"),
+        ):
+            modifier.modify_model(self.ctx, parameters)
+        self.assertEqual(max_diff(base_state(self.model), self.stock), 0.0)
+        self.assertFalse(modifier.last_shifts)
+
+        # Routers that share a weight can't be edited independently.
+        base = laser.unwrap_model(self.model)
+        first, _, last = (
+            cast(Any, base.get_submodule(name)) for name in self.router_names
+        )
+        last.weight = first.weight
+        with self.assertRaisesRegex(ValueError, "share memory"):
+            modifier.modify_model(self.ctx, parameters)
+        self.assertTrue(
+            torch.equal(first.weight, self.stock[f"{self.router_names[0]}.weight"])
+        )
+
+    def solutions(
+        self, modifier: RouterSurgery, parameters: RouterSurgeryParameters
+    ) -> list[Any]:
+        """Return the shifts of the first two routers."""
+        base = laser.unwrap_model(self.model)
+        return [
+            solve_router_shift(
+                cast(Tensor, base.get_submodule(name).weight),
+                modifier._good_inputs[name],
+                modifier._bad_inputs[name],
+                max_logit_shift=parameters.max_logit_shift,
+                expert_count=parameters.expert_count,
+                preservation_weight=parameters.preservation_weight,
+            )
+            for name in self.router_names[:2]
+        ]
+
     def live_mass(self, name: str, experts: list[int]) -> tuple[float, float]:
         """Run the model to measure the routing mass for good and bad prompts."""
-        weight = base_state(self.model)[f"{name}.weight"]
         good, bad = (
-            routing_probabilities(
-                capture_token_inputs(
-                    self.model, self.router_names, p, tokens_per_prompt=4
-                )[name],
-                weight,
-            )
+            capture_routing(self.model, self.router_names, p, tokens_per_prompt=4)[1][
+                name
+            ].mass
             for p in (GOOD, BAD)
         )
         return (
@@ -536,10 +929,16 @@ class RouterSurgeryTests(FrontierTestCase):
                 changed = {k for k in state if not torch.equal(state[k], self.stock[k])}
                 self.assertEqual(changed, {f"{name}.weight"})
                 self.assertGreater(sign * (bad_after - bad_before), 0.05)
-                self.assertLess(
-                    abs(good_after - good_before), 0.3 * abs(bad_after - bad_before)
-                )
+                if self.gradual:
+                    self.assertLess(
+                        abs(good_after - good_before), 0.3 * abs(bad_after - bad_before)
+                    )
                 change = state[f"{name}.weight"] - self.stock[f"{name}.weight"]
+                good_shift, bad_shift = (
+                    (inputs[name] @ change.T).norm(dim=1).mean().item()
+                    for inputs in (modifier._good_inputs, modifier._bad_inputs)
+                )
+                self.assertLess(good_shift, 0.3 * bad_shift)
                 for inputs in (modifier._good_inputs, modifier._bad_inputs):
                     peak = (inputs[name] @ change.T).abs().max().item()
                     self.assertLessEqual(peak, 4 + 1e-4)
@@ -560,6 +959,33 @@ class RouterSurgeryTests(FrontierTestCase):
 
 class MixtralRouterSurgeryTests(RouterSurgeryTests):
     build = staticmethod(_mixtral)
+
+
+class GptOssRouterSurgeryTests(RouterSurgeryTests):
+    """The router has a bias, and normalizes the logits of selected experts only."""
+
+    build = staticmethod(_gpt_oss)
+    router_names = tuple(f"model.layers.{i}.mlp.router" for i in range(3))
+    gradual = False
+
+
+class DeepseekV3RouterSurgeryTests(RouterSurgeryTests):
+    """Sigmoid scores, a bias that only affects the selection, and expert groups."""
+
+    build = staticmethod(_deepseek_v3)
+    gradual = False
+
+    def test_experts_differ_from_a_softmax_reconstruction(self) -> None:
+        modifier = self.make()
+        differing = 0
+        for name in self.router_names:
+            selected = cast(Tensor, modifier._bad_routing[name].selected)
+            weight = self.stock[f"{name}.weight"]
+            guessed = routing_probabilities(modifier._bad_inputs[name], weight)
+            differing += int(
+                (selected.sort(1)[0] != guessed.topk(2)[1].sort(1)[0]).any(1).sum()
+            )
+        self.assertGreater(differing, 10)
 
 
 class DenseRouterSurgeryTests(FrontierTestCase):
@@ -744,6 +1170,136 @@ class TaskVectorTests(FrontierTestCase):
             torch.testing.assert_close(module(x), x @ target.T, atol=1e-5, rtol=1e-4)
         self.assert_restored(modifier)
 
+    def test_prefixes_of_other_encoders_are_never_used(self) -> None:
+        name = "model.language_model.layers.0.mlp.down_proj"
+        suffix = "layers.0.mlp.down_proj.weight"
+        x = torch.ones(1)
+        for prefix in ("vision", "model.visual", "vision_tower.vision_model.encoder"):
+            for weights in ({f"{prefix}.{suffix}": x}, {f"talker.model.{suffix}": x}):
+                with self.assertRaises(KeyError):
+                    find_weight(weights, name)
+            weights = {f"{prefix}.{suffix}": x, f"model.{suffix}": 2 * x}
+            self.assertEqual(find_weight(weights, name).item(), 2)
+        exact = {f"{name}.weight": x, f"model.{suffix}": 2 * x}
+        self.assertEqual(find_weight(exact, name).item(), 1)
+        with self.assertRaisesRegex(KeyError, "several"):
+            find_weight({f"language_model.{suffix}": x, suffix: x}, name)
+
+        # All modules must come from the same decoder.
+        names = [f"model.layers.{i}.mlp.down_proj" for i in range(2)]
+        mixed = {
+            f"{names[0]}.weight": x,
+            "language_model.layers.1.mlp.down_proj.weight": x,
+        }
+        with self.assertRaises(KeyError):
+            resolve_checkpoint_keys(mixed, names)
+        with self.assertRaises(KeyError):
+            self.make(
+                {
+                    key.replace("model.layers.2", "vision.layers.2"): value
+                    for key, value in self.source.items()
+                }
+            )
+
+    def test_quantized_checkpoints_are_rejected(self) -> None:
+        key = "model.layers.1.mlp.down_proj.weight"
+        for value in (
+            self.source[key].to(torch.float8_e4m3fn),
+            self.source[key].to(torch.float8_e5m2),
+            (100 * self.source[key]).to(torch.int8),
+            torch.ones(480, 1, dtype=torch.uint8),
+        ):
+            with self.assertRaisesRegex(ValueError, "quantized"):
+                self.make({**self.source, key: value})
+        # Scaled values can be stored in an ordinary dtype, too.
+        for suffix in ("weight_scale", "SCB", "weight.absmax", "scale_weight"):
+            extra = {key.removesuffix("weight") + suffix: torch.ones(1)}
+            with self.assertRaisesRegex(ValueError, suffix):
+                self.make(self.source | extra)
+        modifier = TaskVector(self.model.settings, task_vector.Settings(lora_rank=4))
+        modifier.source_weights = self.source
+        modifier.base_weights = {**self.stock, key: self.stock[key].to(torch.int8)}
+        with self.assertRaisesRegex(ValueError, "quantized"):
+            modifier.init(self.ctx)
+
+    def test_digest_covers_the_live_base(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.safetensors"
+            save_file(self.source, path)
+            digest = self.make(source_model=str(path)).settings.weights_sha256
+            self.ctx, self.model = make_context(_llama)
+            self.make(source_model=str(path), weights_sha256=digest)
+
+            self.ctx, self.model = make_context(_llama)
+            with torch.no_grad():
+                self.linear(1, "mlp.down_proj").weight[3, 5] += 0.01
+            modifier = TaskVector(
+                self.model.settings,
+                task_vector.Settings(
+                    source_model=str(path), lora_rank=4, weights_sha256=digest
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "pinned"):
+                modifier.init(self.ctx)
+
+    def test_low_precision_bases_keep_their_dimensions(self) -> None:
+        # The rank must not depend on the precision of the dtype times the size.
+        for width, dtype in ((128, torch.bfloat16), (1024, torch.float16)):
+            for rank in (1, 3):
+                with self.subTest(width=width, dtype=dtype, rank=rank):
+                    columns = torch.linalg.qr(torch.randn(width, rank))[0].to(dtype)
+                    module = nn.Linear(width, 8, bias=False)
+                    with patch.object(
+                        task_vector,
+                        "residual_writers",
+                        return_value=[(0, "mlp.down_proj", 0, "m", module)],
+                    ):
+                        basis = resolve_capability_bases(self.model, {"m": columns})
+                    self.assertEqual(basis["m"].U.shape, (width, rank))
+                    rows = torch.randn(4, width, dtype=torch.float64)
+                    projected = task_vector.project_rows(rows, basis["m"])
+                    leak = (projected @ columns.double()).abs().max().item()
+                    self.assertLess(leak, 1e-12)
+        for size in (1, 128, 1024, 10**9, 10**18):
+            self.assertLess(task_vector.relative_rank_tolerance((size, 1)), 1)
+
+    def test_low_precision_bases_protect_the_live_model(self) -> None:
+        name = "model.layers.1.mlp.down_proj"
+        for dtype in (torch.bfloat16, torch.float16):
+            self.ctx, self.model = make_context(_llama)
+            x = torch.randn(1, 40).to(dtype)
+            modifier = TaskVector(
+                self.model.settings, task_vector.Settings(lora_rank=4)
+            )
+            modifier.source_weights = self.source
+            modifier.capability_bases = {name: x.T}
+            self.start(modifier)
+            modifier.modify_model(self.ctx, TaskVectorParameters(0.0, 1.0, 1.0))
+            self.assertGreater(
+                (x.float() @ self.deltas[name].T).abs().max().item(), 0.1
+            )
+            self.assertLess((x.float() @ self.update(name).T).abs().max().item(), 1e-5)
+
+    def test_protection_excludes_row_rescaling(self) -> None:
+        with self.assertRaisesRegex(ValueError, "protected"):
+            task_vector.Settings(
+                capability_prompts=SingleDatasetSpecification(dataset="unused"),
+                preserve_row_magnitudes=True,
+            )
+        modifiers: list[Any] = [
+            TaskVector(
+                self.model.settings, task_vector.Settings(preserve_row_magnitudes=True)
+            ),
+            RMU(self.model.settings, rmu.Settings(preserve_row_magnitudes=True)),
+        ]
+        modifiers[0].source_weights = self.source
+        for modifier in modifiers:
+            modifier.capability_bases = {
+                "model.layers.1.mlp.down_proj": torch.ones(40, 1)
+            }
+            with self.assertRaisesRegex(ValueError, "protected"):
+                modifier.init(self.ctx)
+
     def test_invalid_sources(self) -> None:
         with self.assertRaisesRegex(ValueError, "source"):
             self.make()
@@ -787,8 +1343,66 @@ class RMUSolverTests(unittest.TestCase):
                 assert D.grad is not None
                 self.assertLess(D.grad.abs().max().item(), 1e-9)
 
+    def test_many_tokens_need_no_quadratic_memory(self) -> None:
+        largest = 0
+
+        class Recorder(TorchFunctionMode):
+            def __torch_function__(
+                self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+            ) -> Any:
+                nonlocal largest
+                result = func(*args, **(kwargs or {}))
+                for tensor in result if isinstance(result, tuple) else (result,):
+                    if isinstance(tensor, Tensor):
+                        largest = max(largest, tensor.numel())
+                return result
+
+        # The sizes select each of the three equivalent decompositions.
+        for n_forget, n_retain in ((6, 8), (10, 400), (3000, 20)):
+            with self.subTest(n_forget=n_forget):
+                x_forget = torch.randn(n_forget, 18, dtype=torch.float64)
+                x_retain = torch.randn(n_retain, 18, dtype=torch.float64)
+                largest = 0
+                with Recorder():
+                    A, B = solve_rmu_update(
+                        self.W,
+                        x_forget,
+                        x_retain,
+                        self.target,
+                        retain_weight=3.0,
+                        ridge=0.1,
+                    )
+                self.assertLessEqual(largest, max(n_forget, n_retain, 24) * 18)
+                D = (B @ A).requires_grad_()
+                self.objective(D, x_forget, x_retain).backward()
+                assert D.grad is not None
+                self.assertLess(D.grad.abs().max().item(), 1e-9 * n_forget)
+
+    def test_ridge_energy_uses_the_numerical_rank(self) -> None:
+        for n in (5, 60):
+            x = torch.randn(n, 18)
+            singular = torch.linalg.svdvals(x.double())
+            expected = singular.square().mean().item()
+            self.assertAlmostEqual(mean_singular_energy(x), expected, places=6)
+        # Three dimensions, up to the rounding errors of FP32.
+        x = (torch.randn(60, 3).double() @ torch.randn(3, 18).double()).float()
+        expected = torch.linalg.svdvals(x.double()).square().sum().item() / 3
+        for inputs in (x, x.T):
+            self.assertAlmostEqual(mean_singular_energy(inputs) / expected, 1, places=6)
+        # Repeating a token scales its energy, but adds no dimensions.
+        self.assertAlmostEqual(
+            mean_singular_energy(x[:1].repeat(7, 1)) / (7 * x[0].norm().item() ** 2),
+            1,
+            places=5,
+        )
+        self.assertEqual(mean_singular_energy(torch.zeros(4, 18)), 0)
+
     def test_low_rank_solution_is_optimal(self) -> None:
-        x = self.inputs(8)
+        for n in (8, 14, 40):
+            with self.subTest(n=n):
+                self.check_low_rank_solution(self.inputs(n))
+
+    def check_low_rank_solution(self, x: tuple[Tensor, Tensor]) -> None:
         full_A, full_B = solve_rmu_update(
             self.W, *x, self.target, retain_weight=3.0, ridge=0.1
         )
@@ -904,6 +1518,16 @@ class RMUTests(FrontierTestCase):
             torch.testing.assert_close(module(x), before, atol=1e-4, rtol=1e-4)
         self.assertFalse(modifier.reproducible)
         self.assert_restored(modifier)
+
+    def test_low_precision_capability_basis(self) -> None:
+        name = "model.layers.2.mlp.down_proj"
+        x = torch.randn(1, 40).to(torch.bfloat16)
+        modifier = self.make({name: x.T})
+        module = self.linear(2, "mlp.down_proj")
+        modifier.modify_model(self.ctx, self.parameters)
+        delta = module.get_delta_weight("default").detach()
+        self.assertGreater(delta.norm().item(), 0.1)
+        self.assertLess((x.float() @ delta.T).abs().max().item(), 1e-4)
 
     def test_row_magnitudes_match_the_merged_weight(self) -> None:
         modifier = self.make(preserve_row_magnitudes=True)

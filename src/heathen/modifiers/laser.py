@@ -13,6 +13,8 @@ LoRA adapter without an approximation. The weights are patched reversibly instea
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, cast
 
@@ -52,6 +54,77 @@ def unwrap_model(model: Model) -> nn.Module:
     return inner.get_base_model() if hasattr(inner, "get_base_model") else inner
 
 
+def _byte_range(tensor: Tensor) -> tuple[int, int] | None:
+    """Return the addresses that a strided tensor spans, or None if it is empty.
+
+    Raises if several of its elements may share memory, as those of expanded tensors do.
+    """
+    if not tensor.numel():
+        return None
+    span = 1  # In elements, for the dimensions so far.
+    for stride, size in sorted(zip(tensor.stride(), tensor.shape, strict=True)):
+        if size > 1:
+            if stride < span:
+                raise ValueError("its elements share memory")
+            span += stride * (size - 1)
+    start = tensor.data_ptr()
+    return start, start + span * tensor.element_size()
+
+
+def check_patchable(
+    selected: Mapping[str, Tensor], others: Mapping[str, Tensor] | None = None
+) -> None:
+    """Raise unless all selected parameters can be patched in place, independently.
+
+    Patching a parameter must change neither another selected parameter nor any of the
+    given others. Nothing is modified, so this can precede the first edit.
+    """
+    ranges = []
+    for name, param in {**(others or {}), **selected}.items():
+        # Parameters without data, such as those of offloaded modules, have no address.
+        usable = not param.is_meta and _is_patchable(param)
+        if name in selected:
+            if not usable:
+                kind = "meta" if param.is_meta else str(param.dtype)
+                raise ValueError(
+                    f"{name} can't be patched in place ({kind}). Quantized, offloaded and "
+                    "inference tensors are not supported."
+                )
+            # Two owners of one parameter would have to be reset in reverse order,
+            # which composite modifiers don't do.
+            if getattr(param, "_heathen_patched", False):
+                raise RuntimeError(f"{name} is already patched by another modifier")
+        elif not usable:
+            continue
+        try:
+            span = _byte_range(param)
+        except ValueError as error:
+            if name not in selected:
+                continue
+            raise ValueError(f"{name} can't be patched in place: {error}") from None
+        if span is not None:
+            ranges.append((str(param.device), *span, name))
+
+    # Compare each range with the one reaching the furthest among those starting earlier.
+    # One of an overlapping pair may be unselected, so track the furthest of each kind.
+    ranges.sort()
+    furthest: dict[bool, tuple[str, int, str]] = {}
+    for device, start, end, name in ranges:
+        for is_selected, (other_device, other_end, other) in furthest.items():
+            if (
+                (is_selected or name in selected)
+                and device == other_device
+                and start < other_end
+            ):
+                raise ValueError(
+                    f"{name} and {other} share memory, so they can't be patched "
+                    "independently"
+                )
+        kind = name in selected
+        if kind not in furthest or (device, end) > furthest[kind][:2]:
+            furthest[kind] = device, end, name
+
+
 class ReversibleWeightPatcher:
     """Overwrite parameters in place, and restore the originals bit for bit."""
 
@@ -62,17 +135,31 @@ class ReversibleWeightPatcher:
     def patched_names(self) -> list[str]:
         return list(self._snapshots)
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Restore all parameters if the block raises, and raise its error again."""
+        try:
+            yield
+        except BaseException as error:
+            try:
+                self.restore()
+            except Exception as failure:
+                # The original error matters more. Exceptions have notes since Python 3.11.
+                add_note = getattr(error, "add_note", print)
+                add_note(f"Rolling back the weights failed: {failure}")
+            raise
+
     @torch.no_grad()
     def patch(self, name: str, param: Tensor, value: Tensor) -> None:
         """Replace the values of a parameter, rounding to its dtype."""
         if name in self._snapshots:
             raise RuntimeError(f"{name} is already patched")
-        # Two owners of one parameter would have to be reset in reverse order,
-        # which composite modifiers don't do.
-        if getattr(param, "_heathen_patched", False):
-            raise RuntimeError(f"{name} is already patched by another modifier")
-        if not _is_patchable(param):
-            raise ValueError(f"{name} can't be patched in place ({param.dtype})")
+        check_patchable({name: param})
+        if value.shape != param.shape:
+            raise ValueError(
+                f"The patch for {name} has shape {tuple(value.shape)}, "
+                f"expected {tuple(param.shape)}"
+            )
         rounded = value.to(param.device, param.dtype)
         if not torch.isfinite(rounded).all():
             raise ARANumericalError(f"Nonfinite patch for {name}")
@@ -82,9 +169,23 @@ class ReversibleWeightPatcher:
 
     @torch.no_grad()
     def restore(self) -> None:
-        for param, original in self._snapshots.values():
-            param.copy_(original)
-        self.discard()
+        """Restore every parameter, even if some of them fail.
+
+        Those that fail remain patched, so that another attempt can be made.
+        """
+        failed: dict[str, Exception] = {}
+        for name, (param, original) in list(self._snapshots.items()):
+            try:
+                param.copy_(original)
+            except Exception as error:
+                failed[name] = error
+            else:
+                cast(Any, param)._heathen_patched = False
+                del self._snapshots[name]
+        if failed:
+            raise RuntimeError(
+                f"Can't restore the weights of {', '.join(failed)}"
+            ) from next(iter(failed.values()))
 
     def discard(self) -> None:
         """Forget all patches of a model that is about to be replaced."""
@@ -360,10 +461,20 @@ class LASER(Modifier[LASERParameters]):
             preserve_frobenius_norm=preserve,
         )
 
+    def _weights(self, model: Model) -> dict[str, Tensor]:
+        """Return the weights of all targets, by the names of their modules."""
+        base = unwrap_model(model)
+        weights = {}
+        for target in self._targets:
+            module = base.get_submodule(target.name)
+            if isinstance(module, BaseTunerLayer):
+                module = module.get_base_layer()
+            weights[target.name] = cast(Tensor, module.weight)
+        return weights
+
     @torch.no_grad()
     def modify_model(self, ctx: Context, parameters: LASERParameters) -> None:
         model = ctx.get_model()
-        base = unwrap_model(model)
         # The spectra are those of the original weights.
         self._patcher.restore()
         self.last_reports = {}
@@ -372,29 +483,37 @@ class LASER(Modifier[LASERParameters]):
             parameters.layer_start_fraction,
             parameters.layer_end_fraction,
         )
+        weights = self._weights(model)
+        selected = {
+            target.name: weights[target.name]
+            for target in self._targets
+            if target.layer_index in layers
+            and parameters.component in (target.component, "both")
+        }
         for target in self._targets:
-            if target.layer_index not in layers or parameters.component not in (
-                target.component,
-                "both",
-            ):
-                continue
-            module = base.get_submodule(target.name)
-            if isinstance(module, BaseTunerLayer):
-                module = module.get_base_layer()
-            weight = cast(Tensor, module.weight)
-            if target.name not in self._spectra:
-                U, S = _left_spectrum(weight)
-                self._spectra[target.name] = U.cpu(), S.cpu()
-            W = weight.detach().float()
-            delta, report = _denoising_delta(
-                W,
-                *self._spectra[target.name],
-                parameters.rank_fraction,
-                parameters.preserve_frobenius_norm,
-            )
-            self.last_reports[target.name] = report
-            if report.removed_energy:
-                self._patcher.patch(f"{target.name}.weight", weight, W + delta)
+            if target.name in selected and target.layer_index not in layers:
+                raise ValueError(
+                    f"{target.name} is also used by layer {target.layer_index}, "
+                    "which is not selected"
+                )
+        check_patchable(selected, weights)
+
+        reports = {}
+        with self._patcher.transaction():
+            for name, weight in selected.items():
+                if name not in self._spectra:
+                    U, S = _left_spectrum(weight)
+                    self._spectra[name] = U.cpu(), S.cpu()
+                W = weight.detach().float()
+                delta, reports[name] = _denoising_delta(
+                    W,
+                    *self._spectra[name],
+                    parameters.rank_fraction,
+                    parameters.preserve_frobenius_norm,
+                )
+                if reports[name].removed_energy:
+                    self._patcher.patch(f"{name}.weight", weight, W + delta)
+        self.last_reports = reports
 
     def reset_model(self, ctx: Context) -> None:
         reset_patched_model(ctx.get_model(), self._patcher)

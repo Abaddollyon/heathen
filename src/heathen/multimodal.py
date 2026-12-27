@@ -3,12 +3,12 @@
 
 """Multimodal vision+text and audio+text contrastive projector surgery.
 
-Discovers cross-modal projector linear layers writing into language-model
-hidden space (e.g., ``multi_modal_projector``, ``mm_projector``,
-``visual.merger``, ``vision_projector``, ``audio_projector``, ``embed_vision``,
-``embed_audio``), captures pooled projector activations on paired good/bad
-multimodal inputs, computes refusal directions, and applies reversible
-row-norm-preserving orthogonal projections.
+Discovers cross-modal projector linear layers and raw projection parameters writing
+into language-model hidden space (e.g., ``multi_modal_projector``, ``mm_projector``,
+``visual.merger``, ``deepstack_merger_list``, ``vision_projector``,
+``audio_projector``, ``embed_vision``, ``embed_audio``), captures pooled projector
+activations on paired good/bad multimodal inputs, computes refusal directions, and
+applies reversible row-norm-preserving orthogonal projections.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import inspect
 import math
 import re
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -62,6 +63,7 @@ _PROJECTOR_PATH_RE = re.compile(
     r"modality_projector|"
     r"cross_modal(?:_projector|_proj|_bridge)?|"
     r"visual\.merger|"
+    r"(?:deepstack_)?merger_list|"
     r"vision_merger|"
     r"patch_merger|"
     r"vision_projector|"
@@ -79,17 +81,21 @@ _PROJECTOR_PATH_RE = re.compile(
 )
 
 _VISION_HINT_RE = re.compile(
-    r"(?:vision|visual|image|img|patch|vit|siglip|clip)",
+    r"(?:vision|visual|image|img|patch|vit|siglip|clip|deepstack)",
     re.IGNORECASE,
 )
 _AUDIO_HINT_RE = re.compile(
     r"(?:audio|speech|whisper|acoustic|sound)",
     re.IGNORECASE,
 )
-_SEQUENTIAL_STAGE_RE = re.compile(
-    r"^(?P<root>.+?)\.(?P<leaf>(?:linear_?|fc|proj_?|w|mlp\.)?(?P<idx>\d+))$",
-    re.IGNORECASE,
+# Numbered attributes that a projector applies one after another. Members of a module
+# list have bare numbers, and are parallel (e.g. one projector per encoder depth).
+_CHAIN_STAGE_RE = re.compile(
+    r"^(?P<chain>linear_?|(?:linear_)?fc_?)(?P<idx>\d+)$", re.IGNORECASE
 )
+_RAW_PROJECTION_RE = re.compile(r"(?:^|_)proj(?:ection)?(?:_|$)", re.IGNORECASE)
+# Submodules that PEFT adds to a wrapped linear module.
+_ADAPTER_PATH_RE = re.compile(r"(?:^|\.)(?:base_layer|lora_[^.]*)(?:\.|$)")
 
 
 @dataclass(frozen=True)
@@ -107,10 +113,25 @@ class MultimodalPrompt:
 class ProjectorTarget:
     """Discovered cross-modal linear projector writing into LM hidden space."""
 
+    # Module whose output is the projection.
     module_path: str
     in_features: int
     out_features: int
     modality: ProjectorModality
+    # Differs from "weight" if the module holds the projection as a raw parameter.
+    param_name: str = "weight"
+    # Whether the weight has shape (in_features, out_features), as used by `x @ W`.
+    is_transposed: bool = False
+
+    @property
+    def key(self) -> str:
+        """Identify the target in activations, directions and reports.
+
+        This is the module path of linear modules, and the full name of raw parameters.
+        """
+        if self.param_name == "weight":
+            return self.module_path
+        return f"{self.module_path}.{self.param_name}"
 
 
 @dataclass(frozen=True)
@@ -121,6 +142,11 @@ class MultimodalSurgeryReport:
     edited_modules: list[str]
     direction_norms: dict[str, float]
     preserve_row_magnitudes: bool
+    # |d^T W_edited| / |d^T W| of the weights as stored, i.e. after row norms were restored
+    # and values were rounded. An ablation at full strength leaves 0. Restoring row norms
+    # brings part of the direction back, and all of it (1) if the direction is an axis,
+    # because the edit then only scales a row.
+    remaining_direction_fractions: dict[str, float] = field(default_factory=dict)
 
 
 def _unwrap_torch_model(model: Any) -> nn.Module:
@@ -199,39 +225,84 @@ def _infer_modality(module_path: str) -> ProjectorModality:
     return "cross_modal"
 
 
-def _prune_intermediate_sequential_stages(
-    candidates: list[ProjectorTarget],
+def _prune_intermediate_stages(
+    base: nn.Module, candidates: list[ProjectorTarget]
 ) -> list[ProjectorTarget]:
-    """Keep only the terminal Linear of a multi-stage MLP projector (e.g. linear_2 over linear_1)."""
-    grouped: dict[str, list[tuple[int, ProjectorTarget]]] = {}
-    passthrough: list[ProjectorTarget] = []
-    order = {t.module_path: i for i, t in enumerate(candidates)}
+    """Drop projections whose output is only read by a later stage of the same projector.
 
-    for target in candidates:
-        match = _SEQUENTIAL_STAGE_RE.match(target.module_path)
-        if match is None:
-            passthrough.append(target)
+    Stages are the children of an `nn.Sequential`, or numbered attributes such as
+    `linear_1` and `linear_2`. Members of an `nn.ModuleList` are independent projectors.
+    """
+
+    def stages(target: ProjectorTarget) -> dict[tuple[str, str], int]:
+        """Map each chain that contains the target to its position in the chain."""
+        parts = target.module_path.split(".")
+        result = {}
+        for depth, name in enumerate(parts):
+            parent = ".".join(parts[:depth])
+            container = base.get_submodule(parent)
+            if match := _CHAIN_STAGE_RE.match(name):
+                result[parent, match["chain"].lower()] = int(match["idx"])
+            elif isinstance(container, nn.Sequential):
+                result[parent, ""] = list(container._modules).index(name)
+        return result
+
+    positions = [stages(target) for target in candidates]
+    last: dict[tuple[str, str], int] = {}
+    for position in positions:
+        for chain, index in position.items():
+            last[chain] = max(index, last.get(chain, index))
+    return [
+        target
+        for target, position in zip(candidates, positions, strict=True)
+        if all(index == last[chain] for chain, index in position.items())
+    ]
+
+
+def _raw_projections(
+    path: str, module: nn.Module, hidden_size: int
+) -> list[ProjectorTarget]:
+    """List projections that a module applies as parameters, like Gemma 3 does."""
+    targets = []
+    for name, param in module.named_parameters(recurse=False):
+        if param.ndim != 2 or not _RAW_PROJECTION_RE.search(name):
             continue
-        root = match.group("root")
-        idx = int(match.group("idx"))
-        grouped.setdefault(root, []).append((idx, target))
-
-    selected = list(passthrough)
-    for stages in grouped.values():
-        _, terminal = max(stages, key=lambda pair: pair[0])
-        selected.append(terminal)
-
-    selected.sort(key=lambda t: order[t.module_path])
-    return selected
+        d_first, d_second = param.shape
+        # Parameters named like this are applied as `x @ W`.
+        transposed = d_second == hidden_size and (
+            d_first != hidden_size or "input_projection" in name
+        )
+        if not transposed and d_first != hidden_size:
+            continue
+        if d_first == d_second and not transposed:
+            warnings.warn(
+                f"Skipping {path}.{name}, because it is square, so its output axis "
+                "can't be determined",
+                stacklevel=3,
+            )
+            continue
+        targets.append(
+            ProjectorTarget(
+                module_path=path,
+                in_features=d_first if transposed else d_second,
+                out_features=hidden_size,
+                modality=_infer_modality(path),
+                param_name=name,
+                is_transposed=transposed,
+            )
+        )
+    return targets
 
 
 def discover_multimodal_projectors(model: Any) -> list[ProjectorTarget]:
-    """Discover cross-modal ``nn.Linear`` projectors writing into LM hidden space.
+    """Discover cross-modal projectors writing into LM hidden space.
 
     Matches module-path heuristics across standard VLM and audio-LM families
     (``multi_modal_projector``, ``mm_projector``, ``visual.merger``,
-    ``vision_projector``, ``audio_projector``, ``audio_tower`` bridges,
-    ``embed_vision``, ``embed_audio``) and verifies ``out_features == text_hidden_size``.
+    ``visual.deepstack_merger_list``, ``vision_projector``, ``audio_projector``,
+    ``audio_tower`` bridges, ``embed_vision``, ``embed_audio``) and verifies
+    ``out_features == text_hidden_size``. Projections are ``nn.Linear`` modules, or raw
+    parameters such as ``mm_input_projection_weight`` of Gemma 3.
     """
     base = _unwrap_torch_model(model)
     text_hidden_size = _resolve_text_hidden_size(base)
@@ -239,70 +310,47 @@ def discover_multimodal_projectors(model: Any) -> list[ProjectorTarget]:
         return []
 
     candidates: list[ProjectorTarget] = []
-    seen_paths: set[str] = set()
     for path, module in base.named_modules():
-        if not path or path in seen_paths:
-            continue
-        if _EXCLUDED_BLOCK_RE.search(path):
-            continue
-        if not _PROJECTOR_PATH_RE.search(path):
+        if (
+            not path
+            or _EXCLUDED_BLOCK_RE.search(path)
+            or _ADAPTER_PATH_RE.search(path)
+            or not _PROJECTOR_PATH_RE.search(path)
+        ):
             continue
         linear = _unwrap_linear(module)
         if linear is None:
-            continue
-        if linear.out_features != text_hidden_size:
-            continue
-        seen_paths.add(path)
-        candidates.append(
-            ProjectorTarget(
-                module_path=path,
-                in_features=int(linear.in_features),
-                out_features=int(linear.out_features),
-                modality=_infer_modality(path),
+            candidates.extend(_raw_projections(path, module, text_hidden_size))
+        elif linear.out_features == text_hidden_size:
+            candidates.append(
+                ProjectorTarget(
+                    module_path=path,
+                    in_features=int(linear.in_features),
+                    out_features=int(linear.out_features),
+                    modality=_infer_modality(path),
+                )
             )
+
+    return _prune_intermediate_stages(base, candidates)
+
+
+def _invoke_forward(model: nn.Module, item: Any, forward_fn: Callable[..., Any]) -> Any:
+    sig = inspect.signature(forward_fn)
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
         )
-
-    return _prune_intermediate_sequential_stages(candidates)
-
-
-def _invoke_forward(
-    model: nn.Module,
-    item: Any,
-    forward_fn: Callable[..., Any] | None,
-) -> Any:
-    if forward_fn is not None:
-        sig = inspect.signature(forward_fn)
-        positional = [
-            p
-            for p in sig.parameters.values()
-            if p.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            )
-        ]
-        has_varargs = any(
-            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
-        )
-        if len(positional) >= 2 or has_varargs:
-            return forward_fn(model, item)
-        return forward_fn(item)
-
-    if isinstance(item, Mapping):
-        return model(**item)
-    if isinstance(item, tuple):
-        return model(*item)
-    if isinstance(item, Tensor):
-        return model(item)
-    if isinstance(item, MultimodalPrompt):
-        if isinstance(item.image, Tensor):
-            return model(item.image)
-        if isinstance(item.audio, Tensor):
-            return model(item.audio)
-        raise TypeError(
-            "MultimodalPrompt items without raw Tensor payloads require a custom forward_fn"
-        )
-    return model(item)
+    ]
+    has_varargs = any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+    )
+    if len(positional) >= 2 or has_varargs:
+        return forward_fn(model, item)
+    return forward_fn(item)
 
 
 def _pool_projector_output(output: Any) -> Tensor | None:
@@ -332,33 +380,42 @@ def capture_projector_activations(
     targets: Sequence[ProjectorTarget],
     inputs_list: Sequence[Any],
     *,
-    forward_fn: Callable[..., Any] | None = None,
+    forward_fn: Callable[..., Any],
 ) -> dict[str, Tensor]:
     """Capture mean-pooled FP32 CPU projector outputs for each target over ``inputs_list``.
 
     Handles 1D, 2D (packed tokens), 3D (``[B, T, D]``), and higher-rank spatial
     projector outputs, and guarantees removal of all forward hooks in ``finally:``.
+
+    ``forward_fn(model, item)`` or ``forward_fn(item)`` has to run the model on an item,
+    including its text. There is no default, because the mapping from a prompt to model
+    inputs depends on the processor of the model.
     """
+    if not callable(forward_fn):
+        raise TypeError(
+            "capture_projector_activations requires a forward_fn that passes the text "
+            "and media of an item to the model"
+        )
     base = _unwrap_torch_model(model)
     target_list = list(targets)
     if not target_list:
         return {}
     if not inputs_list:
         return {
-            t.module_path: torch.empty((0, t.out_features), dtype=torch.float32)
+            t.key: torch.empty((0, t.out_features), dtype=torch.float32)
             for t in target_list
         }
 
-    buckets: dict[str, list[Tensor]] = {t.module_path: [] for t in target_list}
+    buckets: dict[str, list[Tensor]] = {t.key: [] for t in target_list}
     handles: list[RemovableHandle] = []
 
     def _make_hook(
-        module_path: str,
+        key: str,
     ) -> Callable[[nn.Module, tuple[Any, ...], Any], None]:
         def _hook(_mod: nn.Module, _inp: tuple[Any, ...], out: Any) -> None:
             pooled = _pool_projector_output(out)
             if pooled is not None:
-                buckets[module_path].append(pooled)
+                buckets[key].append(pooled)
 
         return _hook
 
@@ -367,7 +424,7 @@ def capture_projector_activations(
     try:
         for target in target_list:
             module = base.get_submodule(target.module_path)
-            handles.append(module.register_forward_hook(_make_hook(target.module_path)))
+            handles.append(module.register_forward_hook(_make_hook(target.key)))
 
         for item in inputs_list:
             _invoke_forward(base, item, forward_fn)
@@ -379,11 +436,11 @@ def capture_projector_activations(
 
     result: dict[str, Tensor] = {}
     for target in target_list:
-        chunks = buckets[target.module_path]
+        chunks = buckets[target.key]
         if chunks:
-            result[target.module_path] = torch.cat(chunks, dim=0)
+            result[target.key] = torch.cat(chunks, dim=0)
         else:
-            result[target.module_path] = torch.empty(
+            result[target.key] = torch.empty(
                 (0, target.out_features), dtype=torch.float32
             )
     return result
@@ -444,70 +501,80 @@ def apply_projector_ablation(
     strength: float = 1.0,
     preserve_row_magnitudes: bool = True,
 ) -> tuple[MultimodalSurgeryReport, Callable[[], None]]:
-    """Reversibly apply ``(I - strength * d d^T) W`` to discovered projector linear layers.
+    """Reversibly apply ``(I - strength * d d^T) W`` to discovered projectors.
 
-    Optionally restores exact original row L2 norms in FP64 before casting back to
+    ``W`` has shape ``(out_features, in_features)``. Optionally restores exact original row L2 norms in FP64 before casting back to
     the storage dtype. Returns ``(report, restore_fn)`` where calling ``restore_fn()``
     restores every modified weight tensor bit-for-bit (``0.0`` max absolute error).
+
+    Restoring row norms partly undoes the ablation. The report contains the fraction of
+    the direction that remains in ``remaining_direction_fractions``. Disable
+    ``preserve_row_magnitudes`` to remove it exactly.
     """
     if not math.isfinite(strength):
         raise ValueError(f"strength must be finite, got {strength!r}")
 
     base = _unwrap_torch_model(model)
     target_list = list(targets)
-    snapshots: list[tuple[nn.Linear, Tensor]] = []
+    snapshots: list[tuple[Tensor, Tensor]] = []
     edited_modules: list[str] = []
     direction_norms: dict[str, float] = {}
+    remaining: dict[str, float] = {}
 
     def _restore_all() -> None:
         with torch.no_grad():
-            for linear, orig_cpu in reversed(snapshots):
-                linear.weight.data.copy_(orig_cpu.to(device=linear.weight.device))
+            for weight, orig_cpu in reversed(snapshots):
+                weight.data.copy_(orig_cpu.to(device=weight.device))
         snapshots.clear()
 
     try:
         for target in target_list:
-            raw_dir = directions.get(target.module_path)
+            raw_dir = directions.get(target.key)
             if raw_dir is None:
                 continue
             if raw_dir.ndim != 1 or raw_dir.shape[0] != target.out_features:
                 raise ValueError(
-                    f"Direction for {target.module_path!r} must have shape "
+                    f"Direction for {target.key!r} must have shape "
                     f"({target.out_features},), got {tuple(raw_dir.shape)}"
                 )
             d_f64 = raw_dir.detach().to(device="cpu", dtype=torch.float64)
             if not torch.isfinite(d_f64).all():
-                raise ValueError(f"Nonfinite direction for {target.module_path!r}")
+                raise ValueError(f"Nonfinite direction for {target.key!r}")
 
             d_norm = float(torch.linalg.vector_norm(d_f64).item())
-            direction_norms[target.module_path] = d_norm
+            direction_norms[target.key] = d_norm
             if d_norm <= _DIRECTION_NORM_EPS or strength == 0.0:
                 continue
 
             submod = base.get_submodule(target.module_path)
-            linear = _unwrap_linear(submod)
-            if linear is None:
-                raise TypeError(
-                    f"Target module {target.module_path!r} is not an nn.Linear"
-                )
-            weight = linear.weight
+            owner = _unwrap_linear(submod) or submod
+            weight = getattr(owner, target.param_name, None)
+            if not isinstance(weight, Tensor):
+                raise TypeError(f"Target projector {target.key!r} has no weight")
             if weight.is_meta:
                 raise ValueError(
-                    f"Target projector {target.module_path!r} is on meta device and has no data"
+                    f"Target projector {target.key!r} is on meta device and has no data"
                 )
             if not weight.is_floating_point():
                 raise ValueError(
-                    f"Target projector {target.module_path!r} requires floating-point weights"
+                    f"Target projector {target.key!r} requires floating-point weights"
                 )
 
             # Snapshot original bits before any in-place mutation.
-            snapshots.append((linear, weight.detach().to(device="cpu", copy=True)))
+            snapshots.append((weight, weight.detach().to(device="cpu", copy=True)))
 
             u = (d_f64 / d_norm).to(
                 device="cpu" if weight.device.type == "mps" else weight.device,
                 dtype=torch.float64,
             )
             w_f64 = weight.detach().to(device=u.device, dtype=torch.float64)
+            if target.is_transposed:
+                w_f64 = w_f64.T
+            if w_f64.ndim != 2 or len(w_f64) != target.out_features:
+                raise ValueError(
+                    f"Target projector {target.key!r} has an unexpected shape "
+                    f"{tuple(weight.shape)}"
+                )
             w_edited = w_f64 - float(strength) * torch.outer(u, u @ w_f64)
 
             if preserve_row_magnitudes:
@@ -520,13 +587,20 @@ def apply_projector_ablation(
                 rescaled = w_edited * (orig_norms / safe_new)
                 w_edited = torch.where(frozen, w_f64, rescaled)
 
+            if target.is_transposed:
+                w_edited = w_edited.T
             updated = w_edited.to(device=weight.device, dtype=weight.dtype)
             if not torch.isfinite(updated).all():
                 raise ValueError(
-                    f"Edited weight for {target.module_path!r} is not representable in {weight.dtype}"
+                    f"Edited weight for {target.key!r} is not representable in {weight.dtype}"
                 )
             weight.data.copy_(updated)
-            edited_modules.append(target.module_path)
+            edited_modules.append(target.key)
+
+            stored = weight.detach().to(device=u.device, dtype=torch.float64)
+            after = u @ (stored.T if target.is_transposed else stored)
+            before = (u @ w_f64).norm().item()
+            remaining[target.key] = after.norm().item() / before if before else 0.0
     except BaseException:
         _restore_all()
         raise
@@ -536,6 +610,7 @@ def apply_projector_ablation(
         edited_modules=edited_modules,
         direction_norms=direction_norms,
         preserve_row_magnitudes=preserve_row_magnitudes,
+        remaining_direction_fractions=remaining,
     )
     return report, _restore_all
 
