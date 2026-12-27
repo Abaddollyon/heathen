@@ -276,6 +276,16 @@ def _render_pareto_svg(
     complete = [t for t in trials if t.state == TrialState.COMPLETE]
     pareto_nums = {t.number for t in pareto_trials}
 
+    if not objective_names:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+            'class="pareto-svg" role="img" aria-label="Pareto scatter plot">'
+            f'<rect x="0" y="0" width="{width}" height="{height}" rx="12" fill="#0f172a" />'
+            f'<text x="{width / 2:.1f}" y="{height / 2:.1f}" text-anchor="middle" '
+            'fill="#94a3b8" font-size="15">No optimization objectives configured to plot.</text>'
+            "</svg>"
+        )
+
     single_objective = len(objective_names) == 1
     if single_objective:
         x_name = "Trial #"

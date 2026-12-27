@@ -325,6 +325,7 @@ class Abliteration(Modifier[Parameters]):
                 dim=0,
             )
 
+        module_names = {id(m): n for n, m in model.model.named_modules()}
         # Note that some implementations of abliteration also orthogonalize
         # the embedding matrix, but it's unclear if that has any benefits.
         for layer_index in range(len(model.get_layers())):
@@ -428,7 +429,12 @@ class Abliteration(Modifier[Parameters]):
                         # Subtract the original matrix to turn W into a delta.
                         W = W - W_org
                         # Use a low-rank SVD to get an approximation of the matrix.
-                        r = model.peft_config.r
+                        weight_A_target = cast(Tensor, module.lora_A["default"].weight)
+                        configured_r = getattr(
+                            self, "lora_rank", model.peft_config.r
+                        )
+                        r = min(int(configured_r), int(weight_A_target.shape[0]))
+                        q = min(2 * r + 4, min(W.shape))
 
                         # svd_lowrank is randomized:
                         # https://github.com/pytorch/pytorch/blob/20919052303c0b5ba87f8bf7e19237dc33ab09d3/torch/_lowrank.py#L108-L109
@@ -437,7 +443,7 @@ class Abliteration(Modifier[Parameters]):
                         # "It's safe to call this function if CUDA is not available;
                         # in that case, it is silently ignored."
                         torch.cuda.manual_seed_all(self.heretic_settings.seed)  # ty:ignore[invalid-argument-type]
-                        U, S, Vh = torch.svd_lowrank(W, q=2 * r + 4, niter=6)
+                        U, S, Vh = torch.svd_lowrank(W, q=q, niter=6)
 
                         # Truncate it to the part we want to store in the LoRA adapter.
                         # Note: svd_lowrank actually returns V, so transpose it to get Vh.
@@ -451,13 +457,23 @@ class Abliteration(Modifier[Parameters]):
                         lora_B = U @ torch.diag(sqrt_S)
                         lora_A = torch.diag(sqrt_S) @ Vh
 
-                    # Assign to adapters. The adapter name is "default", because that's
-                    # what PEFT uses when no name is explicitly specified, as above.
-                    # These casts are therefore valid.
+                    # Assign into the existing adapter tensors without shrinking their rank
+                    # so multi-modifier composition and subsequent higher-rank stages stay valid.
                     weight_A = cast(Tensor, module.lora_A["default"].weight)
                     weight_B = cast(Tensor, module.lora_B["default"].weight)
-                    weight_A.data = lora_A.to(weight_A.dtype)
-                    weight_B.data = lora_B.to(weight_B.dtype)
+                    rank_used = lora_A.shape[0]
+                    if rank_used > weight_A.shape[0]:
+                        raise ValueError(
+                            f"Abliteration rank {rank_used} exceeds adapter rank {weight_A.shape[0]}"
+                        )
+                    with torch.no_grad():
+                        weight_A.zero_()
+                        weight_B.zero_()
+                        weight_A[:rank_used].copy_(lora_A.to(weight_A.dtype))
+                        weight_B[:, :rank_used].copy_(lora_B.to(weight_B.dtype))
+                    mod_name = module_names.get(id(module))
+                    if mod_name is not None and hasattr(model, "set_row_scale"):
+                        model.set_row_scale(mod_name, None)
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

@@ -302,10 +302,10 @@ class CompositeModifierTests(unittest.TestCase):
         model = _FakeModel(fast_reset=True)
         ctx = Context(settings=settings, model=cast(Any, model))
 
-        # init() runs stages in order and calls apply_lora ONCE with max(3, 16) = 16.
+        # init() runs stages in order and calls apply_lora ONCE with sum(3, 16) = 19.
         composite.init(ctx)
         self.assertEqual(events[:2], ["init:Abliteration", "init:ARA"])
-        self.assertEqual(model.apply_lora_calls, [16])
+        self.assertEqual(model.apply_lora_calls, [19])
 
         # Run a trial through Optuna with colliding stage parameter names.
         study = optuna.create_study(direction="minimize")
@@ -345,13 +345,13 @@ class CompositeModifierTests(unittest.TestCase):
         self.assertEqual(model.reset_calls, 1)
         self.assertEqual(stage0.reset_count, 1)
         self.assertEqual(stage1.reset_count, 1)
-        self.assertEqual(model.apply_lora_calls, [16])  # Not re-applied on fast path.
+        self.assertEqual(model.apply_lora_calls, [19])  # Not re-applied on fast path.
 
-        # Slow-path reset_model resets ONCE and re-applies LoRA ONCE with max rank.
+        # Slow-path reset_model resets ONCE and re-applies LoRA ONCE with summed rank.
         model.fast_reset = False
         composite.reset_model(ctx)
         self.assertEqual(model.reset_calls, 2)
-        self.assertEqual(model.apply_lora_calls, [16, 16])
+        self.assertEqual(model.apply_lora_calls, [19, 19])
 
         # Dataset specs aggregate across all stages.
         specs = composite.get_dataset_specifications()

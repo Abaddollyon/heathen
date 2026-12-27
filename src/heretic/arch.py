@@ -116,16 +116,20 @@ def _static_component(path: str, ndim: int) -> str | None:
     return None
 
 
-def _candidate(path: str, weight: Tensor, hidden_size: int | None) -> bool:
+def _candidate(
+    path: str, owner: nn.Module, weight: Tensor, hidden_size: int | None
+) -> bool:
     """Keep recognizable output names even when the storage is unsupported."""
     if _OUTPUT_NAME.search(path.lower()):
         return True
     if weight.ndim == 3:
         return hidden_size in weight.shape[1:]
+    if isinstance(owner, nn.Linear):
+        return owner.out_features == hidden_size
     return weight.ndim == 2 and weight.shape[0] == hidden_size
 
 
-def _dynamic_component(path: str, weight: Tensor) -> str:
+def _dynamic_component(path: str, owner: nn.Module, weight: Tensor) -> str:
     if any(
         token in path
         for token in ("mlp", "ffn", "feed_forward", "expert", "down", "fc2", "w2")
@@ -134,6 +138,8 @@ def _dynamic_component(path: str, weight: Tensor) -> str:
     if any(token in path for token in ("attn", "attention", "mixer", "conv", "o_proj")):
         return _ATTN
     # A projection back from an expanded intermediate space typically ends an MLP.
+    if isinstance(owner, nn.Linear):
+        return _ATTN if owner.out_features == owner.in_features else _MLP
     return _ATTN if weight.shape[0] == weight.shape[1] else _MLP
 
 
@@ -144,7 +150,11 @@ def _expert_layout(
     flag = getattr(owner, "is_transposed", None)
     if flag is None and (hidden_size is None or first == second):
         return None
-    transposed = bool(flag) or (second == hidden_size and first != hidden_size)
+    transposed = (
+        bool(flag)
+        if flag is not None
+        else (second == hidden_size and first != hidden_size)
+    )
     d_out, d_in = (second, first) if transposed else (first, second)
     if hidden_size is not None and d_out != hidden_size:
         return None
@@ -201,7 +211,7 @@ def discover_architecture(
                     continue
                 component = _static_component(projection, weight.ndim)
                 if component is None and not _candidate(
-                    projection, weight, hidden_size
+                    projection, owner, weight, hidden_size
                 ):
                     continue
                 if overrides is not None:
@@ -228,12 +238,12 @@ def discover_architecture(
             elif (
                 isinstance(owner, nn.Linear)
                 and name == "weight"
-                and weight.ndim == 2
+                and (weight.ndim == 2 or getattr(weight, "quant_state", None) is not None)
                 and (hidden_size is None or owner.out_features == hidden_size)
             ):
                 target = ResidualTarget(
                     index,
-                    component or _dynamic_component(path.lower(), weight),
+                    component or _dynamic_component(path.lower(), owner, weight),
                     module_path,
                     name,
                     "linear",

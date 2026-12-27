@@ -203,8 +203,7 @@ def check_prompt_disjointness(
             if not t_norm:
                 continue
             t_len = len(t_norm)
-            max_len = max(h_len, t_len)
-            if (min(h_len, t_len) / max_len) < near_duplicate_threshold:
+            if (2.0 * min(h_len, t_len) / (h_len + t_len)) < near_duplicate_threshold:
                 continue
 
             matcher = difflib.SequenceMatcher(None, h_norm, t_norm)

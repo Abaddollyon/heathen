@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import random
 import time
 import warnings
 from collections.abc import Mapping, Sequence
@@ -15,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import optuna
+import transformers
 from optuna import Study, Trial, TrialPruned
 from optuna.exceptions import ExperimentalWarning
 from optuna.trial import FrozenTrial, TrialState
@@ -82,8 +86,16 @@ class HereticSession:
             )
         return "unknown"
 
+    def _prepare_runtime_defaults(self) -> None:
+        if self.settings.seed is None:
+            self.settings.seed = random.randint(0, 2**32 - 1)
+            transformers.set_seed(self.settings.seed)
+        if self.settings.batch_size == 0:
+            self.settings.batch_size = 1
+
     def setup(self) -> HereticSession:
         """Lazily initialize any components (model, evaluator, modifier) not injected at construction."""
+        self._prepare_runtime_defaults()
         if self.model is None:
             self.model = Model(self.settings)
 
@@ -104,8 +116,23 @@ class HereticSession:
         return self
 
     def _ensure_ready(self) -> None:
+        self._prepare_runtime_defaults()
         if self.model is None or self.evaluator is None or self.modifier is None:
             self.setup()
+
+    def _study_fingerprint(
+        self,
+        objective_names: Sequence[str],
+        directions: Sequence[Any],
+    ) -> str:
+        payload = {
+            "model": self.settings.model,
+            "modifier": self.modifier_name,
+            "objectives": list(objective_names),
+            "directions": [getattr(d, "name", str(d)) for d in directions],
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
     def run_study(
         self,
@@ -146,6 +173,8 @@ class HereticSession:
 
         start_time = time.perf_counter()
 
+        fingerprint = self._study_fingerprint(objective_names, directions)
+
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=ExperimentalWarning)
             study = optuna.create_study(
@@ -154,8 +183,18 @@ class HereticSession:
                 study_name=study_name,
                 load_if_exists=True,
             )
+            existing_fp = study.user_attrs.get("heretic_fingerprint")
+            if existing_fp is not None and existing_fp != fingerprint:
+                raise ValueError(
+                    f"Existing study {study_name!r} has incompatible configuration fingerprint "
+                    f"({existing_fp} != {fingerprint}); use a different study_name or clear storage."
+                )
+            if existing_fp is None:
+                study.set_user_attr("heretic_fingerprint", fingerprint)
+
+            terminal_trials = sum(1 for t in study.trials if t.state.is_finished())
             study.sampler = make_study_sampler(
-                self.settings, completed_trials=len(study.trials)
+                self.settings, completed_trials=terminal_trials
             )
 
             def _objective(trial: Trial) -> tuple[float, ...]:
@@ -185,11 +224,13 @@ class HereticSession:
                     modifier.reset_model(Context(settings=self.settings, model=model))
                     raise TrialPruned(str(error)) from error
 
-            remaining = max(0, target_n_trials - len(study.trials))
+            remaining = max(0, target_n_trials - terminal_trials)
             if remaining > 0:
+                self._applied_trial = None
                 study.optimize(_objective_wrapper, n_trials=remaining)
 
-        study.set_user_attr("finished", len(study.trials) >= target_n_trials)
+        finished_trials = sum(1 for t in study.trials if t.state.is_finished())
+        study.set_user_attr("finished", finished_trials >= target_n_trials)
 
         complete_trials = [t for t in study.trials if t.state == TrialState.COMPLETE]
         pareto_trials = (

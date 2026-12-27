@@ -11,16 +11,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+import bitsandbytes.functional as BNB_F
+import torch
 from optuna import Trial
 from optuna.distributions import CategoricalChoiceType
 from optuna.trial import FrozenTrial
 from peft import PeftModel
 from pydantic import BaseModel
+from torch import Tensor
 
 from .config import DatasetSpecification
 from .config import Settings as HereticSettings
 from .model import Model
 from .modifier import Modifier, ModifierEntry, Serializable
+from .modifiers.ara_math import row_scale
 from .plugin import Context, load_plugin
 from .utils import print
 
@@ -254,7 +258,7 @@ class CompositeModifier(Modifier[CompositeParameters]):
             entry.modifier.init(proxy_ctx)
 
         if model_proxy.requested_ranks:
-            target_rank = max(model_proxy.requested_ranks)
+            target_rank = sum(model_proxy.requested_ranks)
             self._lora_rank = target_rank
             if not already_peft and not _is_peft_wrapped(model):
                 model.apply_lora(target_rank)
@@ -267,15 +271,158 @@ class CompositeModifier(Modifier[CompositeParameters]):
             stage_dicts.append(stage_params.to_dict())
         return CompositeParameters(stages=stage_dicts)
 
+    @staticmethod
+    def _iter_lora_modules(model: Any) -> list[tuple[str, Any]]:
+        inner = getattr(model, "model", None)
+        if inner is None or not hasattr(inner, "named_modules"):
+            return []
+        found: list[tuple[str, Any]] = []
+        for name, mod in inner.named_modules():
+            lora_a = getattr(mod, "lora_A", None)
+            lora_b = getattr(mod, "lora_B", None)
+            if (
+                isinstance(lora_a, torch.nn.ModuleDict)
+                and isinstance(lora_b, torch.nn.ModuleDict)
+                and "default" in lora_a
+                and "default" in lora_b
+                and hasattr(mod, "base_layer")
+            ):
+                found.append((name, mod))
+        return found
+
+    @staticmethod
+    def _zero_stage_state(model: Any, lora_modules: list[tuple[str, Any]]) -> None:
+        if hasattr(model, "clear_row_scales"):
+            model.clear_row_scales()
+        with torch.no_grad():
+            for _, mod in lora_modules:
+                cast(Tensor, mod.lora_A["default"].weight).zero_()
+                cast(Tensor, mod.lora_B["default"].weight).zero_()
+
     def modify_model(self, ctx: Context, parameters: CompositeParameters) -> None:
         if len(parameters.stages) != len(self.entries):
             raise ValueError(
                 f"CompositeParameters has {len(parameters.stages)} stage(s), "
                 f"expected {len(self.entries)} for {self.modifier_name!r}"
             )
-        for entry, stage_dict in zip(self.entries, parameters.stages, strict=True):
+        if len(self.entries) == 1:
+            stage_params = self.entries[0].modifier.parameters_class.from_dict(
+                parameters.stages[0]
+            )
+            self.entries[0].modifier.modify_model(ctx, stage_params)
+            return
+
+        model = ctx.get_model()
+        lora_modules = self._iter_lora_modules(model)
+        if not lora_modules:
+            # Non-LoRA / stub test models: execute stages directly in order.
+            for entry, stage_dict in zip(self.entries, parameters.stages, strict=True):
+                stage_params = entry.modifier.parameters_class.from_dict(stage_dict)
+                entry.modifier.modify_model(ctx, stage_params)
+            return
+
+        # Capture each stage's LoRA factors and row-magnitude intent cleanly, then
+        # compose deltas additively (exact rank concatenation when total rank fits,
+        # deterministic SVD compression otherwise) with recomputed final row scales.
+        stage_edits: dict[str, list[tuple[Tensor, Tensor, float]]] = {}
+        preserved_norms: dict[str, Tensor] = {}
+
+        for stage_idx, (entry, stage_dict) in enumerate(
+            zip(self.entries, parameters.stages, strict=True)
+        ):
+            if stage_idx > 0:
+                self._zero_stage_state(model, lora_modules)
             stage_params = entry.modifier.parameters_class.from_dict(stage_dict)
             entry.modifier.modify_model(ctx, stage_params)
+
+            orig_norm_map = getattr(model, "_original_row_norms", {})
+            for name, mod in lora_modules:
+                weight_A = cast(Tensor, mod.lora_A["default"].weight)
+                weight_B = cast(Tensor, mod.lora_B["default"].weight)
+                scaling_dict = getattr(mod, "scaling", {"default": 1.0})
+                scaling = float(
+                    scaling_dict["default"]
+                    if isinstance(scaling_dict, dict)
+                    else scaling_dict
+                )
+                A_f32 = weight_A.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                B_f32 = weight_B.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                nonzero_cols = (A_f32.abs().sum(dim=1) > 0) & (
+                    B_f32.abs().sum(dim=0) > 0
+                )
+                if bool(nonzero_cols.any().item()):
+                    stage_edits.setdefault(name, []).append(
+                        (A_f32[nonzero_cols], B_f32[:, nonzero_cols], scaling)
+                    )
+                if name in orig_norm_map:
+                    preserved_norms[name] = (
+                        cast(Tensor, orig_norm_map[name])
+                        .detach()
+                        .to(device="cpu", dtype=torch.float32, copy=True)
+                    )
+
+        self._zero_stage_state(model, lora_modules)
+        module_by_name = dict(lora_modules)
+
+        with torch.no_grad():
+            for name, edits in stage_edits.items():
+                mod = module_by_name[name]
+                weight_A = cast(Tensor, mod.lora_A["default"].weight)
+                weight_B = cast(Tensor, mod.lora_B["default"].weight)
+                r_cap = weight_A.shape[0]
+                scaling_dict = getattr(mod, "scaling", {"default": 1.0})
+                adapter_scaling = float(
+                    scaling_dict["default"]
+                    if isinstance(scaling_dict, dict)
+                    else scaling_dict
+                )
+                if adapter_scaling == 0.0:
+                    raise ValueError(
+                        f"Adapter module {name!r} has zero scaling factor."
+                    )
+                total_rank = sum(a.shape[0] for a, _, _ in edits)
+                if total_rank <= r_cap:
+                    A_cat = torch.cat([a for a, _, _ in edits], dim=0)
+                    B_cat = torch.cat(
+                        [(s / adapter_scaling) * b for _, b, s in edits], dim=1
+                    )
+                    weight_A[:total_rank].copy_(A_cat.to(weight_A.device, weight_A.dtype))
+                    weight_B[:, :total_rank].copy_(
+                        B_cat.to(weight_B.device, weight_B.dtype)
+                    )
+                else:
+                    delta = torch.zeros(
+                        (weight_B.shape[0], weight_A.shape[1]), dtype=torch.float32
+                    )
+                    for a, b, s in edits:
+                        delta.add_(s * (b @ a))
+                    U, S, Vh = torch.linalg.svd(delta, full_matrices=False)
+                    k = min(r_cap, S.shape[0])
+                    sqrt_s = torch.sqrt(S[:k].clamp_min(0.0))
+                    A_comp = sqrt_s[:, None] * Vh[:k]
+                    B_comp = (U[:, :k] * sqrt_s[None, :]) / adapter_scaling
+                    weight_A[:k].copy_(A_comp.to(weight_A.device, weight_A.dtype))
+                    weight_B[:, :k].copy_(B_comp.to(weight_B.device, weight_B.dtype))
+
+                if name in preserved_norms and hasattr(model, "set_row_scale"):
+                    base_w = cast(Tensor, mod.base_layer.weight)
+                    quant_state = getattr(base_w, "quant_state", None)
+                    if quant_state is not None:
+                        W = BNB_F.dequantize_4bit(base_w.data, quant_state).to(
+                            weight_A.device, torch.float32
+                        )
+                    else:
+                        W = base_w.detach().to(weight_A.device, torch.float32)
+                    orig_norms = preserved_norms[name].to(
+                        weight_A.device, torch.float32
+                    )
+                    final_scale = row_scale(
+                        W,
+                        orig_norms,
+                        weight_A.detach().float(),
+                        adapter_scaling * weight_B.detach().float(),
+                    )
+                    model.set_row_scale(name, final_scale, original_row_norms=orig_norms)
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()
@@ -289,11 +436,9 @@ class CompositeModifier(Modifier[CompositeParameters]):
             model_proxy.reset_model()
 
         if not model_proxy.fast_path and not _is_peft_wrapped(model):
-            ranks = list(model_proxy.requested_ranks)
-            if self._lora_rank is not None:
-                ranks.append(self._lora_rank)
-            if ranks:
-                target_rank = max(ranks)
+            summed_rank = sum(model_proxy.requested_ranks)
+            target_rank = max(summed_rank, self._lora_rank or 0)
+            if target_rank > 0:
                 self._lora_rank = target_rank
                 model.apply_lora(target_rank)
 

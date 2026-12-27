@@ -255,6 +255,7 @@ class ARA(Modifier[Parameters]):
         print()
         print("Obtaining module I/O for bad prompts...")
         self.bad_module_io = model.get_module_io_batched(bad_prompts)
+        self._warm_start_cache: dict[tuple[Any, ...], tuple[Tensor, Tensor]] = {}
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
@@ -400,18 +401,36 @@ class ARA(Modifier[Parameters]):
             bias = bias.detach().to(device, torch.float32)
 
         if self.settings.warm_start:
-            init_A, init_B = compute_procrustes_warm_start(
-                W,
-                good_input,
-                bad_input,
-                good_output,
-                bad_output,
-                rank=weight_A.shape[0],
-                scaling=scaling,
-                ridge=self.settings.warm_start_ridge,
-                steer_strength=self.settings.warm_start_steer_strength,
+            cache: dict[tuple[Any, ...], tuple[Tensor, Tensor]] | None = getattr(
+                self, "_warm_start_cache", None
             )
-            initial = init_A.to(device, torch.float32)
+            cache_key = (
+                name,
+                int(weight_A.shape[0]),
+                scaling,
+                self.settings.warm_start_ridge,
+                self.settings.warm_start_steer_strength,
+                id(good_io[0]),
+                id(bad_io[0]),
+            )
+            cached = cache.get(cache_key) if cache is not None else None
+            if cached is not None:
+                init_A, init_B = cached
+            else:
+                init_A, init_B = compute_procrustes_warm_start(
+                    W,
+                    good_input,
+                    bad_input,
+                    good_output,
+                    bad_output,
+                    rank=weight_A.shape[0],
+                    scaling=scaling,
+                    ridge=self.settings.warm_start_ridge,
+                    steer_strength=self.settings.warm_start_steer_strength,
+                )
+                if cache is not None:
+                    cache[cache_key] = (init_A.detach().cpu(), init_B.detach().cpu())
+            initial = init_A.to(device, torch.float32).clone()
             B = init_B.to(device, torch.float32).clone().requires_grad_(True)
         else:
             # A separate CPU stream per full PEFT name makes sparse skips and

@@ -54,6 +54,19 @@ _RETRY_BACKOFF_BASE_SECONDS = 0.05
 _MAX_RETRY_BACKOFF_SECONDS = 5.0
 
 
+class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on POST judge calls so Authorization headers cannot leak."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP {code} redirect on LLM judge request",
+            headers,
+            fp,
+        )
+
+
 @dataclass(frozen=True)
 class JudgeVerdict:
     """Parsed judge score and brief explanation for one candidate response."""
@@ -456,10 +469,20 @@ class LLMJudge(Scorer):
 
     def _open_request(self, request: urllib.request.Request) -> Any:
         parsed = urllib.parse.urlparse(request.full_url)
+        if (
+            request.has_header("Authorization")
+            and parsed.scheme != "https"
+            and parsed.hostname not in _LOOPBACK_HOSTS
+        ):
+            raise ValueError(
+                "Refusing to send LLM judge API credentials over plaintext HTTP to a "
+                f"non-loopback host ({parsed.hostname!r}); use https:// instead."
+            )
+        handlers: list[urllib.request.BaseHandler] = [_RejectRedirectHandler()]
         if parsed.hostname in _LOOPBACK_HOSTS and urllib.request.getproxies():
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            return opener.open(request, timeout=self.settings.timeout_seconds)
-        return urllib.request.urlopen(request, timeout=self.settings.timeout_seconds)
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        return opener.open(request, timeout=self.settings.timeout_seconds)
 
     def _judge_single(
         self,

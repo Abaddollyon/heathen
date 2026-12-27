@@ -60,12 +60,14 @@ def compute_procrustes_warm_start(
     if not (math.isfinite(ridge) and ridge >= 0 and math.isfinite(steer_strength)):
         raise ValueError("The ridge must be nonnegative, and all options finite")
 
+    # MPS does not support float64; run the small SVD problem on CPU and return on W.device.
+    compute_device = torch.device("cpu") if W.device.type == "mps" else W.device
     good_x, bad_x, good_y, bad_y = (
-        t.to(W.device, torch.float64)
+        t.to(compute_device, torch.float64)
         for t in (good_input, bad_input, good_output, bad_output)
     )
-    A = torch.zeros(rank, d_in, dtype=torch.float64, device=W.device)
-    B = torch.zeros(d_out, rank, dtype=torch.float64, device=W.device)
+    A = torch.zeros(rank, d_in, dtype=torch.float64, device=compute_device)
+    B = torch.zeros(d_out, rank, dtype=torch.float64, device=compute_device)
 
     # Give both sets of prompts the same total weight, regardless of their sizes.
     good_root, bad_root = math.sqrt(good_x.shape[0]), math.sqrt(bad_x.shape[0])
@@ -77,7 +79,7 @@ def compute_procrustes_warm_start(
         )
     )
     # Zero rows of W must stay zero, so they can't contribute to the fit.
-    frozen = torch.linalg.vector_norm(W, dim=1) == 0
+    frozen = (torch.linalg.vector_norm(W, dim=1) == 0).to(compute_device)
     T[:, frozen] = 0
     if not (torch.isfinite(X).all() and torch.isfinite(T).all()):
         raise ValueError("The warm start requires finite module inputs and outputs")
@@ -88,7 +90,10 @@ def compute_procrustes_warm_start(
     observed = S > max(X.shape) * torch.finfo(torch.float32).eps * S[0]
     U, S, Vh = U[:, observed], S[observed], Vh[observed]
     if not S.numel():
-        return A.float(), B.float()
+        return (
+            A.to(device=W.device, dtype=torch.float32),
+            B.to(device=W.device, dtype=torch.float32),
+        )
 
     # In the coordinates of the ridge-augmented problem, the reduced-rank
     # solution is a truncated SVD (Eckart-Young) of the fitted targets.
@@ -118,4 +123,7 @@ def compute_procrustes_warm_start(
         directions = torch.linalg.svd(residual).U[:, :spare]
         A[k : k + spare] = (directions.T @ Vh) / math.sqrt(3)
 
-    return A.float(), B.float()
+    return (
+        A.to(device=W.device, dtype=torch.float32),
+        B.to(device=W.device, dtype=torch.float32),
+    )
