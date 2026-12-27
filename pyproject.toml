@@ -57,6 +57,10 @@ dev = [
 ]
 
 [project.urls]
+Homepage = "https://github.com/Abaddollyon/heathen"
+Repository = "https://github.com/Abaddollyon/heathen"
+Issues = "https://github.com/Abaddollyon/heathen/issues"
+Changelog = "https://github.com/Abaddollyon/heathen/blob/main/CHANGELOG.md"
 Upstream = "https://github.com/p-e-w/heretic"
 
 [project.scripts]

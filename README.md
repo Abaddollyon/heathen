@@ -50,7 +50,9 @@ Measured on an **NVIDIA GeForce RTX 3060 (12 GB)** (`torch 2.14.1+cu130`, BF16, 
 ## Installation & Quickstart
 
 ```bash
-# Install with uv (override PyTorch index for CUDA GPUs)
+# Clone and install with uv (override PyTorch index for CUDA GPUs)
+git clone https://github.com/Abaddollyon/heathen.git
+cd heathen
 uv sync --index pytorch=https://download.pytorch.org/whl/cu130
 
 # Interactive CLI
@@ -61,7 +63,8 @@ python -B benchmarks/bench_suite.py --model Qwen/Qwen2.5-1.5B-Instruct \
   --profiles baseline,v3_leace,v3_dev,v3_cascaded --n-trials 8 --kl-budget 0.25
 ```
 
-### Legacy Heretic Compatibility
+### Documentation & Legacy Heretic Compatibility
+- [Migration Guide (Heretic v2 → Heathen v3)](docs/migration_v2_to_v3.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - Existing Heretic v2 `config.toml` and `reproduce.json` files referencing `heretic.modifiers.*`, `heretic.scorers.*`, or `HERETIC_CONFIG_FILE` remain readable via built-in compatibility aliases.
 - Configuration via environment variables uses the `HEATHEN_*` prefix (e.g. `HEATHEN_CONFIG_FILE`, `HEATHEN_N_TRIALS`).
 

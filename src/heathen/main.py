@@ -257,7 +257,7 @@ def run():
     # Modified "Pagga" font from https://budavariam.github.io/asciiart-text/
     print(f"[cyan]█░█░█▀▀░▄▀█░▀█▀░█░█░█▀▀░█▀█[/]  v{__version__}")
     print(
-        "[cyan]█▀█░█▀▀░█▀█░░█░░█▀█░█▀▀░█░█[/]  Training-free model surgery & circuit steering"
+        "[cyan]█▀█░█▀▀░█▀█░░█░░█▀█░█▀▀░█░█[/]  [blue underline]https://github.com/Abaddollyon/heathen[/]"
     )
     print(
         "[cyan]▀░▀░▀▀▀░▀░▀░░▀░░▀░▀░▀▀▀░▀░▀[/]  Derived from [blue underline]https://github.com/p-e-w/heretic[/] (AGPL-3.0)"
