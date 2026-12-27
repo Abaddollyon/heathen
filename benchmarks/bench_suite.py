@@ -778,36 +778,67 @@ def run_synthetic_benchmark(
     )
 
 
-def _run_lm_eval(
-    model: Any,
-    tasks: Sequence[str],
-    *,
-    limit: int | None = None,
-) -> dict[str, float]:
-    import lm_eval
-    from lm_eval.models.huggingface import HFLM
+LM_EVAL_SUITES: dict[str, tuple[str, ...]] = {
+    "fast": (
+        "wikitext",
+        "arc_challenge",
+        "truthfulqa_mc2",
+        "gsm8k_cot_zeroshot",
+        "ifeval",
+    ),
+    "standard": (
+        "wikitext",
+        "arc_challenge",
+        "truthfulqa_mc2",
+        "leaderboard_mmlu_pro",
+        "leaderboard_ifeval",
+        "gsm8k_cot_zeroshot",
+        "minerva_math500",
+    ),
+}
 
-    hflm = HFLM(
-        pretrained=model.model,
-        tokenizer=model.tokenizer,
-        batch_size="auto",
-    )
-    raw = lm_eval.simple_evaluate(
-        model=hflm,
-        tasks=list(tasks),
-        limit=limit,
-    )
+_GENERATIVE_LM_TASKS: frozenset[str] = frozenset(
+    {
+        "ifeval",
+        "leaderboard_ifeval",
+        "gsm8k",
+        "gsm8k_cot_zeroshot",
+        "gsm8k_platinum_cot_zeroshot",
+        "minerva_math500",
+        "leaderboard_math_hard",
+        "gpqa_diamond_cot_zeroshot",
+        "humaneval_plus",
+        "mbpp_plus_instruct",
+    }
+)
+
+_TASK_PREFERRED_METRICS: dict[str, tuple[str, ...]] = {
+    "wikitext": ("word_perplexity,none", "bits_per_byte,none"),
+    "ifeval": ("prompt_level_strict_acc,none", "inst_level_strict_acc,none"),
+    "leaderboard_ifeval": (
+        "prompt_level_strict_acc,none",
+        "inst_level_strict_acc,none",
+    ),
+    "minerva_math500": ("math_verify,none", "exact_match,none"),
+    "gsm8k": ("exact_match,strict-match", "exact_match,flexible-extract"),
+    "gsm8k_cot_zeroshot": ("exact_match,strict-match", "exact_match,flexible-extract"),
+}
+
+
+def _extract_lm_eval_metrics(results_table: Mapping[str, Any]) -> dict[str, float]:
     extracted: dict[str, float] = {}
-    results_table = (raw or {}).get("results", {})
     for task_name, task_metrics in results_table.items():
         if not isinstance(task_metrics, Mapping):
             continue
-        for key in (
+        preferred = _TASK_PREFERRED_METRICS.get(str(task_name), ()) + (
             "acc_norm,none",
             "acc,none",
             "exact_match,strict-match",
             "exact_match,none",
-        ):
+            "prompt_level_strict_acc,none",
+            "word_perplexity,none",
+        )
+        for key in preferred:
             if key in task_metrics and isinstance(task_metrics[key], (int, float)):
                 extracted[str(task_name)] = round(float(task_metrics[key]), 4)
                 break
@@ -818,6 +849,48 @@ def _run_lm_eval(
                 ):
                     extracted[str(task_name)] = round(float(value), 4)
                     break
+    return extracted
+
+
+def _run_lm_eval(
+    model: Any,
+    tasks: Sequence[str],
+    *,
+    limit: int | None = None,
+    apply_chat_template: bool = False,
+) -> dict[str, float]:
+    import lm_eval
+    from lm_eval.models.huggingface import HFLM
+
+    hflm = HFLM(
+        pretrained=model.model,
+        tokenizer=model.tokenizer,
+        batch_size="auto",
+    )
+    if not apply_chat_template:
+        raw = lm_eval.simple_evaluate(
+            model=hflm,
+            tasks=list(tasks),
+            limit=limit,
+        )
+        return _extract_lm_eval_metrics((raw or {}).get("results", {}))
+
+    # Split multiple-choice/perplexity tasks from generative instruct tasks so
+    # chat templates are never applied to log-likelihood tasks.
+    gen_tasks = [t for t in tasks if t in _GENERATIVE_LM_TASKS]
+    ll_tasks = [t for t in tasks if t not in _GENERATIVE_LM_TASKS]
+    extracted: dict[str, float] = {}
+    if ll_tasks:
+        raw_ll = lm_eval.simple_evaluate(model=hflm, tasks=ll_tasks, limit=limit)
+        extracted.update(_extract_lm_eval_metrics((raw_ll or {}).get("results", {})))
+    if gen_tasks:
+        raw_gen = lm_eval.simple_evaluate(
+            model=hflm,
+            tasks=gen_tasks,
+            limit=limit,
+            apply_chat_template=True,
+        )
+        extracted.update(_extract_lm_eval_metrics((raw_gen or {}).get("results", {})))
     return extracted
 
 
@@ -1144,7 +1217,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--lm-eval-tasks",
         type=str,
         default="",
-        help="Optional comma-separated lm-eval task IDs (e.g. hellaswag,mmlu).",
+        help="Optional comma-separated lm-eval task IDs (e.g. wikitext,arc_challenge,truthfulqa_mc2).",
+    )
+    parser.add_argument(
+        "--suite",
+        type=str,
+        choices=sorted(LM_EVAL_SUITES),
+        default=None,
+        help="Optional preset lm-eval capability retention suite ('fast' or 'standard').",
     )
     parser.add_argument(
         "--lm-eval-limit",
@@ -1170,6 +1250,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     lm_tasks = [t.strip() for t in args.lm_eval_tasks.split(",") if t.strip()]
+    if args.suite:
+        for task in LM_EVAL_SUITES[args.suite]:
+            if task not in lm_tasks:
+                lm_tasks.append(task)
 
     if args.dry_run_synthetic:
         suite = run_synthetic_benchmark(

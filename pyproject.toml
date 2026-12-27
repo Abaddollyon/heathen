@@ -1,6 +1,6 @@
 [project]
 name = "heathen-llm"
-version = "3.0.0.dev0"
+version = "0.1.0"
 description = "Next-generation training-free language model modification and circuit surgery"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

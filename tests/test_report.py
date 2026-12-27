@@ -317,6 +317,43 @@ class BenchmarkHarnessAndNotebookTests(unittest.TestCase):
         self.assertIn("benchmark_report.html", full_source)
         self.assertIn("HeathenSession", full_source)
 
+    def test_lm_eval_suites_metric_extraction_and_benchmark_scorer_settings(
+        self,
+    ) -> None:
+        from heathen.scorers import benchmark_score
+
+        bench = self._load_bench_suite()
+        self.assertIn("wikitext", bench.LM_EVAL_SUITES["fast"])
+        self.assertIn("leaderboard_mmlu_pro", bench.LM_EVAL_SUITES["standard"])
+
+        extracted = bench._extract_lm_eval_metrics(
+            {
+                "wikitext": {"word_perplexity,none": 8.4215, "bits_per_byte,none": 0.9},
+                "ifeval": {
+                    "prompt_level_strict_acc,none": 0.7123,
+                    "inst_level_loose_acc,none": 0.8011,
+                },
+                "minerva_math500": {"math_verify,none": 0.642, "exact_match,none": 0.6},
+            }
+        )
+        self.assertEqual(extracted["wikitext"], 8.4215)
+        self.assertEqual(extracted["ifeval"], 0.7123)
+        self.assertEqual(extracted["minerva_math500"], 0.642)
+
+        self.assertEqual(benchmark_score.BenchmarkScore.cost_tier, 2)
+        cfg = benchmark_score.Settings(
+            task="gsm8k_cot_zeroshot",
+            metric="exact_match,strict-match",
+            limit=200,
+            apply_chat_template=True,
+            enable_thinking=True,
+            think_end_token="</think>",
+            gen_kwargs="max_gen_toks=4096",
+        )
+        self.assertEqual(cfg.limit, 200)
+        self.assertTrue(cfg.apply_chat_template)
+        self.assertEqual(cfg.think_end_token, "</think>")
+
 
 if __name__ == "__main__":
     unittest.main()

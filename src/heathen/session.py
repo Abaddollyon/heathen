@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import optuna
+import torch
 import transformers
 from optuna import Study, Trial, TrialPruned
 from optuna.exceptions import ExperimentalWarning
@@ -121,7 +122,19 @@ class HeathenSession:
             self.settings.seed = random.randint(0, 2**32 - 1)
             transformers.set_seed(self.settings.seed)
         if self.settings.batch_size == 0:
-            self.settings.batch_size = 1
+            if self.model is None and torch.cuda.is_available():
+                try:
+                    total_gib = (
+                        torch.cuda.get_device_properties(0).total_memory / 1024**3
+                    )
+                except Exception:
+                    total_gib = 8.0
+                default_bs = 16 if total_gib >= 20.0 else 8
+                self.settings.batch_size = max(
+                    1, min(default_bs, self.settings.max_batch_size)
+                )
+            else:
+                self.settings.batch_size = 1
 
     def setup(self) -> HeathenSession:
         """Lazily initialize any components (model, evaluator, modifier) not injected at construction."""

@@ -159,7 +159,7 @@ class LazyImportTests(unittest.TestCase):
             "print(heathen.__version__)"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "3.0.0.dev0")
+        self.assertEqual(result.stdout.strip(), "0.1.0")
 
 
 class ExportedSymbolTests(unittest.TestCase):

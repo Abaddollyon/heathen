@@ -980,8 +980,10 @@ class Model:
         eos_ids = self._eos_token_id_set()
         records: list[CompletionRecord] = []
 
-        for offset in range(0, len(prompts), self.settings.batch_size):
-            batch_prompts = prompts[offset : offset + self.settings.batch_size]
+        def _gen_chunk(
+            chunk: list[tuple[int, Prompt]],
+        ) -> list[CompletionRecord]:
+            batch_prompts = [p for _, p in chunk]
             inputs, outputs = self.generate(
                 batch_prompts,
                 max_new_tokens=max_new_tokens,
@@ -990,8 +992,9 @@ class Model:
             attention_mask_tensor = cast(Tensor, inputs["attention_mask"]).cpu()
             prompt_width = int(input_ids_tensor.shape[1])
             gen_ids = cast(Tensor, outputs)[:, prompt_width:].cpu().tolist()
+            chunk_records: list[CompletionRecord] = []
             for local_idx, seq in enumerate(gen_ids):
-                prompt_idx = offset + local_idx
+                prompt_idx = chunk[local_idx][0]
                 prompt_tokens = input_ids_tensor[local_idx][
                     attention_mask_tensor[local_idx].bool()
                 ].tolist()
@@ -1003,7 +1006,7 @@ class Model:
                     if tok_int in eos_ids:
                         stop_reason = "eos"
                         break
-                records.append(
+                chunk_records.append(
                     CompletionRecord(
                         prompt_index=prompt_idx,
                         prompt_ids=[int(tok) for tok in prompt_tokens],
@@ -1011,6 +1014,16 @@ class Model:
                         stop_reason="eos" if stop_reason == "eos" else "max_new_tokens",
                     )
                 )
+            return chunk_records
+
+        indexed = list(enumerate(prompts))
+        for part in run_with_oom_retry(
+            _gen_chunk,
+            indexed,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        ):
+            records.extend(part)
         return records
 
     def score_completions_teacher_forced(
@@ -1239,16 +1252,19 @@ class Model:
         prompts: list[Prompt],
         winsorization_quantile: float = 1.0,
     ) -> Tensor:
-        residuals = []
-
-        for batch in batchify(prompts, self.settings.batch_size):
-            residuals.append(
-                self.get_residuals(
-                    batch,
-                    winsorization_quantile=winsorization_quantile,
-                )
+        if not prompts:
+            return self.get_residuals(
+                prompts, winsorization_quantile=winsorization_quantile
             )
-
+        residuals = run_with_oom_retry(
+            lambda chunk: self.get_residuals(
+                chunk,
+                winsorization_quantile=winsorization_quantile,
+            ),
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
         return torch.cat(residuals, dim=0)
 
     def get_residuals_mean(

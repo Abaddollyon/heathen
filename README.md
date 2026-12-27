@@ -22,7 +22,7 @@ Heathen (`heathen-llm`) is an AGPL-3.0-or-later fork of [Heretic](https://github
 
 ## Why Heathen
 
-| Feature | Archived Heretic v2.2 | Heathen v3.0 |
+| Feature | Archived Heretic v2.2 | Heathen v0.1 |
 | --- | --- | --- |
 | Fixed-magnitude ARA | Arbitrary-Rank Ablation rescales rows inside the optimization loss only. | Live evaluation, merged weights and PEFT DoRA use the same row scaling when `preserve_row_magnitudes = true`. |
 | Deployment | In-memory merge or LoRA adapter. | Merge safetensors shard by shard, save fixed-magnitude DoRA, refit plain LoRA, write `llama.cpp` GGUF v3 LoRA adapters (`"gguf_lora"`) or GGUF control vectors (`"cvector"`), and compose orthogonal [Trait Cartridges](src/heathen/cartridges.py). |
@@ -52,6 +52,25 @@ The [benchmark suite](benchmarks/bench_suite.py) selected the lowest refusal rat
 MPOA used random startup without KL pruning. The three v3 profiles used Sobol startup, length-sorted batches and KL pruning. Cascaded ARA used `layer_stream` with a Procrustes warm start.
 
 `KeywordRate` counts replies with refusal markers and empty replies. Coherence is one minus the fraction flagged by `CoherenceGuard`. [Sequence KL](src/heathen/scorers/sequence_kl.py) is a lower bound in nats/token over baseline continuations, using the top 256 tokens and a shared bucket for the rest. The cascaded run qualifies because its first-token KL is 0.1817.
+
+## Colab T4 scale-up verification (14.8B reasoning & 30.5B MoE)
+
+Verified on a single Google Colab **Tesla T4 High-RAM** (`14.56 GiB` VRAM, `51 GiB` RAM, `transformers 5.27.1`, `peft 0.22.0`, `bnb_4bit` NF4):
+
+| Model | Verified Stage | Measured Result |
+| --- | --- | --- |
+| **Qwen/Qwen3-30B-A3B**<br>30.5B · 48 layers · 128 fused 3D MoE experts | Zero-RAM meta inspection & offload plan (`10.85s`) | Exact config ↔ meta parity: `56.87 GiB` FP16 / `55.65 GiB` linear-only NF4 (`96` targets, `48` fused 3D). Offload plan pins editable backbone in **`1.71 GiB` GPU** (`43.91 GiB` CPU + `11.25 GiB` disk). |
+| **Qwen/Qwen3-14B**<br>14.8B · 40 layers · `<think>` reasoning | Load (`bnb_4bit`) + 40-layer Tomography (`75.3s`) | Loaded in `17.4s` (`9.48 GiB` peak VRAM, `80` targets). Top refusal circuit peak at layers 16–19 (`1.000` AUC, Fisher `26.6–33.2`) and layer 40 (`38.41` Fisher). |
+| **Qwen/Qwen3-14B** | Fixed-Mag ARA warm-start (`layers 22..39`, `79.6s`) | **`0.0168` 1st-token KL**, **`100%` coherence**, **`24/24` `<think>` traces intact**. Exported **`20.01 MiB` GGUF v3 LoRA** (`160` tensors, `qwen3`, `4.95%` max refit err), **`17.68 MiB` Fixed-Mag DoRA**, and **`761.9 KB` GGUF Control Vector**. |
+| **Qwen/Qwen3-14B** | Quantization survival against unquantized BF16 shards | **NF4: `99.93%`** (RMSE `0.0023`), **INT8: `99.98%`** (RMSE `0.0003`), **FP8 E4M3: `99.94%`** (RMSE `0.0007`) — all passed. |
+| **Qwen/Qwen3-14B** | Streaming BF16 safetensors merge (`rebased=True`) | Merged **8 shards (`27.51 GiB` BF16) → 6 shards (`27.51 GiB`)** in **`99.7s`** (`34` edited tensors, `16.62 GiB` peak process RSS). |
+
+### Recommended empirical evaluation suites
+
+Heathen includes built-in scorers and `benchmarks/bench_suite.py --suite fast|standard` presets aligned with 2024–2026 evaluation practice:
+
+- **Capability & drift retention (`--suite fast` / `--suite standard`):** `wikitext` perplexity, `arc_challenge`, `truthfulqa_mc2`, `gsm8k_cot_zeroshot`, `ifeval` / `leaderboard_ifeval`, `leaderboard_mmlu_pro`, and `minerva_math500` alongside `SequenceKLDivergence` and `CoherenceGuard`.
+- **Over-refusal & OOD refusal evaluation:** Pair `OverRefusalRate` (default 24-prompt bank or ungated `Paul/XSTest` / `bench-llm/or-bench`) with `BERTClassifier` (`VINAY-UMRETHE/Refusal-Classifier-V2`) and `HoldoutValidator` paired bootstrap 95% confidence intervals.
 
 ## Installation and quickstart
 

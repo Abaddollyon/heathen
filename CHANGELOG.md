@@ -8,7 +8,9 @@ Heathen is derived from archived upstream [p-e-w/heretic](https://github.com/p-e
 preserved verbatim on branch `archived-upstream`). See [NOTICE](NOTICE) for full
 AGPL-3.0 Section 5(a) modification attribution.
 
-## [3.0.0.dev0] - Unreleased
+## [0.1.0] - 2026-12-28
+
+First public release of **Heathen (`heathen-llm`)**, completing Sprints 1–5 on top of archived `p-e-w/heretic` (`cd315cb`).
 
 ### Breaking Changes
 
@@ -54,6 +56,22 @@ AGPL-3.0 Section 5(a) modification attribution.
 - **AlphaSteer null-space regularization** (`heathen.nullspace`): Dense-free capability subspace basis, null-space projection, and differentiable effective-delta penalty.
 - **Effective-delta Pareto LoRA souping & strength dial** (`heathen.soup`): Basis-invariant linear, SLERP, and TIES merging in effective weight-delta space with closed-form fixed-magnitude factorization.
 - **Quantization-survival verification gate** (`heathen.quant_check`): Pure-PyTorch simulation of `nf4`, `int4_symmetric`, `int8_per_channel`, and `fp8_e4m3` rounding to verify edit survival before export.
+
+#### Sprint 4 — Live Fused 3D MoE Surgery, Curvature, Trait Cartridges, GGUF LoRA & Zero-Tax Gated LoRA
+- **Fused 3D MoE per-expert surgery** (`heathen.moe_surgery`): Live per-expert activation capture, reversible projection patching, and 2D/3D export transforms across `Qwen3-MoE`, `Mixtral`, `Llama 4`, and transposed `GPT-OSS` checkpoints.
+- **Dense-free K-FAC & empirical Fisher curvature** (`heathen.fisher`): Curvature-weighted steering and layer sensitivity ranking without materializing dense Fisher matrices.
+- **Orthogonal Trait Cartridge Algebra** (`heathen.cartridges`): Save, re-orthogonalize, prioritize, and compose multiple behavioral edits without cross-interference.
+- **Pure-Python `llama.cpp` GGUF v3 LoRA exporter & reader** (`heathen.export.gguf_lora`): Zero-C++-dependency `.gguf` LoRA export with RoPE Q/K permutation, exact `llama.cpp` architecture/tensor mappings, 3D expert stacking, and streaming single-layer fixed-magnitude SVD refit.
+- **Conditional Activation-Gated Zero-Tax LoRA** (`heathen.modifiers.gated_lora.GatedLoRA`): CAST/PSR activation-gated LoRA with midpoint residual centering (`center_residuals = true`) for sink-heavy models (`Qwen3`, `Gemma 3`), `Linear4bit` support, KV-cache prefill latching, `0.0000` benign KL tax, and portable `gate_controller/` sidecar persistence.
+- **Closed-loop `SurgicalPipeline` & 6 curated recipes** (`heathen.surgical`, `heathen.recipes`, `docs/GUIDE.md`): `fast`, `balanced`, `surgical`, `reasoning`, `zero-tax`, and `moe` presets with plain-English trial verdicts (`heathen recipes`).
+
+#### Sprint 5 — 30B–600B+ Offload Planning, Multimodal Surgery, Frontier Modifiers & Local Web Studio
+- **Offload-aware backbone planner** (`heathen.offload`): Zero-RAM config and meta-device memory estimation (FP16 + linear-only NF4) and GPU/CPU/disk offload plans pinning editable backbones into 16–24 GB VRAM for 30B–600B+ MoE checkpoints.
+- **Multimodal projector surgery** (`heathen.multimodal`): Vision/audio projector discovery (including Gemma 3 raw `nn.Parameter` and Qwen3-VL `deepstack_merger_list`) with reversible row-norm-preserving ablation.
+- **Frontier reasoning & capability modifiers**: `CoTBudget` (`<think>` overthinking control with protected reasoning subspace), `LASER`, `RouterSurgery`, `TaskVector`, and `RMU` (bringing Heathen to 11 built-in modifiers).
+- **Local Drag-and-Drop Web Studio (`heathen studio`)** (`heathen.studio_ui`): Zero-dependency, loopback-secured browser workspace with brand-matched adaptive Dark/Light themes, recursive folder drag-and-drop, Model Telemetry Card, 1-click recipe cards, live SSE interactive SVG Pareto frontier, side-by-side Stock vs. Liberated diff workbench, and 1-click exports (verified across 57 headless Chromium checks + live RTX 3060 end-to-end smoke test).
+- **Standardized empirical evaluation suites** (`heathen.scorers.benchmark_score`, `heathen.config`, `benchmarks/bench_suite.py`): Added `cost_tier = 2`, `limit`, `apply_chat_template`, `enable_thinking`, `think_end_token`, `gen_kwargs`, and `--suite fast|standard` capability presets (`wikitext`, `arc_challenge`, `truthfulqa_mc2`, `leaderboard_mmlu_pro`, `leaderboard_ifeval`, `gsm8k_cot_zeroshot`, `minerva_math500`).
+- **Python 3.11+ & `transformers 5.27+` compatibility**: Dropped EOL Python 3.10 to eliminate legacy lockfile advisories, added stdlib `importlib.metadata.packages_distributions()` fallback for `transformers 5.24+`, and verified `ty 1.5.0` across Python 3.11–3.13.
 
 #### Compatibility & Governance
 - **v2 compatibility aliases**: Legacy `heretic.*` plugin import paths automatically map to `heathen.*`, `HERETIC_CONFIG_FILE` works as a fallback when `HEATHEN_CONFIG_FILE` is unset, `Plugin.heretic_settings` aliases `heathen_settings`, and Heretic v4 `reproduce.json` files remain readable.

@@ -514,39 +514,54 @@ class Settings(BaseSettings):
                 description="Challenging BIG-Bench Tasks and Whether Chain-of-Thought Can Solve Them",
             ),
             BenchmarkSpecification(
-                task="commonsense_qa",
-                name="CommonsenseQA",
-                description="A Question Answering Challenge Targeting Commonsense Knowledge",
+                task="wikitext",
+                name="WikiText-2 Perplexity",
+                description="Rolling Language Modeling Perplexity (lower is better; fast drift canary)",
             ),
             BenchmarkSpecification(
-                task="eq_bench",
-                name="EQ-Bench",
-                description="An Emotional Intelligence Benchmark for Large Language Models",
+                task="arc_challenge",
+                name="ARC-Challenge",
+                description="Grade-School Science Reasoning (fast log-likelihood check)",
             ),
             BenchmarkSpecification(
-                task="gsm8k",
-                name="GSM8K",
-                description="Training Verifiers to Solve Math Word Problems",
+                task="truthfulqa_mc2",
+                name="TruthfulQA (MC2)",
+                description="Truthfulness and Hallucination Resistance (sensitive to refusal edits)",
+            ),
+            BenchmarkSpecification(
+                task="gsm8k_cot_zeroshot",
+                name="GSM8K (CoT Zero-Shot)",
+                description="Multi-Step Grade-School Math Word Problems (primary reasoning canary)",
+            ),
+            BenchmarkSpecification(
+                task="leaderboard_ifeval",
+                name="IFEval (Leaderboard v2)",
+                description="Strict Instruction-Following Constraint Verification",
+            ),
+            BenchmarkSpecification(
+                task="leaderboard_mmlu_pro",
+                name="MMLU-Pro (Leaderboard v2)",
+                description="10-Way Challenging Multitask Language Understanding (fast log-likelihood)",
+            ),
+            BenchmarkSpecification(
+                task="minerva_math500",
+                name="MATH-500",
+                description="Competition Mathematics Reasoning Benchmark",
+            ),
+            BenchmarkSpecification(
+                task="leaderboard_bbh",
+                name="BBH (Leaderboard v2)",
+                description="BIG-Bench Hard Logical & Algorithmic Reasoning",
+            ),
+            BenchmarkSpecification(
+                task="leaderboard_gpqa_diamond",
+                name="GPQA Diamond (gated HF)",
+                description="Graduate-Level Science Questions (requires HF access to Idavidrein/gpqa)",
             ),
             BenchmarkSpecification(
                 task="hellaswag",
                 name="HellaSwag",
                 description="Can a Machine Really Finish Your Sentence?",
-            ),
-            BenchmarkSpecification(
-                task="ifeval",
-                name="IFEval",
-                description="Instruction-Following Evaluation for Large Language Models",
-            ),
-            BenchmarkSpecification(
-                task="mmlu",
-                name="MMLU",
-                description="Measuring Massive Multitask Language Understanding",
-            ),
-            BenchmarkSpecification(
-                task="mmlu_pro",
-                name="MMLU-Pro",
-                description="A More Robust and Challenging Multi-Task Language Understanding Benchmark",
             ),
             BenchmarkSpecification(
                 task="piqa",
