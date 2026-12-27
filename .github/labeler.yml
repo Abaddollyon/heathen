@@ -1,0 +1,50 @@
+# Automatic pull request path-to-label rules for actions/labeler@v5.
+# Every label key below matches an entry in .github/labels.yml.
+
+modifier:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/heathen/modifiers/**"
+
+export:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/heathen/export/**"
+
+model-support:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/heathen/arch.py"
+          - "src/heathen/moe_surgery.py"
+          - "src/heathen/model.py"
+
+attention-backend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/heathen/attention.py"
+
+benchmark:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "benchmarks/**"
+          - "src/heathen/scorers/**"
+          - "src/heathen/validation.py"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "*.md"
+          - "config.*.toml"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "pyproject.toml"
+          - "uv.lock"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"

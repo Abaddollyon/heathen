@@ -1,0 +1,71 @@
+name: Feature Request
+description: Propose a new modifier, scorer, export strategy, or workflow improvement for Heathen.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest a new capability or enhancement for Heathen (`heathen-llm`).
+        Please check `docs/ROADMAP.md` and existing issues or discussions first to avoid duplicates.
+        For new model architecture support, use the **Model Architecture Support** template instead.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / area
+      description: Select the primary area of Heathen this proposal affects.
+      options:
+        - "Modifier / circuit surgery (ARA, LEACE, SubspaceAblation, CascadedARA, tomography)"
+        - "Scorer / evaluation / validation (KL, CoherenceGuard, LLMJudge, HoldoutValidator)"
+        - "Export format (merge, streaming_merge, DoRA/LoRA, GGUF control vectors)"
+        - "Attention backend / batching / performance"
+        - "CLI / HeathenSession Python API / configuration / reports"
+        - "Documentation / presets / repository tooling"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement & motivation
+      description: What limitation, research need, or workflow gap are you trying to solve?
+      placeholder: "Example: I want to evaluate a custom holdout metric directly from HeathenSession before exporting..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flags, `config.toml` section, or Python API you have in mind.
+      placeholder: "Describe expected inputs, defaults, and compatibility considerations."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Mention any workarounds, external plugins, or alternative designs you evaluated.
+    validations:
+      required: false
+
+  - type: textarea
+    id: references
+    attributes:
+      label: Papers, benchmarks, or additional context
+      description: Link relevant papers, upstream discussions, or example configurations (omit secrets and private paths).
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I checked `docs/ROADMAP.md` and existing issues/discussions for similar proposals.
+          required: true
+        - label: I am interested in helping implement or test this feature.
+          required: false
