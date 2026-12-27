@@ -18,9 +18,10 @@ from typing import Any
 from optuna.study import StudyDirection
 from optuna.trial import FrozenTrial, TrialState
 
-from .contracts import FinalistAudit
+from .contracts import FinalistAudit, QuantSurvivalReport, TomographyReport
 from .pruning import sort_pareto_trials
 from .scorer import Score
+from .tomography import render_tomography_svg
 
 _RICH_TAG_RE = re.compile(r"\[/?[a-zA-Z0-9_=#\s]+\]")
 
@@ -655,6 +656,70 @@ def _render_pruned_section(trials: Sequence[FrozenTrial]) -> str:
     )
 
 
+def _render_tomography_section(tomography: TomographyReport | None) -> str:
+    if tomography is None:
+        return ""
+    svg = render_tomography_svg(tomography)
+    lo, hi = tomography.recommended_layer_range
+    selected_count = sum(len(heads) for heads in tomography.selected_heads.values())
+    subtitle = (
+        f"Model type: {tomography.model_type} · Layers: {tomography.num_layers} · "
+        f"Recommended window: [{lo}, {hi})"
+        + (f" · Selected attention heads: {selected_count}" if selected_count else "")
+    )
+    return (
+        '<section class="card">'
+        "<h2>Circuit Tomography</h2>"
+        f'<p class="section-subtitle">{_esc(subtitle)}</p>'
+        f"{svg}"
+        "</section>"
+    )
+
+
+def _render_quant_survival_section(quant_report: QuantSurvivalReport | None) -> str:
+    if quant_report is None:
+        return ""
+    badge = (
+        '<span class="badge badge-pareto">PASSED</span>'
+        if quant_report.passed
+        else '<span class="badge badge-err">FAILED</span>'
+    )
+    rows = "".join(
+        "<tr>"
+        f"<td><code>{_esc(mod_name)}</code></td>"
+        f"<td>{_esc(_fmt_float(rmse, 6))}</td>"
+        "</tr>"
+        for mod_name, rmse in sorted(quant_report.per_module_rmse.items())
+    )
+    table_html = (
+        '<div class="table-wrap"><table class="data-table">'
+        "<thead><tr><th>Module</th><th>Weight RMSE</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table></div>"
+        if rows
+        else ""
+    )
+    warnings_html = (
+        '<div class="warning-box"><strong>Quantization Warnings</strong><ul>'
+        + "".join(f"<li>{_esc(w)}</li>" for w in quant_report.warnings)
+        + "</ul></div>"
+        if quant_report.warnings
+        else '<div class="ok-box">Edit delta survived simulated low-bit quantization within configured gates.</div>'
+    )
+    return (
+        '<section class="card">'
+        f"<h2>Quantization-Survival Gate {badge}</h2>"
+        '<p class="section-subtitle">'
+        f"Scheme: {_esc(quant_report.quant_scheme)} (group_size={quant_report.group_size}) · "
+        f"Cosine retention: {_esc(_fmt_float(quant_report.cosine_retention))} · "
+        f"Max RMSE: {_esc(_fmt_float(quant_report.max_weight_rmse, 6))} · "
+        f"Logit KL drift: {_esc(_fmt_float(quant_report.logit_kl_drift))}"
+        "</p>"
+        f"{table_html}"
+        f"{warnings_html}"
+        "</section>"
+    )
+
+
 def generate_html_report(
     trials: Sequence[FrozenTrial],
     baseline_scores: Sequence[tuple[str, Score]] | Mapping[str, float] | None,
@@ -664,6 +729,8 @@ def generate_html_report(
     objective_names: Sequence[str] | None = None,
     directions: Sequence[StudyDirection] | Sequence[str] | None = None,
     finalist_audits: Sequence[FinalistAudit] | None = None,
+    tomography: TomographyReport | None = None,
+    quant_report: QuantSurvivalReport | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> Path:
     """Generate a zero-dependency, self-contained dark-mode HTML report for a Heretic run."""
@@ -700,6 +767,8 @@ def generate_html_report(
 
     svg_html = _render_pareto_svg(trials, pareto_trials, baseline, obj_names, obj_dirs)
     pareto_table_html = _render_pareto_table(pareto_trials, baseline, obj_names)
+    tomography_html = _render_tomography_section(tomography)
+    quant_html = _render_quant_survival_section(quant_report)
     finalist_html = _render_finalist_audits(finalist_audits or ())
     pruned_html = _render_pruned_section(trials)
 
@@ -889,6 +958,8 @@ def generate_html_report(
     {pareto_table_html}
   </section>
 
+  {tomography_html}
+  {quant_html}
   {finalist_html}
   {pruned_html}
 </div>

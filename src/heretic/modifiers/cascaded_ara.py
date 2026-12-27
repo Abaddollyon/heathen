@@ -785,7 +785,8 @@ class CascadedARA(Modifier[Parameters]):
         if raw_basis is None:
             return lambda x: x * mask
 
-        basis = raw_basis.detach().to(device, torch.float32)
+        raw_basis_tensor = getattr(raw_basis, "U", raw_basis)
+        basis = cast(Tensor, raw_basis_tensor).detach().to(device, torch.float32)
         if basis.ndim != 2 or basis.shape[0] != d_in or not basis.isfinite().all():
             raise ValueError(
                 f"The capability basis for {name} must be finite and of shape ({d_in}, k)"

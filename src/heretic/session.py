@@ -25,7 +25,7 @@ from optuna.trial import FrozenTrial, TrialState
 
 from .composite import load_and_init_composite_modifier
 from .config import ExportStrategy, QuantizationMethod, Settings
-from .contracts import FinalistAudit
+from .contracts import FinalistAudit, QuantSurvivalReport, TomographyReport
 from .evaluator import Evaluator
 from .export import (
     export_dora_adapter,
@@ -423,6 +423,8 @@ class HereticSession:
         *,
         title: str | None = None,
         finalist_audits: Sequence[FinalistAudit] | None = None,
+        tomography: TomographyReport | None = None,
+        quant_report: QuantSurvivalReport | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> Path:
         """Render a static offline HTML report from ``result`` to ``output_path``."""
@@ -450,5 +452,7 @@ class HereticSession:
             objective_names=objective_names,
             directions=directions,
             finalist_audits=finalist_audits,
+            tomography=tomography,
+            quant_report=quant_report,
             metadata=merged_metadata,
         )
