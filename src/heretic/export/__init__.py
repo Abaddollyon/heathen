@@ -7,6 +7,14 @@
 from __future__ import annotations
 
 from ..contracts import Exporter
+from .cvector import CVectorData, CVectorManifest, read_gguf_cvector, write_gguf_cvector
+from .dora_export import (
+    SvdRefitReport,
+    SvdRefitTarget,
+    export_dora_adapter,
+    export_svd_refit_lora,
+)
+from .shard_merge import MergeManifest, merge_safetensors_streaming
 
 EXPORTERS: dict[str, Exporter] = {}
 
@@ -16,4 +24,18 @@ def register_exporter(exporter: Exporter) -> None:
     EXPORTERS[exporter.name] = exporter
 
 
-__all__ = ["EXPORTERS", "Exporter", "register_exporter"]
+__all__ = [
+    "EXPORTERS",
+    "CVectorData",
+    "CVectorManifest",
+    "Exporter",
+    "MergeManifest",
+    "SvdRefitReport",
+    "SvdRefitTarget",
+    "export_dora_adapter",
+    "export_svd_refit_lora",
+    "merge_safetensors_streaming",
+    "read_gguf_cvector",
+    "register_exporter",
+    "write_gguf_cvector",
+]
