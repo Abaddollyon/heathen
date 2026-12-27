@@ -11,7 +11,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -748,7 +748,7 @@ def generate_html_report(
     failed_count = sum(1 for t in trials if t.state == TrialState.FAIL)
     pareto_count = len(pareto_trials)
 
-    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     meta_badges: list[str] = [
         f'<span class="meta-chip">Generated: {_esc(generated_at)}</span>'

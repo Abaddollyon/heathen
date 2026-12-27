@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/Abaddollyon/heathen/actions/workflows/ci.yml"><img src="https://github.com/Abaddollyon/heathen/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-B45309" alt="AGPL-3.0-or-later"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%E2%80%933.13-0369A1" alt="Python 3.10–3.13"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%E2%80%933.13-0369A1" alt="Python 3.11–3.13"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Transformers-5.18%2B-0369A1" alt="Transformers 5.18+"></a>
   <a href="https://github.com/p-e-w/heretic/commit/cd315cb"><img src="https://img.shields.io/static/v1?label=upstream&amp;message=p-e-w%2Fheretic%20cd315cb&amp;color=475569" alt="Upstream p-e-w/heretic cd315cb"></a>
 </p>

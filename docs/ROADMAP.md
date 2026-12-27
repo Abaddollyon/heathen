@@ -8,7 +8,7 @@ Have a proposal, architecture request, or benchmark contribution? Open an issue 
 
 ## Shipped in `v3.0.0-dev` (Sprints 1–5 Complete & Cross-Reviewed)
 
-The `3.0.0.dev0` codebase delivers Sprints 1–5 — independently cross-reviewed and hardened across multiple model families, verified across Python 3.10–3.13:
+The `3.0.0.dev0` codebase delivers Sprints 1–5 — independently cross-reviewed and hardened across multiple model families, verified across Python 3.11–3.13:
 
 ### Deployment-Parity Modifiers, Curvature & Exports
 - **Fixed-magnitude ARA parity** (`heathen.modifiers.ara`, `heathen.modifiers.ara_math`): Exact algebraic low-rank row-norm calculation with FP64 cancellation fallback, live forward row-scale hooks, and matching weight behavior across live evaluation, in-memory `get_merged_model()`, streaming merges, and fixed-magnitude DoRA exports.

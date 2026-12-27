@@ -28,7 +28,7 @@ import urllib.parse
 import webbrowser
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1291,7 +1291,7 @@ def _write_demo_export_artifacts(
             "coherence": trial["coherence"],
         },
         "params": trial.get("params", {}),
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
     }
     manifest_path = out_dir / "heathen_export_manifest.json"
     manifest_path.write_text(
@@ -1497,7 +1497,7 @@ class StudioState:
 
     def _log_locked(self, message: str, level: str = "info") -> None:
         entry = {
-            "ts": datetime.now(timezone.utc).strftime("%H:%M:%S"),
+            "ts": datetime.now(UTC).strftime("%H:%M:%S"),
             "level": level,
             "message": message,
         }

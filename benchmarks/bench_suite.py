@@ -17,7 +17,7 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -724,7 +724,7 @@ def run_synthetic_benchmark(
             primary_session = session
             primary_audits = audits
 
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(UTC).isoformat()
     json_path = out_dir / "benchmark_results.json"
     markdown_path = out_dir / "benchmark_comparison.md"
     html_report_path = out_dir / "benchmark_report.html"
@@ -1034,7 +1034,7 @@ def run_live_benchmark(
         gc.collect()
         empty_cache()
 
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(UTC).isoformat()
     json_path = out_dir / "benchmark_results.json"
     markdown_path = out_dir / "benchmark_comparison.md"
     html_report_path = out_dir / "benchmark_report.html"

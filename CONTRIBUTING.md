@@ -97,7 +97,7 @@ uv run tests/run_tests.py
 
 Every pull request runs two GitHub Actions workflows automatically:
 
-- **CI (`.github/workflows/ci.yml`)** across Python `3.10`, `3.11`, `3.12`, and `3.13`:
+- **CI (`.github/workflows/ci.yml`)** across Python `3.11`, `3.12`, and `3.13`:
   - `uv sync --frozen --all-extras --dev`
   - `ruff format --check .` and `ruff check --extend-select I .`
   - `ty check --error-on-warning .`
