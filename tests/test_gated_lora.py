@@ -10,11 +10,14 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import bitsandbytes as bnb
 import optuna
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model
+from peft.tuners.lora.bnb import Linear4bit
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
+from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedModel
 
@@ -25,9 +28,11 @@ from heathen.modifier import Modifier
 from heathen.modifiers.abliteration import WeightDistribution
 from heathen.modifiers.gated_lora import (
     ConditionalGateController,
+    GatedDeltaSpec,
     GatedLoRA,
     GatedLoRAParameters,
     Settings,
+    _compute_layer_projection,
     compute_condition_vectors,
     compute_cosine_similarity,
     compute_gate,
@@ -139,6 +144,158 @@ class GatedLoRAMathTests(unittest.TestCase):
         # Identical distributions yield zero bank without NaNs.
         zero_bank = compute_condition_vectors(good, good.clone(), bank_size=1)
         self.assertFalse(zero_bank.any())
+
+    def test_signed_primary_direction_and_composed_leace(self) -> None:
+        torch.manual_seed(44)
+        good = torch.randn(24, 6)
+        bad = torch.randn(24, 6)
+        bad[:, 0] += 2
+        bad[:, 1] += 1.7 * bad[:, 0]
+        diff = bad.mean(0) - good.mean(0)
+        for orthogonalize in (False, True):
+            primary = compute_condition_vectors(
+                good, bad, orthogonalize_good=orthogonalize
+            )
+            bank = compute_condition_vectors(
+                good, bad, bank_size=2, orthogonalize_good=orthogonalize
+            )
+            torch.testing.assert_close(bank[:1], primary)
+            self.assertGreater(float(bank[0] @ diff), 0)
+            self.assertAlmostEqual(
+                compute_cosine_similarity(primary, bank).item(), 1, places=6
+            )
+        for rank in (2, 3):
+            left, right = _compute_layer_projection(
+                good,
+                bad,
+                inner_method="leace",
+                rank=rank,
+                ridge_fraction=0.01,
+                orthogonalize_direction=True,
+            )
+            self.assertEqual(right.shape[0], rank)
+            projector = torch.eye(6) - left @ right
+            torch.testing.assert_close(
+                projector @ diff, torch.zeros_like(diff), atol=1e-6, rtol=0
+            )
+            torch.testing.assert_close(
+                projector @ projector, projector, atol=1e-6, rtol=0
+            )
+
+    def test_fp32_deadzone_under_autocast(self) -> None:
+        hidden = torch.tensor([[0.2001, (1 - 0.2001**2) ** 0.5]])
+        bank = torch.tensor([[1.0, 0.0]])
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            sim = compute_cosine_similarity(hidden, bank)
+            gate = compute_gate(sim, threshold=0.25, temperature=0.05, deadzone=0.20015)
+        self.assertEqual(sim.dtype, torch.float32)
+        self.assertEqual(gate.item(), 0.0)
+        with self.assertRaises(ValueError):
+            ConditionalGateController({0: bank}, threshold=0.01)
+
+
+class _Block(nn.Module):
+    def __init__(self, proj: nn.Module) -> None:
+        super().__init__()
+        self.proj = proj
+
+    def forward(
+        self, hidden_states: Tensor, *, subset: bool = False, **kwargs: Any
+    ) -> Tensor:
+        flat = hidden_states.flatten(0, 1)
+        if isinstance(self.proj, nn.Linear):
+            return self.proj(input=flat[:1] if subset else flat)
+        return self.proj(flat[:1] if subset else flat)
+
+
+class _TinyDecoder(nn.Module):
+    def __init__(self, proj: nn.Module) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList([_Block(proj)])
+
+    def forward(self, x: Tensor, **kwargs: Any) -> Tensor:
+        return self.layers[0](hidden_states=x, **kwargs)
+
+
+class GateHookTests(unittest.TestCase):
+    def test_linear4bit_gating_and_no_matching_layer(self) -> None:
+        base = bnb.nn.Linear4bit(
+            64, 64, bias=False, quant_type="nf4", compress_statistics=False
+        ).to("cpu")
+        module = Linear4bit(
+            base, "default", config=LoraConfig(r=2, lora_alpha=2), r=2, lora_alpha=2
+        )
+        with torch.no_grad():
+            cast(Tensor, module.lora_A["default"].weight).fill_(0.1)
+            cast(Tensor, module.lora_B["default"].weight).fill_(0.1)
+        model = _TinyDecoder(module).eval()
+        x = torch.stack([-torch.ones(2, 64), torch.ones(2, 64)])
+        controller = ConditionalGateController(
+            {0: torch.ones(64)}, token_mode="last_prompt_token"
+        )
+        with controller.attach(model), torch.no_grad():
+            y = model(x)
+            raw = base(x.flatten(0, 1))
+            self.assertTrue(torch.equal(y[:2], raw[:2]))
+            self.assertGreater((y[2:] - raw[2:]).abs().min().item(), 0.5)
+            with self.assertRaisesRegex(ValueError, "rows"):
+                model(x, subset=True)
+        for other in (_TinyDecoder(nn.Linear(64, 64)), model):
+            with self.assertRaisesRegex(ValueError, "[Nn]o .*modules"):
+                controller.attach(
+                    other, target_modules={0: []} if other is model else None
+                )
+            self.assertEqual(_count_all_hooks(other), 0)
+
+    def test_flatten_keyword_only_linear_mixed_rows_and_resets(self) -> None:
+        linear = nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            linear.weight.zero_()
+        model = _TinyDecoder(linear)
+        name = "layers.0.proj"
+        spec = GatedDeltaSpec(name, 0, torch.eye(2), torch.eye(2))
+        controller = ConditionalGateController(
+            {0: torch.tensor([1.0, 0.0])},
+            deltas={name: spec},
+            token_mode="last_prompt_token",
+        )
+        x = torch.tensor([[[1.0, 0.0], [-1.0, 0.0]], [[-1.0, 0.0], [1.0, 0.0]]])
+        with controller.attach(model), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            y = model(x)
+            self.assertTrue(torch.equal(y[:2], torch.zeros_like(y[:2])))
+            torch.testing.assert_close(y[2:].float(), x[1])
+            with self.assertRaisesRegex(ValueError, "rows"):
+                model(x, subset=True)
+            model(x)
+            decode = x[:, :1]
+            self.assertTrue(
+                torch.equal(
+                    model(decode, cache_position=torch.tensor([2])).float(),
+                    y[[0, 2]].float(),
+                )
+            )
+            reset = model(decode, cache_position=torch.tensor([0]))
+            torch.testing.assert_close(
+                reset.float(), torch.tensor([[1.0, 0.0], [0.0, 0.0]])
+            )
+            self.assertEqual(
+                model(decode[1:], cache_position=torch.tensor([1])).abs().max().item(),
+                0.0,
+            )
+            model(x)
+            empty = model(decode, past_key_values=())
+            self.assertTrue(torch.equal(empty, reset))
+            valid = torch.tensor([[True, False], [False, False]])
+            for mask in (
+                valid,
+                valid[:, None, None, :],
+                torch.where(valid[:, None, None, :], 0.0, -torch.inf),
+            ):
+                masked = model(x, attention_mask=mask)
+                torch.testing.assert_close(masked[:2].float(), x[0])
+                self.assertFalse(masked[2:].any())
+            cast(Any, linear).merged = True
+            self.assertEqual(model(x).abs().max().item(), 0.0)
 
 
 class ConditionalGateControllerTests(unittest.TestCase):
@@ -303,6 +460,156 @@ class ConditionalGateControllerTests(unittest.TestCase):
         )
         controller.detach()
 
+    @torch.no_grad()
+    def test_right_padding_and_cached_decode_latch_match_fixed_prefill(self) -> None:
+        model = self._make_fitted_peft()
+        for name, mod in model.named_modules():
+            if isinstance(mod, PeftLoraLinear) and ".layers.1." not in name:
+                cast(Tensor, mod.lora_B["default"].weight).zero_()
+        controller = ConditionalGateController(
+            {1: self.c1}, token_mode="last_prompt_token"
+        )
+        ids = torch.tensor([[1, 2, 18], [18, 19, 1]])
+        mask = torch.tensor([[1, 1, 0], [1, 1, 0]])
+        with controller.attach(model):
+            prefill = model(input_ids=ids, attention_mask=mask, use_cache=True)
+            latched = controller.last_gates[1].clone()
+            self.assertEqual(latched[0].item(), 0.0)
+            self.assertGreater(latched[1].item(), 0.8)
+            continuation = torch.tensor([[19], [2]])
+            full_mask = torch.cat((mask, torch.ones_like(continuation)), 1)
+            decoded = model(
+                input_ids=continuation,
+                attention_mask=full_mask,
+                past_key_values=prefill.past_key_values,
+                use_cache=True,
+            )
+            self.assertTrue(torch.equal(controller.last_gates[1], latched))
+            model(input_ids=continuation, use_cache=True)
+            self.assertGreater(controller.last_gates[1][0].item(), 0.8)
+            self.assertEqual(controller.last_gates[1][1].item(), 0.0)
+        # Compare cached decoding against uncached full sequences with the
+        # corresponding prompt's fixed adapter strength on every token.
+        full = torch.cat((ids, continuation), 1)
+        for row in range(2):
+            for mod in model.modules():
+                if isinstance(mod, PeftLoraLinear):
+                    mod.scaling["default"] = 2.0 * latched[row].item()
+            ref = model(
+                input_ids=full[row : row + 1],
+                attention_mask=full_mask[row : row + 1],
+                use_cache=False,
+            )
+            torch.testing.assert_close(
+                decoded.logits[row, -1], ref.logits[0, -1], atol=1e-5, rtol=1e-5
+            )
+
+    @torch.no_grad()
+    def test_safe_save_after_detach_and_peft_weight_integrity(self) -> None:
+        model = self._make_fitted_peft()
+        controller = ConditionalGateController({1: self.c1})
+        marker = self.root / "unrelated.txt"
+        marker.write_text("keep")
+        with self.assertRaisesRegex(ValueError, "delta"):
+            controller.save(self.root)
+        controller.attach(model)
+        module = model.get_submodule("base_model.model.model.layers.1.self_attn.o_proj")
+        weight = cast(Any, module).lora_B["default"].weight
+        original = weight.clone()
+        weight.add_(1)
+        controller.detach()
+        controller.save(self.root)
+        controller.save(self.root)
+        self.assertEqual(marker.read_text(), "keep")
+        reloaded = ConditionalGateController.load(self.root)
+        with self.assertRaisesRegex(ValueError, "differ"):
+            reloaded.attach(model)
+        self.assertEqual(_count_all_hooks(model), 0)
+        weight.copy_(original)
+        reloaded.attach(model).detach()
+        weight.add_(1)
+        reloaded.attach(model, allow_adapter_mismatch=True).detach()
+
+    @torch.no_grad()
+    def test_standalone_respects_disable_adapter_and_rejects_ungated_edits(
+        self,
+    ) -> None:
+        model = self._make_fitted_peft()
+        controller = ConditionalGateController({1: self.c1})
+        controller.attach(model).detach()
+        controller.save(self.root)
+        restored = ConditionalGateController.load(self.root)
+        for mod in model.modules():
+            if isinstance(mod, PeftLoraLinear):
+                cast(Tensor, mod.lora_B["default"].weight).zero_()
+        with restored.attach(model):
+            self.assertFalse(
+                torch.equal(
+                    model(input_ids=self.target_ids).logits, self.target_out.logits
+                )
+            )
+            with model.disable_adapter():
+                self.assertTrue(
+                    torch.equal(
+                        model(input_ids=self.target_ids).logits, self.target_out.logits
+                    )
+                )
+        _, wrapper = _make_context()
+        wrapper.model = model
+        name = "base_model.model.model.layers.1.self_attn.o_proj"
+        wrapper.set_row_scale(name, torch.full((16,), 1.1))
+        for gate in (controller, restored):
+            with self.assertRaisesRegex(ValueError, "row.scale"):
+                gate.attach(wrapper)
+            with self.assertRaisesRegex(ValueError, "row.scale"):
+                gate.attach(model)
+        wrapper.clear_row_scales()
+        cast(Any, model.get_submodule(name)).merge()
+        for gate in (controller, restored):
+            with self.assertRaisesRegex(ValueError, "merged"):
+                gate.attach(model)
+        self.assertEqual(_count_all_hooks(model), 0)
+
+    def test_reject_invalid_saved_deltas_and_condition_layers(self) -> None:
+        model = self._make_fitted_peft()
+        controller = ConditionalGateController({1: self.c1})
+        controller.attach(model).detach()
+        controller.save(self.root)
+        path = self.root / "gate_tensors.safetensors"
+        original = load_file(path)
+        key = "delta.0.lora_a"
+        a = original[key]
+        for corrupt in (
+            a[0],
+            a[:0],
+            a[:1],
+            a[:, :-1].contiguous(),
+            torch.full_like(a, float("nan")),
+        ):
+            with self.subTest(shape=corrupt.shape), self.assertRaises(ValueError):
+                save_file({**original, key: corrupt}, path)
+                ConditionalGateController.load(self.root).attach(model)
+            self.assertEqual(_count_all_hooks(model), 0)
+        save_file(original, path)
+        config = self.root / "gate_config.json"
+        data = json.loads(config.read_text())
+        for changes in (
+            {"layer_index": 2},
+            {"scaling": float("inf")},
+            {"module_name": "model.layers.0.self_attn.o_proj"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                entry = {**data["deltas"][0], **changes}
+                config.write_text(json.dumps({**data, "deltas": [entry]}))
+                ConditionalGateController.load(self.root).attach(model)
+            self.assertEqual(_count_all_hooks(model), 0)
+        config.write_text(json.dumps({**data, "layers": {}}))
+        with self.assertRaisesRegex(ValueError, "condition"):
+            ConditionalGateController.load(self.root)
+        config.write_text(json.dumps({**data, "deltas": []}))
+        with self.assertRaises(ValueError):
+            ConditionalGateController.load(self.root)
+
     def test_save_and_load_standalone_on_plain_base_model(self) -> None:
         peft_model = self._make_fitted_peft()
         with torch.no_grad():
@@ -426,6 +733,7 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             {"layer_start_fraction": 0.8, "layer_end_fraction": 0.2},
             {"temperature": 0.0},
             {"deadzone_margin": -0.1},
+            {"threshold_min": 0.04, "deadzone_margin": 0.05},
             {"rank": 0},
             {"token_mode": "invalid"},
             {"inner_method": "unknown"},

@@ -7,9 +7,14 @@ import hashlib
 import struct
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import patch
 
+import bitsandbytes as bnb
+import bitsandbytes.functional as BNB_F
 import torch
 import torch.linalg as LA
 from peft import LoraConfig, get_peft_model
@@ -19,6 +24,7 @@ from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedModel
 
 import heathen
 from heathen.config import InitOnlySettings
+from heathen.export import gguf_lora
 from heathen.export.gguf_lora import (
     GGUF_ALIGNMENT,
     GGUF_MAGIC,
@@ -60,7 +66,10 @@ class GGUFLoRANamingTests(unittest.TestCase):
             "gemma2": "gemma2",
             "gemma3_text": "gemma3",
             "gemma4": "gemma4",
-            "mistral": "mistral",
+            "mistral": "llama",
+            "qwen3_5_text": "qwen35",
+            "qwen3_5_moe_text": "qwen35moe",
+            "deepseek_v4": "deepseek4",
             "deepseek_v2": "deepseek2",
             "deepseek-v3": "deepseek2",
             "phi3": "phi3",
@@ -89,8 +98,8 @@ class GGUFLoRANamingTests(unittest.TestCase):
             "model.layers.1.mlp.gate_proj": "blk.1.ffn_gate.weight",
             "model.layers.1.mlp.up_proj": "blk.1.ffn_up.weight",
             "model.language_model.layers.6.mlp.shared_experts.down_proj": "blk.6.ffn_down_shexp.weight",
-            "model.layers.2.mlp.experts.3.down_proj": "blk.2.ffn_down.3.weight",
-            "model.layers.2.block_sparse_moe.experts.1.w2": "blk.2.ffn_down.1.weight",
+            "model.layers.2.mlp.experts.3.down_proj": "blk.2.ffn_down_exps.weight",
+            "model.layers.2.block_sparse_moe.experts.1.w2": "blk.2.ffn_down_exps.weight",
         }
         for hf_name, expected in cases.items():
             with self.subTest(hf_name=hf_name):
@@ -117,6 +126,167 @@ class GGUFLoRAExportTests(unittest.TestCase):
         rng = torch.random.get_rng_state()
         self.addCleanup(torch.random.set_rng_state, rng)
         torch.manual_seed(42)
+
+    def test_architecture_specific_names_and_vision_rejection(self) -> None:
+        factors = (torch.ones(1, 2), torch.ones(2, 1))
+        for arch, subpath, gguf in (
+            ("deepseek_v4", "self_attn.o_b_proj", "attn_output_b"),
+            ("phi3", "mlp.gate_up_proj", "ffn_up"),
+        ):
+            name = f"model.layers.1.{subpath}"
+            manifest = write_gguf_lora({name: factors}, self.path, architecture=arch)
+            self.assertEqual(manifest.mapped_modules[name], f"blk.1.{gguf}.weight")
+        text = "model.layers.0.self_attn.o_proj"
+        for prefix in ("visual", "vision_tower", "vision_model"):
+            vision = f"base_model.model.model.{prefix}.layers.0.self_attn.o_proj"
+            self.assertIsNone(hf_module_to_gguf_tensor_name(vision))
+            with self.assertRaisesRegex(ValueError, prefix):
+                write_gguf_lora({vision: factors}, self.path, architecture="llama")
+            manifest = write_gguf_lora(
+                {vision: factors, text: factors},
+                self.path,
+                architecture="llama",
+                skip_unmapped=True,
+            )
+            self.assertEqual(manifest.skipped_modules, [vision])
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            write_gguf_lora({text: factors}, self.path, architecture="novel")
+        manifest = write_gguf_lora(
+            {text: factors},
+            self.path,
+            architecture="novel",
+            allow_unknown_architecture=True,
+        )
+        self.assertEqual(manifest.architecture, "novel")
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            read_gguf_lora(self.path)
+        meta, _ = read_gguf_lora(self.path, allow_unknown_architecture=True)
+        self.assertEqual(meta["general.architecture"], "novel")
+
+    def test_rope_qk_per_head_layout_and_required_counts(self) -> None:
+        A = torch.randn(2, 5)
+        B = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+        q, k = ("model.layers.0.self_attn." + leaf for leaf in ("q_proj", "k_proj"))
+        for arch in (
+            "llama",
+            "mistral",
+            "mixtral",
+            "smollm3",
+            "olmo",
+            "deepseek_v1",
+            "granite",
+            "qwen2",
+            "qwen3",
+            "gemma",
+            "gemma3_text",
+        ):
+            with self.subTest(arch=arch):
+                permuted = not arch.startswith(("qwen", "gemma"))
+                counts = {"n_head": 2, "n_kv_head": 1} if permuted else {}
+                write_gguf_lora(
+                    {q: (A, B), k: (A, B)},
+                    self.path,
+                    architecture=arch,
+                    dtype="f32",
+                    **counts,
+                )
+                _, tensors = read_gguf_lora(self.path)
+                for leaf, indices in (
+                    ("q", [0, 2, 1, 3, 4, 6, 5, 7]),
+                    ("k", [0, 4, 1, 5, 2, 6, 3, 7]),
+                ):
+                    key = f"blk.0.attn_{leaf}.weight"
+                    self.assertTrue(torch.equal(tensors[key + ".lora_a"], A))
+                    self.assertTrue(
+                        torch.equal(
+                            tensors[key + ".lora_b"], B[indices] if permuted else B
+                        )
+                    )
+        for name in (q, k):
+            with self.assertRaisesRegex(ValueError, "head"):
+                write_gguf_lora({name: (A, B)}, self.path, architecture="llama")
+        with self.assertRaisesRegex(ValueError, "head"):
+            write_gguf_lora({q: (A, B)}, self.path, architecture="llama", n_head=3)
+
+    def test_peft_qk_head_inference_and_embedding_descriptors(self) -> None:
+        model = get_peft_model(
+            _make_tiny_llama(),
+            LoraConfig(
+                r=3, lora_alpha=6, target_modules=["embed_tokens", "q_proj", "k_proj"]
+            ),
+        )
+        with torch.no_grad():
+            for module in model.modules():
+                if isinstance(module, PeftLoraLinear):
+                    cast(Tensor, module.lora_B["default"].weight).normal_()
+            emb = cast(Any, model.get_submodule("base_model.model.model.embed_tokens"))
+            emb.lora_embedding_A["default"].normal_()
+        export_peft_to_gguf_lora(model, self.path, dtype="f32")
+        meta, tensors = read_gguf_lora(self.path)
+        raw = self.path.read_bytes()
+        for suffix, ne in (("a", (3, 32)), ("b", (16, 3))):
+            tag = f"token_embd.weight.lora_{suffix}".encode()
+            self.assertEqual(
+                struct.unpack_from("<IQQ", raw, raw.index(tag) + len(tag)), (2, *ne)
+            )
+        a = tensors["token_embd.weight.lora_a"]
+        b = tensors["token_embd.weight.lora_b"]
+        self.assertTrue(torch.equal(a, emb.lora_embedding_A["default"].T))
+        self.assertTrue(torch.equal(b, emb.lora_embedding_B["default"].T))
+        torch.testing.assert_close(
+            (meta["adapter.lora.alpha"] / 3) * (a @ b), emb.get_delta_weight("default")
+        )
+        q = cast(
+            Any, model.get_submodule("base_model.model.model.layers.0.self_attn.q_proj")
+        )
+        expected = (
+            q.lora_B["default"]
+            .weight.reshape(2, 2, 4, 3)
+            .transpose(1, 2)
+            .reshape(16, 3)
+        )
+        self.assertTrue(torch.equal(tensors["blk.0.attn_q.weight.lora_b"], expected))
+
+    def test_sparse_expert_stacks_and_unknown_count(self) -> None:
+        layers = {
+            f"model.layers.2.mlp.experts.{expert}.{proj}_proj": (
+                torch.randn(2, 5),
+                torch.randn(7, 2),
+                float(expert),
+            )
+            for proj in ("down", "gate", "up")
+            for expert in (1, 3)
+        }
+        with self.assertRaisesRegex(ValueError, "expert_count"):
+            write_gguf_lora(layers, self.path, architecture="mixtral")
+        with self.assertRaisesRegex(ValueError, "expert"):
+            write_gguf_lora(layers, self.path, architecture="mixtral", expert_count=3)
+        manifest = write_gguf_lora(
+            layers, self.path, architecture="mixtral", expert_count=4, dtype="f32"
+        )
+        self.assertEqual(manifest.tensor_count, 6)
+        _, tensors = read_gguf_lora(self.path)
+        for proj in ("down", "gate", "up"):
+            key = f"blk.2.ffn_{proj}_exps.weight"
+            a, b = tensors[key + ".lora_a"], tensors[key + ".lora_b"]
+            self.assertEqual(tuple(a.shape), (4, 2, 5))
+            self.assertEqual(tuple(b.shape), (4, 7, 2))
+            self.assertFalse(a[[0, 2]].any() or b[[0, 2]].any())
+            for expert in (1, 3):
+                orig_a, orig_b, scale = layers[
+                    f"model.layers.2.mlp.experts.{expert}.{proj}_proj"
+                ]
+                torch.testing.assert_close(
+                    (manifest.alpha / 2) * (b[expert] @ a[expert]),
+                    scale * (orig_b @ orig_a),
+                )
+        raw = self.path.read_bytes()
+        tag = b"blk.2.ffn_down_exps.weight.lora_b"
+        pos = raw.index(tag) + len(tag)
+        self.assertEqual(struct.unpack_from("<IQQQ", raw, pos), (3, 2, 7, 4))
+        self.path.write_bytes(raw[: pos + 20] + struct.pack("<Q", 3) + raw[pos + 28 :])
+        with self.assertRaises(ValueError):
+            read_gguf_lora(self.path)
 
     def test_binary_layout_and_round_trip_f32_and_f16(self) -> None:
         # Use non-alignment-multiple dimensions (r=3, d_in=7, d_out=5) to verify 32-byte padding.
@@ -149,7 +319,7 @@ class GGUFLoRAExportTests(unittest.TestCase):
                 version, n_tensors, n_kv = struct.unpack_from("<IQQ", raw, 4)
                 self.assertEqual(version, GGUF_VERSION)
                 self.assertEqual(n_tensors, 4)
-                self.assertEqual(n_kv, 8)
+                self.assertEqual(n_kv, 9)
                 self.assertEqual(manifest.path, out_path)
                 self.assertEqual(manifest.architecture, "qwen3")
                 self.assertEqual(manifest.alpha, 6.0)
@@ -205,8 +375,16 @@ class GGUFLoRAExportTests(unittest.TestCase):
                 self.assertEqual(a0_read.dtype, expected_torch_dtype)
                 self.assertEqual(tuple(a0_read.shape), (3, 7))
                 self.assertEqual(tuple(b0_read.shape), (5, 3))
-                self.assertTrue(torch.equal(a0_read, A0.to(expected_torch_dtype)))
-                self.assertTrue(torch.equal(b0_read, B0.to(expected_torch_dtype)))
+                if dtype_name == "f32":
+                    self.assertTrue(torch.equal(a0_read, A0))
+                    self.assertTrue(torch.equal(b0_read, B0))
+                else:
+                    torch.testing.assert_close(
+                        a0_read.float().norm(dim=1),
+                        b0_read.float().norm(dim=0),
+                        rtol=1e-3,
+                        atol=1e-5,
+                    )
 
                 # Verify llama.cpp runtime delta (alpha / r) * B @ A @ x matches exact scaling * B @ A @ x.
                 x = torch.randn(4, 7)
@@ -432,6 +610,150 @@ class GGUFLoRAExportTests(unittest.TestCase):
             actual_logits = reconstructed_model(input_ids=input_ids).logits
         torch.testing.assert_close(actual_logits, expected_logits, rtol=1e-5, atol=1e-5)
 
+    def test_streamed_refit_releases_dense_tensors_before_next_layer(self) -> None:
+        model = get_peft_model(
+            _make_tiny_llama(),
+            LoraConfig(r=2, lora_alpha=4, target_modules=["down_proj", "o_proj"]),
+        )
+        scales = {
+            name: torch.linspace(0.9, 1.1, 16)
+            for name, mod in model.named_modules()
+            if isinstance(mod, PeftLoraLinear)
+        }
+        refs: list[weakref.ReferenceType[Tensor]] = []
+        extract = gguf_lora._extract_base_weight_cpu
+        svd = gguf_lora._truncated_svd
+
+        def track_base(weight: Any) -> Tensor:
+            self.assertTrue(all(ref() is None for ref in refs))
+            base = extract(weight)
+            refs.append(weakref.ref(base))
+            return base
+
+        def track_delta(matrix: Tensor, rank: int, seed: int) -> tuple[Tensor, Tensor]:
+            refs.append(weakref.ref(matrix))
+            return svd(matrix, rank, seed)
+
+        with (
+            patch.object(gguf_lora, "_extract_base_weight_cpu", track_base),
+            patch.object(gguf_lora, "_truncated_svd", track_delta),
+        ):
+            manifest = export_peft_to_gguf_lora(
+                model, self.path, row_scales=scales, refit_rank=5, dtype="f16"
+            )
+        self.assertEqual(len(refs), 8)
+        self.assertTrue(all(ref() is None for ref in refs))
+        self.assertEqual(manifest.rank, 5)
+        self.assertEqual(set(manifest.serialization_errors), set(scales))
+        self.assertTrue(
+            all(0 < error < 0.002 for error in manifest.serialization_errors.values())
+        )
+        self.assertGreater(manifest.max_refit_rel_error, 0.01)
+        with self.assertRaisesRegex(ValueError, "refit_rank"):
+            export_peft_to_gguf_lora(model, self.path, row_scales=scales, refit_rank=0)
+
+    def test_bnb_int8params_and_unpacked_nf4_refit(self) -> None:
+        weight = torch.randn(64, 64)
+        int8 = bnb.nn.Int8Params(weight, requires_grad=False)
+        with self.assertRaisesRegex(ValueError, "8-bit"):
+            gguf_lora._extract_base_weight_cpu(int8)
+        nf4 = (
+            bnb.nn.Linear4bit(
+                64, 64, bias=False, quant_type="nf4", compress_statistics=False
+            )
+            .to("cpu")
+            .weight
+        )
+        state = cast(Any, nf4).quant_state
+        data = nf4.data.clone()
+        expected = BNB_F.dequantize_4bit(nf4.data, state)
+        result = gguf_lora._extract_base_weight_cpu(nf4)
+        torch.testing.assert_close(result, expected.double())
+        self.assertTrue(torch.equal(nf4.data, data))
+        self.assertIs(cast(Any, nf4).quant_state, state)
+
+    def test_bnb_unsafe_formats_and_dora_are_rejected(self) -> None:
+        name = "base_model.model.model.layers.0.self_attn.o_proj"
+        scales = {name: torch.full((16,), 1.1)}
+        for attr, state, reason in (
+            ("SCB", torch.ones(16), "8-bit"),
+            ("quant_state", SimpleNamespace(packing_format_for_cpu=True), "CPU-packed"),
+        ):
+            model = get_peft_model(
+                _make_tiny_llama(), LoraConfig(r=2, target_modules=["o_proj"])
+            )
+            weight = cast(Any, model.get_submodule(name)).base_layer.weight
+            setattr(weight, attr, state)
+            with self.assertRaisesRegex(ValueError, reason):
+                export_peft_to_gguf_lora(model, self.path, row_scales=scales)
+            self.assertIs(getattr(weight, attr), state)
+            if attr == "quant_state":
+                self.assertTrue(weight.quant_state.packing_format_for_cpu)
+            self.assertFalse(self.path.exists())
+        dora = get_peft_model(
+            _make_tiny_llama(),
+            LoraConfig(r=2, target_modules=["o_proj"], use_dora=True),
+        )
+        with self.assertRaisesRegex(ValueError, "DoRA"):
+            export_peft_to_gguf_lora(dora, self.path)
+        self.assertFalse(self.path.exists())
+
+    def test_fp16_balancing_preserves_tiny_factor_and_reports_error(self) -> None:
+        name = "model.layers.0.self_attn.o_proj"
+        a = torch.full((1, 5), 1e-8)
+        b = torch.full((7, 1), 1e4)
+        manifest = write_gguf_lora(
+            {name: (a, b)}, self.path, architecture="llama", dtype="f16"
+        )
+        _, tensors = read_gguf_lora(self.path)
+        delta = (
+            tensors["blk.0.attn_output.weight.lora_b"].double()
+            @ tensors["blk.0.attn_output.weight.lora_a"].double()
+        )
+        expected = b.double() @ a.double()
+        torch.testing.assert_close(delta, expected, rtol=0.001, atol=0)
+        error = float((delta - expected).norm() / expected.norm())
+        self.assertAlmostEqual(manifest.serialization_errors[name], error, places=9)
+        self.assertGreater(error, 0)
+
+    def test_reserved_uint32_alignment_strict_offsets_and_no_hidden_gaps(self) -> None:
+        layers = {
+            "model.layers.0.self_attn.o_proj": (torch.ones(1, 4), torch.ones(4, 1))
+        }
+        with self.assertRaisesRegex(ValueError, "general.alignment"):
+            write_gguf_lora(
+                layers,
+                self.path,
+                architecture="llama",
+                metadata={"general.alignment": 32},
+            )
+        write_gguf_lora(layers, self.path, architecture="llama")
+        raw = self.path.read_bytes()
+        key = b"general.alignment"
+        info = raw.index(key) + len(key)
+        self.assertEqual(struct.unpack_from("<II", raw, info), (4, 32))
+        a, b = (
+            raw.index(tag) + len(tag) + 24
+            for tag in (
+                b"blk.0.attn_output.weight.lora_a",
+                b"blk.0.attn_output.weight.lora_b",
+            )
+        )
+        for changes, extra in (
+            ({info: 5}, 0),
+            ({info + 4: 16}, 0),
+            ({a: 32, b: 0}, 0),
+            ({a: 32, b: 64}, 32),
+            ({b: 64}, 32),
+            ({}, 32),
+        ):
+            data = bytearray(raw) + bytes(extra)
+            for offset, value in changes.items():
+                struct.pack_into("<I", data, offset, value)
+            self.path.write_bytes(data)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                read_gguf_lora(self.path)
+
     def test_reader_rejects_corrupt_files_and_writer_rejects_overflow(self) -> None:
         A = torch.randn(2, 6)
         B = torch.randn(5, 2)
@@ -489,7 +811,7 @@ class GGUFLoRAExportTests(unittest.TestCase):
         # FP16 overflow must raise on write.
         with self.assertRaisesRegex(ValueError, "overflowed|non-finite"):
             write_gguf_lora(
-                [LoRALayerSpec("model.layers.0.self_attn.o_proj", A * 1e5, B)],
+                [LoRALayerSpec("model.layers.0.self_attn.o_proj", A * 1e6, B * 1e6)],
                 self.path,
                 architecture="llama",
                 dtype="f16",
