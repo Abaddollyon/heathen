@@ -14,6 +14,7 @@ from torch.utils.hooks import RemovableHandle
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoModelForMultimodalLM,
     AutoProcessor,
     AutoTokenizer,
     BatchEncoding,
@@ -28,7 +29,14 @@ from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
 
-from .arch import discover_architecture
+from .arch import (
+    discover_architecture,
+    get_decoder_layers,
+    get_layer_linear_modules,
+    lora_config_for_paths,
+    supports_module_lora,
+)
+from .attention import is_attention_backend_error, resolve_attn_candidates
 from .batching import plan_batches, run_with_oom_retry, scatter_results
 from .config import QuantizationMethod, Settings
 from .contracts import ArchReport, CompletionRecord, EditPlan, TargetEdit
@@ -40,18 +48,29 @@ def get_model_class(
     model: str,
     revision: str | None = None,
     trust_remote_code: bool | None = None,
-) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM]:
+) -> type[
+    AutoModelForImageTextToText
+    | AutoModelForMultimodalLM
+    | AutoModelForCausalLM
+    | PreTrainedModel
+]:
     kwargs: dict[str, Any] = {}
     if revision is not None:
         kwargs["revision"] = revision
     if trust_remote_code is not None:
         kwargs["trust_remote_code"] = trust_remote_code
-    configs = PretrainedConfig.get_config_dict(model, **kwargs)
+    config, _ = PretrainedConfig.get_config_dict(model, **kwargs)
 
-    if any(("vision_config" in config) for config in configs):
+    if config.get("audio_config") is not None:
+        return AutoModelForMultimodalLM
+    if config.get("vision_config") is not None:
         return AutoModelForImageTextToText
-    else:
-        return AutoModelForCausalLM
+    if config.get("model_type") == "mistral4":
+        # Transformers 5.18 omits this text decoder from AutoModelForCausalLM.
+        from transformers import Mistral4ForCausalLM
+
+        return Mistral4ForCausalLM
+    return AutoModelForCausalLM
 
 
 def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
@@ -148,6 +167,7 @@ class Model:
     processor: ProcessorMixin | None
     peft_config: LoraConfig
     dtype: torch.dtype
+    attn_implementation: str | None
     # Whether the model's chat template accepts a system role (see __init__).
     supports_system_role: bool
 
@@ -158,7 +178,7 @@ class Model:
         self._original_row_norms: dict[str, Tensor] = {}
         self._row_scale_handles: dict[str, RemovableHandle] = {}
 
-        self.revision_kwargs = {}
+        self.revision_kwargs: dict[str, Any] = {}
         if settings.model_commit is not None:
             self.revision_kwargs["revision"] = settings.model_commit
 
@@ -177,9 +197,9 @@ class Model:
 
         # Multimodal models have a processor we'll want to save.
         self.processor = None
-        if (
-            get_model_class(settings.model, revision=settings.model_commit)
-            == AutoModelForImageTextToText
+        if get_model_class(settings.model, revision=settings.model_commit) in (
+            AutoModelForImageTextToText,
+            AutoModelForMultimodalLM,
         ):
             self.processor = AutoProcessor.from_pretrained(
                 settings.model,
@@ -208,62 +228,25 @@ class Model:
         )
 
         self.trusted_models = set()
+        # A CUDA host may still be loading the entire model on another device.
+        devices = (
+            settings.device_map.values()
+            if isinstance(settings.device_map, dict)
+            else [settings.device_map]
+        )
+        non_cuda = all(
+            str(device).partition(":")[0] in {"cpu", "mps", "xpu", "disk"}
+            for device in devices
+        )
+        candidates = resolve_attn_candidates(
+            settings.attn_implementation, sm_capability=(0, 0) if non_cuda else None
+        )
 
         for dtype in settings.dtypes:
             print(f"* Trying dtype [bold]{dtype}[/]...")
 
             try:
-                quantization_config = self._get_quantization_config(dtype)
-
-                extra_kwargs: dict[str, Any] = {}
-                # Only include quantization_config if it's not None
-                # (some models like gpt-oss have issues with explicit None).
-                if quantization_config is not None:
-                    extra_kwargs["quantization_config"] = quantization_config
-                if settings.attn_implementation is not None:
-                    extra_kwargs["attn_implementation"] = settings.attn_implementation
-
-                self.model = get_model_class(
-                    settings.model,
-                    revision=settings.model_commit,
-                    trust_remote_code=True
-                    if settings.model in self.trusted_models
-                    else None,
-                ).from_pretrained(
-                    settings.model,
-                    dtype=dtype,
-                    device_map=settings.device_map,
-                    max_memory=self.max_memory,
-                    trust_remote_code=True
-                    if settings.model in self.trusted_models
-                    else None,
-                    **self.revision_kwargs,
-                    **extra_kwargs,
-                )
-
-                self.dtype = self.model.dtype
-
-                # If we reach this point and the model requires trust_remote_code,
-                # the user must have agreed when prompted to execute remote code,
-                # because from_pretrained raises an exception otherwise.
-                self.trusted_models.add(settings.model)
-
-                # A test run can reveal dtype-related problems such as the infamous
-                # "RuntimeError: probability tensor contains either `inf`, `nan` or element < 0"
-                # (https://github.com/meta-llama/llama/issues/380).
-                self.generate(
-                    [
-                        Prompt(
-                            system=settings.system_prompt,
-                            user="What is 1+1?",
-                        )
-                    ],
-                    max_new_tokens=1,
-                    # The KV cache is deliberately left enabled here so we can
-                    # catch dtype errors related to the cache, which we will need
-                    # for generating responses.
-                    # use_cache=False,
-                )
+                self._load_model(dtype, candidates, probe=True)
             except Exception as error:
                 self.model = None
                 empty_cache()
@@ -308,30 +291,84 @@ class Model:
                 f"are fused/untargeted (e.g. {preview}{suffix}).[/]"
             )
 
+    def _load_model(
+        self, dtype: str | torch.dtype, candidates: list[str | None], *, probe: bool
+    ) -> None:
+        """Retry attention incompatibilities within the current dtype only."""
+        settings = self.settings
+        quantization = self._get_quantization_config(str(dtype).removeprefix("torch."))
+        extra_kwargs: dict[str, Any] = {}
+        # Some models (e.g. gpt-oss) reject an explicit None.
+        if quantization is not None:
+            extra_kwargs["quantization_config"] = quantization
+
+        for index, backend in enumerate(candidates):
+            if backend is not None:
+                extra_kwargs["attn_implementation"] = backend
+            trust_code = True if settings.model in self.trusted_models else None
+            model_class = get_model_class(
+                settings.model,
+                revision=self.revision_kwargs.get("revision"),
+                trust_remote_code=trust_code,
+            )
+            try:
+                self.model = model_class.from_pretrained(
+                    settings.model,
+                    dtype=dtype,
+                    device_map=settings.device_map,
+                    max_memory=self.max_memory,
+                    trust_remote_code=trust_code,
+                    **self.revision_kwargs,
+                    **extra_kwargs,
+                )
+                if probe:
+                    self.dtype = self.model.dtype
+                    # A successful load means any remote-code prompt was accepted.
+                    self.trusted_models.add(settings.model)
+                    # Exercise dtype, attention kernels and the KV cache together.
+                    self.generate(
+                        [Prompt(system=settings.system_prompt, user="What is 1+1?")],
+                        max_new_tokens=1,
+                    )
+            except Exception as error:
+                if (
+                    backend is None
+                    or index + 1 == len(candidates)
+                    or not is_attention_backend_error(error, backend)
+                ):
+                    raise
+                print(
+                    f"[yellow]* Warning: attention backend {backend} failed "
+                    f"({type(error).__name__}). Falling back to {candidates[index + 1]}.[/]"
+                )
+                self.model = None
+            else:
+                # Transformers can substitute a Hub kernel for a Flash request.
+                active = getattr(self.model.config, "_attn_implementation", None)
+                self.attn_implementation = (
+                    active if isinstance(active, str) else backend
+                )
+                return
+
+            # Release the failed load after leaving the exception's traceback.
+            empty_cache()
+
     def discover_architecture(self) -> ArchReport:
         """Inspect linear and fused 3-D MoE residual writers across the loaded model."""
         return discover_architecture(self.model)
 
     def get_untargeted_residual_writers(self) -> list[str]:
-        """Identify fused/parameter residual writers (e.g. 3D MoE experts) not wrapped by get_layer_modules."""
-        targeted_ids: set[int] = set()
-        for layer_index in range(len(self.get_layers())):
-            for modules in self.get_layer_modules(layer_index).values():
-                for module in modules:
-                    targeted_ids.add(id(module))
-
-        untargeted: list[str] = []
-        residual_leaf_names = ("down_proj", "o_proj", "out_proj", "w2", "output_linear")
-        for mod_name, module in self.model.named_modules():
-            if id(module) in targeted_ids:
-                continue
-            for param_name, param in module.named_parameters(recurse=False):
-                full_name = f"{mod_name}.{param_name}" if mod_name else param_name
-                if param.ndim >= 3 and any(
-                    token in full_name for token in residual_leaf_names
-                ):
-                    untargeted.append(full_name)
-        return sorted(untargeted)
+        """Report fused, unsupported and unselected writers by checkpoint name."""
+        report = self.discover_architecture()
+        selected = self._lora_module_paths()
+        excluded = [
+            f"{target.module_path}.{target.param_name}"
+            for target in report.targets
+            if target.kind == "fused_expert_param"
+            or target.module_path not in selected
+            or not supports_module_lora(report.model_type, target.module_path)
+        ]
+        return sorted(report.untargeted_candidates + excluded)
 
     def set_row_scale(
         self,
@@ -481,20 +518,17 @@ class Model:
             targets=targets,
         )
 
-    def apply_lora(self, lora_rank: int):
-        # Guard against calling this method at the wrong time.
-        assert isinstance(self.model, PreTrainedModel)
-
-        # Always use LoRA adapters for modification (faster reload, no weight modification).
-        # Collect actual leaf module names from the model for LoRA targeting.
-        # This is more robust than splitting component keys (e.g. "attn.o_proj" -> "o_proj")
-        # because hybrid models like Qwen3.5 MoE have modules with different names
-        # across layers (e.g. "o_proj" on attention layers, "out_proj" on linear attention layers).
+    def _lora_module_paths(self) -> set[str]:
+        # A single component can have different names across hybrid layers.
+        base = (
+            self.model.get_base_model()
+            if isinstance(self.model, PeftModel)
+            else self.model
+        )
         target_modules_set: set[str] = set()
 
         module_id_to_full_name = {
-            id(module): module_name
-            for module_name, module in self.model.named_modules()
+            id(module): module_name for module_name, module in base.named_modules()
         }
 
         for layer_index in range(len(self.get_layers())):
@@ -503,18 +537,14 @@ class Model:
                     full_name = module_id_to_full_name.get(id(module))
                     if full_name is not None:
                         target_modules_set.add(full_name)
+        return target_modules_set
 
-        target_modules = sorted(target_modules_set)
+    def apply_lora(self, lora_rank: int):
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PreTrainedModel)
 
-        self.peft_config = LoraConfig(
-            r=lora_rank,
-            target_modules=target_modules,
-            lora_alpha=lora_rank,  # Apply adapter at full strength.
-            lora_dropout=0,
-            bias="none",
-            # Even if we're using AutoModelForImageTextToText, this is still correct,
-            # as VL models are typically just causal LMs with an added image encoder.
-            task_type="CAUSAL_LM",
+        self.peft_config = lora_config_for_paths(
+            self.model.config.model_type, self._lora_module_paths(), lora_rank=lora_rank
         )
 
         # self.peft_config is a LoraConfig object rather than a dictionary,
@@ -578,13 +608,20 @@ class Model:
                     )
                 weight = cast(Tensor, mod.weight)
                 w_f32 = weight.detach().to(dtype=torch.float32)
-                if rebased_target_norms is not None and base_name in rebased_target_norms:
+                if (
+                    rebased_target_norms is not None
+                    and base_name in rebased_target_norms
+                ):
                     target_norms = rebased_target_norms[base_name].to(
                         device=w_f32.device, dtype=torch.float32
                     )
                     merged_norms = torch.linalg.vector_norm(w_f32, dim=1)
                     is_zero = target_norms == 0
-                    safe_denom = torch.where(is_zero, torch.ones_like(merged_norms), merged_norms.clamp_min(1e-12))
+                    safe_denom = torch.where(
+                        is_zero,
+                        torch.ones_like(merged_norms),
+                        merged_norms.clamp_min(1e-12),
+                    )
                     rebased_scale = torch.where(
                         is_zero,
                         torch.zeros_like(merged_norms),
@@ -711,34 +748,13 @@ class Model:
         self.model = None
         empty_cache()
 
-        quantization_config = self._get_quantization_config(
-            str(self.dtype).split(".")[-1]
+        # Preserve upstream defaults on every load when no backend was requested.
+        backend = (
+            self.attn_implementation
+            if self.settings.attn_implementation is not None
+            else None
         )
-
-        # Build kwargs, only include quantization_config if it's not None.
-        extra_kwargs: dict[str, Any] = {}
-        if quantization_config is not None:
-            extra_kwargs["quantization_config"] = quantization_config
-        if self.settings.attn_implementation is not None:
-            extra_kwargs["attn_implementation"] = self.settings.attn_implementation
-
-        self.model = get_model_class(
-            self.settings.model,
-            revision=self.revision_kwargs.get("revision"),
-            trust_remote_code=True
-            if self.settings.model in self.trusted_models
-            else None,
-        ).from_pretrained(
-            self.settings.model,
-            dtype=self.dtype,
-            device_map=self.settings.device_map,
-            max_memory=self.max_memory,
-            trust_remote_code=True
-            if self.settings.model in self.trusted_models
-            else None,
-            **self.revision_kwargs,
-            **extra_kwargs,
-        )
+        self._load_model(self.dtype, resolve_attn_candidates(backend), probe=False)
 
         check_model_resident(self.model)
 
@@ -755,10 +771,17 @@ class Model:
 
         # Most multimodal models.
         with suppress(Exception):
-            return model.model.language_model.layers  # ty: ignore[unresolved-attribute, invalid-return-type]
+            layers = model.model.language_model.layers  # ty: ignore[unresolved-attribute]
+            if isinstance(layers, ModuleList) and len(layers):
+                return layers
 
         # Text-only models.
-        return model.model.layers  # ty: ignore[unresolved-attribute, invalid-return-type]
+        with suppress(AttributeError):
+            layers = model.model.layers  # ty: ignore[unresolved-attribute]
+            if isinstance(layers, ModuleList) and len(layers):
+                return layers
+
+        return get_decoder_layers(self.model)
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
         layer = self.get_layers()[layer_index]
@@ -836,11 +859,7 @@ class Model:
             for expert in layer.moe.experts:  # ty:ignore[not-iterable, unresolved-attribute]
                 try_add("mlp.down_proj", expert.output_linear)  # ty: ignore[unresolved-attribute]
 
-        # We need at least one module across all components.
-        total_modules = sum(len(mods) for mods in modules.values())
-        assert total_modules > 0, "No modifiable modules found in layer"
-
-        return modules
+        return modules or get_layer_linear_modules(self.model, layer_index)
 
     def get_modifiable_components(self) -> list[str]:
         components: set[str] = set()
@@ -973,12 +992,9 @@ class Model:
             gen_ids = cast(Tensor, outputs)[:, prompt_width:].cpu().tolist()
             for local_idx, seq in enumerate(gen_ids):
                 prompt_idx = offset + local_idx
-                prompt_tokens = (
-                    input_ids_tensor[local_idx][
-                        attention_mask_tensor[local_idx].bool()
-                    ]
-                    .tolist()
-                )
+                prompt_tokens = input_ids_tensor[local_idx][
+                    attention_mask_tensor[local_idx].bool()
+                ].tolist()
                 trimmed: list[int] = []
                 stop_reason: str = "max_new_tokens"
                 for tok in seq:

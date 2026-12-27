@@ -14,6 +14,7 @@ from peft import LoraConfig, PeftModel
 from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import Tensor, nn
 from transformers import PreTrainedModel
+from transformers.conversion_mapping import _MODEL_TO_CONVERSION_PATTERN
 
 from .contracts import ArchReport, ResidualTarget
 
@@ -21,7 +22,10 @@ _ATTN = "attn.o_proj"
 _MLP = "mlp.down_proj"
 _ATTENTION_PATHS = {
     "self_attn.o_proj",
+    "self_attn.dense",
+    "attn.o_proj",
     "linear_attn.out_proj",
+    "linear_attn.o_proj",
     "self_attn.o_b_proj",
     "conv.out_proj",
     "self_attn.out_proj",
@@ -35,16 +39,14 @@ _MLP_PATHS = {
     "mlp.down_proj",
     "mlp.shared_experts.down_proj",
     "mlp.shared_expert.down_proj",
-    "mlp.experts.*.down_proj",
-    "block_sparse_moe.experts.*.w2",
     "feed_forward.w2",
     "feed_forward.down_proj",
-    "feed_forward.experts.*.w2",
+    "feed_forward.shared_expert.down_proj",
+    "feed_forward.shared_experts.down_proj",
     "mixer.down_proj",
     "mixer.shared_experts.down_proj",
     "mixer.fc2_latent_proj",
     "shared_mlp.output_linear",
-    "moe.experts.*.output_linear",
     "mlp.dense_4h_to_h",
 }
 _EXPERT_OUTPUTS = {"down_proj", "w2", "output_linear"}
@@ -55,7 +57,8 @@ _OUTPUT_NAME = re.compile(
 # Width alone also matches the *input* axis of fused gate/up projections.
 _NON_WRITER = re.compile(
     r"(?:^|[._])(?:w?(?:q|k|v|kv|qkv)|query|key|value|gate|gating|up|router|routing|"
-    r"w1|w3|fc1|c_fc|c_attn|in_proj|proj_in|input_linear|dense_h_to_4h|embed|\w*norm)(?:[._]|$)"
+    r"w1|w3|fc1|c_fc|c_attn|in_proj|proj_in|input_linear|dense_h_to_4h|embed|\w*norm|"
+    r"o_a_proj|g_proj|g_b_proj|indexer)(?:[._]|$)"
 )
 
 
@@ -93,6 +96,29 @@ def _decoder_layers(model: nn.Module) -> tuple[str, nn.ModuleList]:
     return max(candidates, key=lambda item: len(item[1]))
 
 
+def get_decoder_layers(model: PreTrainedModel | PeftModel) -> nn.ModuleList:
+    """Use the same decoder selection as discovery without scanning its weights."""
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    return _decoder_layers(base)[1]
+
+
+def get_layer_linear_modules(
+    model: PreTrainedModel | PeftModel, layer_index: int
+) -> dict[str, list[nn.Module]]:
+    """Resolve discovered linear paths to live modules, including PEFT wrappers."""
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    report = discover_architecture(model, layer_index=layer_index)
+    modules: dict[str, list[nn.Module]] = {}
+    for target in report.targets:
+        if target.kind == "linear":
+            module = base.get_submodule(target.module_path)
+            # A hybrid decoder can have layers with no PEFT-compatible outputs.
+            if isinstance(model, PeftModel) and not isinstance(module, BaseTunerLayer):
+                continue
+            modules.setdefault(target.component, []).append(module)
+    return modules
+
+
 def _base_parameters(
     layer: nn.Module, path: str = ""
 ) -> Iterator[tuple[str, nn.Module, str, Tensor]]:
@@ -106,11 +132,11 @@ def _base_parameters(
 
 
 def _static_component(path: str, ndim: int) -> str | None:
-    normalized = re.sub(r"\.\d+\.", ".*.", path)
-    if normalized in _ATTENTION_PATHS:
+    if path in _ATTENTION_PATHS:
         return _ATTN
-    if normalized in _MLP_PATHS or (
-        ndim == 3 and path.rsplit(".", 1)[-1] in _EXPERT_OUTPUTS
+    if path in _MLP_PATHS or (
+        path.rsplit(".", 1)[-1] in _EXPERT_OUTPUTS
+        and (ndim == 3 or re.search(r"(?:^|\.)experts\.\d+\.[^.]+$", path))
     ):
         return _MLP
     return None
@@ -166,12 +192,14 @@ def discover_architecture(
     *,
     overrides: Mapping[str, list[str]] | None = None,
     hidden_size: int | None = None,
+    layer_index: int | None = None,
 ) -> ArchReport:
     """Return base-model module paths and local parameter names, even after PEFT.
 
     Overrides are an explicit selection of relative module or parameter paths.
     Unselected writers and unsafe layouts (including unmarked square experts)
     remain visible by full parameter name in `untargeted_candidates`.
+    When selecting one layer, retain its original index and the full layer count.
     """
     base = model.get_base_model() if isinstance(model, PeftModel) else model
     prefix, layers = _decoder_layers(base)
@@ -196,7 +224,10 @@ def discover_architecture(
     targets: list[ResidualTarget] = []
     untargeted: list[str] = []
     used_static = used_dynamic = False
-    for index, layer in enumerate(layers):
+    indices = range(len(layers))
+    selected = indices if layer_index is None else (indices[layer_index],)
+    for index in selected:
+        layer = layers[index]
         root = f"{prefix}.{index}"
         fallback: list[ResidualTarget] = []
         layer_static = False
@@ -238,7 +269,9 @@ def discover_architecture(
             elif (
                 isinstance(owner, nn.Linear)
                 and name == "weight"
-                and (weight.ndim == 2 or getattr(weight, "quant_state", None) is not None)
+                and (
+                    weight.ndim == 2 or getattr(weight, "quant_state", None) is not None
+                )
                 and (hidden_size is None or owner.out_features == hidden_size)
             ):
                 target = ResidualTarget(
@@ -336,6 +369,47 @@ def apply_expert_delta(
     return param
 
 
+def supports_module_lora(model_type: str, path: str) -> bool:
+    """PEFT 0.21 rejects Mamba outputs that fused kernels read by weight."""
+    return not (
+        model_type in {"falcon_h1", "mamba", "mamba2", "falcon_mamba", "nemotron_h"}
+        and path.endswith(".out_proj")
+    )
+
+
+def lora_config_for_paths(
+    model_type: str,
+    modules: set[str],
+    *,
+    lora_rank: int,
+    parameters: Sequence[str] = (),
+) -> LoraConfig:
+    """Keep PEFT's Transformers v4 MoE conversion from retargeting dense writers."""
+    if lora_rank <= 0:
+        raise ValueError("lora_rank must be positive")
+    compatible = {path for path in modules if supports_module_lora(model_type, path)}
+    if not compatible and not parameters:
+        if modules:
+            raise ValueError(f"PEFT does not support LoRA on {model_type} out_proj")
+        raise ValueError("No residual targets selected for LoRA")
+
+    # PEFT remaps even fully qualified down_proj modules to *all* fused expert
+    # banks for these architectures. Exact 2-D parameters preserve the selection.
+    conversion = _MODEL_TO_CONVERSION_PATTERN.get(model_type, model_type)
+    remapped = {"qwen2_moe": ".down_proj", "mixtral": ".w2"}.get(conversion)
+    exact = {path for path in compatible if remapped and path.endswith(remapped)}
+    return LoraConfig(
+        r=lora_rank,
+        lora_alpha=lora_rank,
+        lora_dropout=0.0,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=sorted(compatible - exact),
+        target_parameters=sorted(set(parameters) | {f"{p}.weight" for p in exact})
+        or None,
+    )
+
+
 def build_peft_lora_config(
     arch_report: ArchReport,
     *,
@@ -344,27 +418,17 @@ def build_peft_lora_config(
     components: Sequence[str] | None = None,
 ) -> LoraConfig:
     """Select exact base-model paths for PEFT's module and parameter adapters."""
-    if lora_rank <= 0:
-        raise ValueError("lora_rank must be positive")
     modules: set[str] = set()
-    parameters: set[str] = set()
+    parameters: list[str] = []
     for target in arch_report.targets:
         if components is not None and target.component not in components:
             continue
         if target.kind == "linear":
             modules.add(target.module_path)
         elif include_fused_experts:
-            parameters.add(f"{target.module_path}.{target.param_name}")
-    if not modules and not parameters:
-        raise ValueError("No residual targets selected for LoRA")
-    return LoraConfig(
-        r=lora_rank,
-        lora_alpha=lora_rank,
-        lora_dropout=0.0,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=sorted(modules),
-        target_parameters=sorted(parameters) or None,
+            parameters.append(f"{target.module_path}.{target.param_name}")
+    return lora_config_for_paths(
+        arch_report.model_type, modules, lora_rank=lora_rank, parameters=parameters
     )
 
 
