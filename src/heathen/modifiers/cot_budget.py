@@ -403,10 +403,9 @@ def compute_overthinking_subspace(
             basis = torch.cat((unit0, tail_ortho), dim=0)[:subspace_rank]
         else:
             basis = unit0
-    elif basis.shape[0] > 0:
-        if float((basis[0] @ raw_diff).item()) < 0.0:
-            basis = basis.clone()
-            basis[0] = -basis[0]
+    elif basis.shape[0] > 0 and float((basis[0] @ raw_diff).item()) < 0.0:
+        basis = basis.clone()
+        basis[0] = -basis[0]
 
     return basis.to(dtype=torch.float32).contiguous()
 
