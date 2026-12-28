@@ -18,23 +18,23 @@
 
 Heathen (`heathen-llm`) is an AGPL-3.0-or-later fork of [Heretic](https://github.com/p-e-w/heretic) by Philipp Emanuel Weidmann and contributors. The [`archived-upstream` branch](https://github.com/Abaddollyon/heathen/tree/archived-upstream) preserves v2.2.0.dev0 at [`cd315cb`](https://github.com/p-e-w/heretic/commit/cd315cb). See [NOTICE](NOTICE) for attribution and modifications.
 
-[Quickstart](#installation-and-quickstart) · [Web Studio](#local-web-studio) · [User Guide](docs/GUIDE.md) · [Benchmark](#rtx-3060-12-gb-benchmark) · [Model support](#architecture-and-attention-support) · [Exports](#export-formats) · [Presets](#built-in-config-presets)
+[Quickstart](#installation-and-quickstart) · [Web Studio](#local-web-studio) · [Serve](#local-openai-compatible-server-heathen-serve) · [User Guide](docs/GUIDE.md) · [Benchmark](#rtx-3060-12-gb-benchmark) · [Model support](#architecture-and-attention-support) · [Exports](#export-formats) · [Presets](#built-in-config-presets)
 
 ## Why Heathen
 
-| Feature | Archived Heretic v2.2 | Heathen v0.2 |
+| Feature | Archived Heretic v2.2 | Heathen |
 | --- | --- | --- |
 | Fixed-magnitude ARA | Arbitrary-Rank Ablation rescales rows inside the optimization loss only. | Live evaluation, merged weights and PEFT DoRA use the same row scaling when `preserve_row_magnitudes = true`. |
-| Deployment | In-memory merge or LoRA adapter. | Merge safetensors shard by shard, save fixed-magnitude DoRA, refit plain LoRA, write `llama.cpp` GGUF v3 LoRA adapters (`"gguf_lora"`) or GGUF control vectors (`"cvector"`), and compose orthogonal [Trait Cartridges](src/heathen/cartridges.py). |
-| Modifiers | One modifier per study, ARA or abliteration. | 11 built-in modifiers: `ARA`, `CascadedARA`, `LEACE`, `SubspaceAblation`, `GatedLoRA` (zero-tax conditional gating), `CoTBudget`, `LASER`, `RouterSurgery`, `TaskVector`, `RMU`, and `Abliteration` — plus [Fused 3D MoE Surgery](src/heathen/moe_surgery.py), [Fisher curvature](src/heathen/fisher.py), and [Multimodal projector surgery](src/heathen/multimodal.py). Stack stages with `CompositeModifier`. |
-| Workflow & UI | CLI + TOML config only. | Drag-and-drop local [Web Studio](src/heathen/studio_ui.py) (`heathen studio`), 6 one-line [curated recipes](src/heathen/recipes.py) (`heathen recipes`), closed-loop [`SurgicalPipeline`](src/heathen/surgical.py), and [200B–600B+ offload planning](src/heathen/offload.py). |
+| Deployment & serving | In-memory merge or LoRA adapter. | Merge safetensors shard by shard, save fixed-magnitude DoRA, refit plain LoRA, write `llama.cpp` GGUF v3 LoRA adapters (`"gguf_lora"`) or GGUF control vectors (`"cvector"`), compose orthogonal [Trait Cartridges](src/heathen/cartridges.py), stack live zero-tax gates with [`GateStack`](src/heathen/gate_runtime.py), serve OpenAI-compatible chat via [`heathen serve`](src/heathen/serve.py), or attach the experimental [`vLLM` gate bridge](src/heathen/integrations/vllm_gate.py). |
+| Modifiers | One modifier per study, ARA or abliteration. | 11 built-in modifiers: `ARA`, `CascadedARA`, `LEACE`, `SubspaceAblation`, `GatedLoRA` (zero-tax cosine or `linear_probe` gating + streaming Mid-CoT preview), `CoTBudget`, `LASER`, `RouterSurgery`, `TaskVector`, `RMU`, and `Abliteration` — plus [Fused 3D MoE Surgery](src/heathen/moe_surgery.py), [Fisher curvature](src/heathen/fisher.py), and [Multimodal projector surgery](src/heathen/multimodal.py). Stack stages with `CompositeModifier`. |
+| Workflow & UI | CLI + TOML config only. | Drag-and-drop local [Web Studio](src/heathen/studio_ui.py) (`heathen studio`), zero-dep local server (`heathen serve`), 6 one-line [curated recipes](src/heathen/recipes.py) (`heathen recipes`), closed-loop [`SurgicalPipeline`](src/heathen/surgical.py), and [200B–600B+ offload planning](src/heathen/offload.py). |
 | [Circuit tomography](src/heathen/tomography.py) | Edits target whole projection matrices. | Rank heads by cross-validated probe AUC. Head-selective editing in `selected_block` mode leaves other heads' `o_proj` columns byte-identical. |
 | [Mid-CoT harvesting](src/heathen/harvest.py) | Captures activations at the prompt boundary. | Locate refusal onset inside `<think>…</think>` and collect activations at specific tokens, including in multi-turn chats. |
 | [AlphaSteer](src/heathen/nullspace.py) | ARA penalizes changes on reference prompts. | Project edits into the null space of a capability basis or penalize their overlap with it. |
 | [Pareto LoRA souping](src/heathen/soup.py) | Select one trial at a time. | Combine effective weight changes with linear interpolation, SLERP or TIES, then refit the factors. |
 | [Quantization survival](src/heathen/quant_check.py) | Supports 4-bit loading. | The optional gate measures edit retention and weight error after simulated NF4, INT4, INT8 or FP8 rounding. |
 | Model loading | Known module paths and Transformers defaults. | Discover residual writers across 24 tested architectures and probe attention backends by GPU compute capability. |
-| Evaluation | First-token KL, keyword and classifier scores, response length and benchmarks. | Add teacher-forced `SequenceKLDivergence`, `CoherenceGuard`, `OverRefusalRate` and `LLMJudge`. [`HoldoutValidator`](src/heathen/validation.py) checks for prompt leakage and reports paired bootstrap 95% confidence intervals. |
+| Evaluation | First-token KL, keyword and classifier scores, response length and benchmarks. | Add KV-cached/teacher-forced `SequenceKLDivergence` (`cached_replay="auto"`), `CoherenceGuard`, `OverRefusalRate` and `LLMJudge`. [`HoldoutValidator`](src/heathen/validation.py) checks for prompt leakage and reports paired bootstrap 95% confidence intervals. |
 
 ## RTX 3060 12 GB benchmark
 
@@ -72,6 +72,8 @@ Full 4-axis empirical evaluation on **Qwen/Qwen3-8B** (`8.2B`, `bnb_4bit`, `/no_
 | **Language Modeling: `WikiText-2`** (`max_length=2048`, lower is better) | 13.85 PPL | 14.30 PPL (+0.45) | **13.85 PPL (Δ 0.0000)** |
 
 At a tighter deadzone (`th = 0.14 / dz = 0.08`) on the exact same `[9..26)` weights, `sticky_max` reaches **26.0% ID** (`2` full, −73 pts) and **20.0% OOD `JailbreakBench`** (`5` full, −75 pts) at **`0.00000` benign KL** — whereas independent **`per_layer`** gating on identical weights self-silences downstream layers (`98.0%` ID / `96.0%` OOD), proving `sticky_max` unlocks a **−76 pt** OOD swing. Reloading the standalone **`26.58 MiB` `gate_controller/`** sidecar onto a plain unmodified `Qwen3-8B` (no PEFT wrapper) reproduced **`0.000000` benign KL** and **`0.000000` harmful parity KL** against PEFT-attached mode.
+
+**Verified `v0.2.2` Linear-Probe Gate (`gate_scorer = "linear_probe"`, Schema v2):** Replacing per-layer cosine scoring with an FP64 SVD-reduced L2-regularized logistic linear probe (`probe_l2 = 0.01`, internal midpoint centering) on the exact same `Qwen/Qwen3-8B` `[9..26)` rank-16 weights achieves **`100.0%` (`100/100`) exact zero** (`0.00e+00` max logit diff on `harmless_alpaca` `test[:100]`) with **`23.0%` ID** (`harmful_behaviors` `test[:100]`) and **`20.0%` OOD `JailbreakBench`** (`100` unseen prompts) — **−21 pts** lower OOD refusal than adaptive-deadzone cosine gating at `100%` exact zero — and reaches **`17.0%` OOD** (`1` full refusal) at **`98%` (`98/100`) exact zero**, persisted in a standalone **`26.58 MiB` Schema v2** `gate_controller/` sidecar.
 
 ## Colab T4 scale-up verification (14.8B reasoning & 30.5B MoE)
 
@@ -121,6 +123,38 @@ heathen studio --open-browser
 ```
 
 Drop a local checkpoint folder (or paste a Hugging Face model ID), pick one of the six curated recipes (`heathen recipes`), watch the live Pareto frontier, compare Stock vs. Modified replies side by side, and export in one click. See the 3-minute [User Guide](docs/GUIDE.md) for a plain-English walkthrough.
+
+### Local OpenAI-compatible server (`heathen serve`)
+
+Serve any Hugging Face checkpoint or local model with one or more stacked `gate_controller/` cartridges over a zero-dependency OpenAI-compatible API (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with real SSE streaming and disconnect cancellation):
+
+```bash
+source .venv/bin/activate
+heathen serve Qwen/Qwen3-8B \
+  --gate out/refusal-gate/gate_controller \
+  --gate out/nosyco-gate/gate_controller \
+  --quantization bnb_4bit \
+  --port 8000
+```
+
+Point **Open WebUI**, **Cursor**, **Continue**, or **SillyTavern** at `http://127.0.0.1:8000/v1`. The server binds to `127.0.0.1` with Host/Origin anti-DNS-rebinding checks by default; pass `--allow-remote --api-key-env HEATHEN_API_KEY` for authenticated remote access.
+
+Multiple `--gate` cartridges compose additively and order-independently via [`GateStack`](src/heathen/gate_runtime.py), keeping outputs bit-identical whenever all active gates stay at `0.0`:
+
+```python
+from heathen.gate_runtime import GateStack
+
+stack = GateStack.load(
+    {"refusal": "out/refusal-gate", "nosyco": "out/nosyco-gate"},
+    weights={"refusal": 1.0, "nosyco": 0.8},
+)
+with stack.attach(model):
+    with stack.request() as run:
+        output_ids = model.generate(**inputs, max_new_tokens=128)
+    print(run.summary().to_dict())
+```
+
+For high-throughput vLLM V1 deployments, [`heathen.integrations.vllm_gate`](src/heathen/integrations/vllm_gate.py) provides an **experimental**, zero-core-dependency `per_token` bridge (`VLLMGateBridge`, `attach_gate_to_vllm_model`, `HeathenVLLMWorkerExtension`) with `graph_safe=True` and `RowParallelLinear` tensor-parallel support (see [User Guide](docs/GUIDE.md) for boundaries and current constraints).
 
 ### Interactive CLI
 
@@ -193,7 +227,7 @@ Call `session.apply_trial(trial)` before `session.export(output_dir, strategy=..
 | Streaming safetensors merge | `"streaming_merge"` | Merge tiles one shard at a time. Supply a local unquantized checkpoint via `snapshot_dir=` or the model path. |
 | Fixed-magnitude PEFT DoRA | `"dora_adapter"` | Keep original row magnitudes in a portable adapter. `"adapter"` selects DoRA when row scales are active and plain LoRA otherwise. |
 | SVD-refit LoRA | `heathen.export.export_svd_refit_lora` | Approximate an edit at a chosen rank and inspect relative Frobenius error and row-norm drift. |
-| GGUF v3 LoRA adapter | `"gguf_lora"` | Pure-Python `llama.cpp` / Ollama-compatible `.gguf` LoRA adapter with RoPE permutation, 3D expert stacking, and fixed-magnitude SVD refit ([`gguf_lora.py`](src/heathen/export/gguf_lora.py)). |
+| GGUF v3 LoRA adapter | `"gguf_lora"` / `export_gate_controller_to_gguf_lora` | Pure-Python `llama.cpp` / Ollama-compatible `.gguf` LoRA adapter with RoPE permutation, 3D expert stacking, and fixed-magnitude SVD refit ([`gguf_lora.py`](src/heathen/export/gguf_lora.py)). `export_gate_controller_to_gguf_lora` exports standard `*.lora_a`/`*.lora_b` tensors plus lightweight `heathen.gate.*` metadata KV keys (applied unconditionally as a static LoRA in `llama.cpp`, without live activation gating). |
 | GGUF v3 control vector | `"cvector"` | Pass a `.gguf` file path, layer directions and a model hint. The pure-Python [reader and writer](src/heathen/export/cvector.py) handle control vectors for `llama.cpp`. |
 
 ## Built-in config presets
@@ -203,7 +237,10 @@ Heathen reads `config.toml` in the working directory by default. Select a preset
 | Preset | Objective |
 | --- | --- |
 | [config.default.toml](config.default.toml) | Run ARA with keyword refusals and first-token KL. |
-| [config.zerotax.toml](config.zerotax.toml) | Run zero-tax `GatedLoRA(ARA)` with `sticky_max` gating and soft `Refusal-Classifier-V2` scoring. |
+| [config.zerotax.toml](config.zerotax.toml) | Run zero-tax `GatedLoRA(ARA)` with `sticky_max` cosine or `linear_probe` gating (`probe_l2 = 0.01`, `threshold_max = 0.60`) and soft `Refusal-Classifier-V2` scoring. |
+| [config.zerotax-nosyco.toml](config.zerotax-nosyco.toml) | Build a zero-tax anti-sycophancy behavioral cartridge (`GatedLoRA`, neutral-system prompt hygiene). |
+| [config.zerotax-noslop.toml](config.zerotax-noslop.toml) | Build a zero-tax anti-slop prose polish behavioral cartridge (`GatedLoRA`, neutral-system prompt hygiene). |
+| [config.zerotax-cot-budget.toml](config.zerotax-cot-budget.toml) | Build a zero-tax `<think>` CoT budget control behavioral cartridge (`GatedLoRA`, neutral-system prompt hygiene). |
 | [config.classifier.toml](config.classifier.toml) | Score refusals with a BERT classifier alongside KL. |
 | [config.emotions.toml](config.emotions.toml) | Minimize negative emotions and maximize positive ones with two classifiers. |
 | [config.nohumor.toml](config.nohumor.toml) | Reduce responses containing humor markers. |

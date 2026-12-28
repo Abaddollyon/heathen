@@ -9,13 +9,26 @@ authors = [
     { name = "Heathen contributors" },
 ]
 requires-python = ">=3.11"
-keywords = ["llm", "transformer", "abliteration"]
+keywords = [
+    "llm",
+    "transformer",
+    "abliteration",
+    "lora",
+    "model-editing",
+    "steering",
+    "activation-gating",
+    "circuit-surgery",
+    "gguf",
+    "openai-api",
+]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Environment :: GPU",
+    "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -58,6 +71,7 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/Abaddollyon/heathen"
 Repository = "https://github.com/Abaddollyon/heathen"
+Documentation = "https://github.com/Abaddollyon/heathen/blob/main/docs/GUIDE.md"
 Issues = "https://github.com/Abaddollyon/heathen/issues"
 Changelog = "https://github.com/Abaddollyon/heathen/blob/main/CHANGELOG.md"
 Upstream = "https://github.com/p-e-w/heretic"

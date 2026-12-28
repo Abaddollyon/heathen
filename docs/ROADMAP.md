@@ -6,9 +6,15 @@ Have a proposal, architecture request, or benchmark contribution? Open an issue 
 
 ---
 
-## Shipped (`v0.1.0` & `v0.2.0`)
+## Shipped (`v0.1.0` – `v0.2.2`)
 
-`v0.1.0` delivered Sprints 1–5 across Python 3.11–3.13, and `v0.2.0` added Zero-Tax `GatedLoRA(ARA)` with cross-layer gating and verified multi-axis GPU scorecards.
+`v0.1.0` delivered Sprints 1–5 across Python 3.11–3.13, `v0.2.0` introduced Zero-Tax `GatedLoRA(ARA)` with cross-layer gating, and `v0.2.1`–`v0.2.2` landed on `main` with Linear-Probe activation gating, gated `CascadedARA`, classifier-guided zero-tax search, and calibration hardening.
+
+### Linear-Probe Activation Gating, Gated `CascadedARA` & Hardening (`v0.2.1` & `v0.2.2`)
+- **Linear-Probe Activation Gate (`gate_scorer="linear_probe"`, Schema v2)** (`heathen.modifiers.gated_lora`): Pure-PyTorch FP64 SVD-reduced L2-regularized logistic linear probe (`probe_l2 = 0.01`, internal midpoint centering, balanced class weights, `tanh` activation mapping) per layer so correlated benign variance in noisy early layers is suppressed orthogonally without losing OOD sensitivity. Emits Schema `"2"` sidecars while keeping full Schema `"1"` cosine compatibility.
+- **Verified `Qwen/Qwen3-8B` Linear-Probe Gate scorecard (RTX 3060 12 GB)**: On the same `[9..26)` rank-16 Fixed-Magnitude ARA weights, `linear_probe` delivers **`100.0%` (`100/100`) exact zero** (`0.00e+00` max logit diff on `harmless_alpaca` `test[:100]`) with **`23.0%` ID** (`harmful_behaviors` `test[:100]`) and **`20.0%` OOD `JailbreakBench`** (`100` unseen prompts) — **−21 pts** over adaptive-deadzone cosine gating — and reaches **`17.0%` OOD** (`1` full refusal) at **`98%` (`98/100`) exact zero**, persisted in a portable **`26.58 MiB` Schema v2** `gate_controller/` sidecar.
+- **Gated `CascadedARA` & Refusal-Classifier-V2 preset**: Added `GatedLoRA(inner_method="cascaded_ara")`, `build_recipe_settings(..., use_classifier=True)` (soft `VINAY-UMRETHE/Refusal-Classifier-V2` with `<think>` stripping and GPU/CPU offload sync), [`config.zerotax.toml`](../config.zerotax.toml), and Web Studio Advanced drawer controls for classifier scoring and `gate_scorer` selection.
+- **Harvesting speed & safety hardening**: Single-pass residual + module-I/O harvesting (`1.47×` faster live calibration on `Qwen3-8B` with OOM batch-halving retry), opt-in strict per-layer deadzone floor (`adaptive_layer_deadzone`), fail-fast multi-stage `CompositeModifier` + `GatedLoRA` guard, single-write Studio sidecar export, and Python 3.11+ `hashlib.file_digest`.
 
 ### Zero-Tax Conditional Gating & Verified Benchmarks (`v0.2.0`)
 - **Zero-Tax `GatedLoRA(ARA)`** (`heathen.modifiers.gated_lora`): Pairs rank-16 Procrustes-warm-started Fixed-Magnitude ARA deltas with cross-layer `sticky_max` and `sensor` gate modes plus gated fixed-magnitude row scaling (`s(g) = 1 + g * (s - 1)`), keeping `g == 0.0` bit-for-bit unmodified across both PEFT-attached and standalone `gate_controller/` sidecars.
@@ -23,40 +29,22 @@ Have a proposal, architecture request, or benchmark contribution? Open an issue 
 
 ---
 
-## `v0.2.1` (In Progress — Optimize, Debug & Harden)
+## `v0.3.0` (In Progress — Multi-Cartridge Runtime, `heathen serve`, Behavioral Cartridges & PyPI)
 
-- **Single-pass residual + module-I/O harvesting**: Capture calibration residuals and module inputs/outputs in one forward sweep with OOM batch-halving retry for ~2× faster calibration setup.
-- **Opt-in per-layer strict deadzone floor (`adaptive_layer_deadzone`)**: Optional per-layer calibration floor (`good_max + adaptive_deadzone_margin`) guaranteeing 100.0% exact-zero (`0.00` max logit diff) on noisy early layers under `sticky_max`, while keeping default uniform thresholds fast and strong (`20%` OOD).
-- **`CompositeModifier` + `GatedLoRA` safety guard**: Reject multi-stage `CompositeModifier` stacks containing `GatedLoRA` before hooks attach, while keeping single-stage delegation intact and pointing users to standalone `GatedLoRA(inner_method="ara")` or `heathen.cartridges`.
-- **Studio single-write export cleanup**: Deduplicate `gate_controller/` sidecar persistence in `heathen studio` while preserving atomic staging and rollback guarantees.
-- **Python 3.11+ hygiene**: Modernize legacy Python 3.10 SHA-256 loops to `hashlib.file_digest` and keep strict `ruff` + `ty 1.5` checks clean across Python 3.11–3.13.
-
----
-
-## `v0.2.2` (Classifier-Guided Search & Gated `CascadedARA`)
-
-- **Fast GPU `Refusal-Classifier-V2` preset**: Built-in classifier-guided optimization preset eliminating keyword-scorer blindspots on polite/partial refusals without sacrificing trial throughput.
-- **`GatedLoRA(inner_method="cascaded_ara")`**: Combine feedback-aware `CascadedARA` deltas with `ConditionalGateController` (`sticky_max` / `sensor` + gated row scaling) for deeper multi-layer refusal circuits at `0.0000` benign KL.
-- **Multi-vector & probe gating**: Upgrade single-direction cosine gates with multi-vector condition banks and lightweight linear probes calibrated against hard borderline-benign prompts.
+- **`GateStack` multi-cartridge additive composition** ([`gate_runtime.py`](../src/heathen/gate_runtime.py)): Order-independent additive composition of multiple `gate_controller/` sidecars with bit-identical `g == 0.0` fast-path, per-cartridge `set_weight` dials, deterministic stack `fingerprint`, request-scoped `GateRun` context management with `GateSummary` telemetry, and cancellation-aware stopping criteria.
+- **Built-in OpenAI-compatible local server (`heathen serve`)** ([`serve.py`](../src/heathen/serve.py)): Zero-dependency `heathen serve <model> --gate <dir> [--gate <dir2>...]` exposing `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (blocking and real SSE streaming, resident inference worker with bounded FIFO queue + HTTP 429 backpressure, socket-disconnect cancellation, and loopback/Host/Origin anti-DNS-rebinding protection) for Open WebUI, Cursor, Continue, and SillyTavern.
+- **Zero-tax behavioral cartridge presets**: Ready-to-run neutral-system `GatedLoRA` presets for anti-sycophancy ([`config.zerotax-nosyco.toml`](../config.zerotax-nosyco.toml)), anti-slop prose polish ([`config.zerotax-noslop.toml`](../config.zerotax-noslop.toml)), and `<think>` CoT budget control ([`config.zerotax-cot-budget.toml`](../config.zerotax-cot-budget.toml)), alongside `linear_probe`-ready [`config.zerotax.toml`](../config.zerotax.toml) and `zero-tax` recipe defaults (`threshold_max = 0.60`, `probe_l2 = 0.01`).
+- **Cached `SequenceKLDivergence` replay** ([`sequence_kl.py`](../src/heathen/scorers/sequence_kl.py)): Prefill-then-step KV-cached scoring (`Model.score_completions_cached`, `cached_replay = "auto"`) that automatically activates when a gate controller is attached so `last_prompt_token` and `streaming` gates compute exact per-step KL without future-token leakage.
+- **Streaming Mid-CoT gate preview (`token_mode="streaming"`)**: `sensor`-mode 2-hit EMA latch (`ema_alpha = 0.25`, `trigger_hits = 2`, optional `release_low_hits`) with thought-phase tracking (`phase_mode = "always" | "inside_think"`), resetting cleanly on turn end or `</think>` close.
+- **Experimental `vLLM` gate bridge** ([`vllm_gate.py`](../src/heathen/integrations/vllm_gate.py)): Zero-core-dependency `VLLMGateBridge`, `attach_gate_to_vllm_model`, and `HeathenVLLMWorkerExtension` supporting vLLM V1 fused residual paths, `RowParallelLinear` tensor-parallel sharding, flattened `[T, H]` `per_token` rows, and branchless `graph_safe=True` execution.
+- **Honest GGUF gate-controller export & lossless cartridge interop** ([`gguf_lora.py`](../src/heathen/export/gguf_lora.py), [`cartridges.py`](../src/heathen/cartridges.py)): `export_gate_controller_to_gguf_lora` emits standard unconditional `*.lora_a`/`*.lora_b` tensors plus lightweight `heathen.gate.*` KV metadata (no unsupported `cond.*` tensors) with controller-aware fixed-magnitude refit, static-export warnings (`warn_static_gated_export`), and lossless gated-delta ↔ `TraitCartridge` helpers.
+- **Codebase slimming & PyPI publishing**: Consolidate shared HTTP/SSE, safe I/O, GGUF binary, and plugin-config scaffolding while preserving Heretic v2 compatibility aliases; enrich `heathen-llm` PyPI metadata and ship opt-in OIDC Trusted Publishing (`publish-pypi`) in `.github/workflows/release.yml`.
 
 ---
 
-## `v0.2.3` (Scale Proof & Behavioral Cartridges)
+## `v0.4.0+` Frontier Roadmap
 
-- **Live `<think>` Mid-CoT onset & 30B MoE scorecards**: Publish reproducible end-to-end 4-axis scorecards for `<think>`-enabled Mid-CoT onset surgery on `Qwen/Qwen3-14B` and fused 3D MoE surgery on `Qwen/Qwen3-30B-A3B`.
-- **Shareable ~25 MB zero-tax behavioral cartridges**: Package composable, zero-tax `gate_controller/` + LoRA cartridges targeting non-refusal behaviors including anti-sycophancy, anti-slop writing polish, and `<think>` CoT budget control.
-
----
-
-## `v0.3.0` (`heathen serve` & PyPI)
-
-- **Built-in OpenAI-compatible local server (`heathen serve <model> --gate <dir>`)**: Drop-in `/v1/chat/completions` serving with live `ConditionalGateController` sidecars for Open WebUI, Cursor, Continue, and SillyTavern with zero extra inference boilerplate.
-- **PyPI publishing**: Publish signed `heathen-llm` wheels to PyPI for one-command launch via `uvx heathen-llm studio`.
-
----
-
-## Labs Track
-
-- **Optional SAE Feature-Surgery Plugin**: External optional plugin integrating pretrained sparse autoencoders (Gemma Scope / Llama Scope) without bloating core `heathen-llm` dependencies.
-- **Verifier-Driven Pass@N -> Pass@1 Positive Steering**: Experimental positive-steering pipeline mining divergence tokens from verifiable math and code rollouts.
-- **Native `vLLM` / `llama.cpp` Gated Sidecar Bridge**: Experimental native inference-engine hooks executing `gate_controller/` conditional activation gating inside high-throughput `vLLM` and `llama.cpp` backends.
+- **Native `vLLM` & `llama.cpp` production bridges**: Full sequence-boundary `last_prompt_token` and streaming Mid-CoT support inside vLLM V1 continuous batching, plus native `llama.cpp` runtime hooks executing conditional `gate_controller/` activation gates without static fallback.
+- **Granular SAE policy sliders**: External optional sparse-autoencoder feature-surgery plugin (Gemma Scope / Llama Scope) for interpretable per-feature policy dials without bloating core `heathen-llm` dependencies.
+- **Verifier-driven positive steering (`Pass@N -> Pass@1`)**: Experimental positive-steering pipeline mining divergence activations from verifiable math and code rollouts.
+- **Expanded reasoning & MoE scale scorecards**: Reproducible end-to-end 4-axis benchmarks for `<think>`-enabled Mid-CoT onset surgery on `Qwen/Qwen3-14B` and fused 3D MoE surgery on `Qwen/Qwen3-30B-A3B`.
