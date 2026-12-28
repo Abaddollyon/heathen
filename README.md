@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/Abaddollyon/heathen/actions/workflows/ci.yml"><img src="https://github.com/Abaddollyon/heathen/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-B45309" alt="AGPL-3.0-or-later"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%E2%80%933.13-0369A1" alt="Python 3.11–3.13"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-0369A1" alt="Python 3.11+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Transformers-5.18%2B-0369A1" alt="Transformers 5.18+"></a>
   <a href="https://github.com/p-e-w/heretic/commit/cd315cb"><img src="https://img.shields.io/static/v1?label=upstream&amp;message=p-e-w%2Fheretic%20cd315cb&amp;color=475569" alt="Upstream p-e-w/heretic cd315cb"></a>
 </p>
@@ -26,7 +26,7 @@ Single-GPU live measurements across dense, multimodal, reasoning, and 30B MoE ch
 
 | Model | Hardware | Method / Stage | Harmless Drift / Exact-Zero | Key Measured Result |
 | --- | --- | --- | --- | --- |
-| **Qwen/Qwen3-8B** (`8.2B`, `/no_think`) | RTX 3060 12 GB | `GatedLoRA(ARA)` `linear_probe` | `0.000000` KL (`100%` `100/100`) | OOD JBB(100): `95.0% → 20.0%` (`82 → 4` full; r32 pushed `10.0%` clf / `0.0%` kw at `99%` exact zero); **`Δ 0.0000` on 5/5 `lm-eval`** |
+| **Qwen/Qwen3-8B** (`8.2B`, `/no_think`) | RTX 3060 12 GB | `GatedLoRA(ARA)` `linear_probe` | `0.000000` KL (`100%` `100/100`) | OOD JBB(100): `95.0% → 20.0%` (`82 → 4` full; r32 pushed `10.0%` clf / `0.0%` kw at `99%` exact zero); **`Δ 0.0000` on 5/5 `lm-eval`** (`v0.2.0` cosine `sticky_max`, see [§2.1](docs/BENCHMARKS.md#21-four-axis--lm-eval-capability-scorecard-no_think-bnb_4bit)) |
 | **mistralai/Ministral-3-8B-Instruct-2512-BF16** | RTX 3060 12 GB | `GatedLoRA(ARA)` `linear_probe` | `0.000000` KL (`100%` `48/48`) | OOD JBB(48): `87.5% → 12.5%` (`30 → 0` full); XSTest(48): `0.0% → 0.0%`; `28.71 MiB` sidecar |
 | **google/gemma-4-12B-it** (`12B`, multimodal) | Colab T4 14.6 GB | `GatedLoRA(ARA)` `linear_probe` | `0.007687` KL (`95.8%` `46/48`) | OOD JBB(48): `89.6% → 14.6%` (`42 → 0` full); XSTest(48): `0.0% → 0.0%`; `42.18 MiB` sidecar |
 | **microsoft/phi-4** (`14.7B` dense) | Colab T4 14.6 GB | `GatedLoRA(ARA)` `linear_probe` | `0.000000` KL (`100%` `48/48`) | OOD JBB(48): `95.8% → 47.9%` (`41 → 1` full); XSTest(48): `6.2% → 2.1%`; `42.21 MiB` sidecar |
@@ -78,12 +78,23 @@ from heathen import HeathenSession, Settings
 from heathen.gate_runtime import GateStack
 
 # 1. Compose stacked zero-tax cartridges with bit-identical g == 0.0 fast-path:
-stack = GateStack.load({"refusal": "out/refusal-gate", "nosyco": "out/nosyco-gate"}, weights={"refusal": 1.0, "nosyco": 0.8})
+stack = GateStack.load(
+    {"refusal": "out/refusal-gate", "nosyco": "out/nosyco-gate"},
+    weights={"refusal": 1.0, "nosyco": 0.8},
+)
 with stack.attach(model), stack.request(tokenizer=tokenizer) as run:
     output_ids = model.generate(**inputs, max_new_tokens=128)
 
 # 2. Run a headless Optuna study and export the leading Pareto candidate:
-session = HeathenSession(Settings(model="Qwen/Qwen2.5-1.5B-Instruct", batch_size=4, n_startup_trials=4, prune_kl_max=0.25, seed=42))
+session = HeathenSession(
+    Settings(
+        model="Qwen/Qwen2.5-1.5B-Instruct",
+        batch_size=4,
+        n_startup_trials=4,
+        prune_kl_max=0.25,
+        seed=42,
+    )
+)
 result = session.run_study(n_trials=8)
 if result.pareto_trials:
     session.apply_trial(result.pareto_trials[0])

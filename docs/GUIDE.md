@@ -24,23 +24,23 @@ heathen auto Qwen/Qwen3-8B --out-dir out/qwen3-8b --max-trials 8 --max-rank 32
 
 - **State machine & exit codes:** Runs `RESOLVE -> BASELINE -> SEARCH -> VERIFY` and terminates with `PASS` (exit `0`, atomic `tmp_dir.replace(out_dir)` publish with ready-to-run `serve_command`) or `HOLD` (exit `2`, writes `auto_diagnostics.json` without publishing a broken sidecar). Unexpected runtime errors exit `1`.
 - **Structured `HoldReason` diagnostics:** `NO_RESIDENT_WRITERS`, `MEMORY_BUDGET`, `CENSORED_BASELINE`, `NO_PHASE_SUPPORT`, `BENIGN_FIRE`, `CACHED_DRIFT`, `COHERENCE_CLIFF`, `NO_FEASIBLE_GAIN`, or `RELOAD_MISMATCH`.
-- **Web Studio & Recipes:** Select the `"auto"` recipe (`Auto Zero-Tax (Recommended)`) or click **Auto Unlock** in `heathen studio` to stream live `RESOLVE` → `VERIFY` stage updates via SSE.
-- **CLI flags:** `--plan-only`, `--out-dir`, `--preset` (default `"zero-tax"`), `--max-trials` (default `8`), `--max-rank` (default `32`), `--seed`, `--quantization`, `--batch-size`, `--allow-gguf`, and `--json`.
+- **Web Studio vs. `"auto"` Recipe:** Click **Auto Unlock** in `heathen studio` (`POST /api/auto/run`) or run `heathen auto <model>` to execute the full `AutoPipeline` (`RESOLVE` → `BASELINE` → `SEARCH` → `VERIFY`) with live SSE stage updates, disjoint holdout verification, and atomic publish/HOLD diagnostics. Selecting the `"auto"` recipe (`Auto Zero-Tax (Recommended)`) in Studio's Run tab (`POST /api/run`) or calling `build_recipe_settings("auto", ...)` instead configures an 8-trial (4-startup) `GatedLoRA` (`linear_probe` + 5-fold OOF deadzones) Optuna study via `HeathenSession` without running `AutoPipeline`.
+- **CLI flags:** `--revision`, `--plan-only`, `--out-dir` (alias `--output-dir`), `--preset` (default `"zero-tax"`), `--max-trials` (default `8`), `--max-rank` (default `32`), `--seed` (default `42`), `--quantization` (`auto`, `none`, `bnb_4bit`), `--batch-size`, `--device-vram-gib`, `--system-ram-gib`, `--allow-gguf` (alias `--gguf`), and `--json`.
 
 ---
 
 ## 3. Pick a Recipe
 
-If you want manual control over trials and modifiers, start with `auto` (recommended), `balanced` for dense models, `fast` for a quick test, `reasoning` for `<think>` models, `zero-tax` when normal prompts must stay bit-for-bit untouched, or `moe` for large Mixture-of-Experts checkpoints.
+If you want manual Optuna control over trials and modifiers via `HeathenSession` or Studio's Run tab (`/api/run`), start with `auto` (8-trial OOF zero-tax preset), `balanced` for dense models, `fast` for a quick test, `reasoning` for `<think>` models, `zero-tax` when normal prompts must stay bit-for-bit untouched, or `moe` for large Mixture-of-Experts checkpoints. For the full `RESOLVE -> VERIFY` `AutoPipeline`, use `heathen auto <model>` or Studio **Auto Unlock** (`/api/auto/run`).
 
 | Recipe | Modifier | Trials (Startup) | KL Budget | Surgical | Export | Best For |
 | --- | --- | --- | --- | --- | --- | --- |
-| `auto` | Automated `AutoPipeline` (`GatedLoRA` + OOF deadzones + holdout verification) | `<= 8` | `<= 0.10` | Auto | Verified sidecar | Recommended 1-click zero-tax path across dense, multimodal, reasoning, and MoE models. |
+| `auto` | `GatedLoRA` (Fixed-Mag ARA + `linear_probe` + 5-fold OOF deadzones) | 8 (4) | `<= 0.10` | No | `adapter` + `gate_controller/` | Manual Optuna OOF zero-tax study via `HeathenSession` or Studio `/api/run` (use `heathen auto` or Studio **Auto Unlock** `/api/auto/run` for the full `RESOLVE -> VERIFY` `AutoPipeline`). |
 | `fast` | Woodbury LEACE (closed-form, fixed-magnitude) | 12 (6) | `<= 0.25` | No | `adapter` | Quick 2-minute sanity checks or testing a new model architecture. |
 | `balanced` | Fixed-magnitude ARA (Procrustes warm-start) | 24 (8) | `<= 0.25` | No | `merge` | Default ungated pick for dense 1.5B-32B chat and instruct models. |
 | `surgical` | CascadedARA (`layer_stream`, unmodified-bad anchored, warm-start) + Tomography | 30 (10) | `<= 0.25` | Yes | `dora_adapter` | Maximum quality on dense models; leaves ~65% of attention heads byte-identical and checks NF4/INT8/FP8 survival. |
 | `reasoning` | CascadedARA (`layer_stream`, unmodified-bad anchored, warm-start) + CoT Onset | 30 (10) | `<= 0.25` | Yes | `merge` | `<think>` reasoning models (`Qwen3`, `Qwen3.5`, `DeepSeek-R1`) that refuse mid-chain-of-thought. |
-| `zero-tax` | GatedLoRA (Fixed-Mag ARA + `linear_probe` + optional 5-fold OOF deadzones) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full Fixed-Mag ARA steering on target prompts. |
+| `zero-tax` | `GatedLoRA` (Fixed-Mag ARA; defaults to `cosine`, optional `linear_probe` + 5-fold OOF deadzones) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full Fixed-Mag ARA steering on target prompts (`config.zerotax.toml` enables `linear_probe`). |
 | `moe` | Woodbury LEACE + Tomography + Streaming Merge | 16 (6) | `<= 0.25` | Yes | `streaming_merge` | Large fused 3D MoE models (`Qwen3-MoE`, `Mixtral`, `GPT-OSS`, `Llama 4`, `DeepSeek-V3/V4`). |
 
 Every recipe turns on Sobol startup exploration, length-sorted batches, first-token KL pruning, `SequenceKLDivergence`, and `CoherenceGuard`.
@@ -132,7 +132,7 @@ heathen --model /path/to/local-moe-snapshot \
   --n-trials 16 --n-startup-trials 6
 ```
 
-Pass `use_classifier=True` to `build_recipe_settings(...)` to swap `KeywordRate` for soft `VINAY-UMRETHE/Refusal-Classifier-V2` scoring (stripping all `DEFAULT_COT_BLOCKS` — `<think>`, `[THINK]`, `<|thought|>`, and `<thought>` — with CPU offload). For `zero-tax`, configure `gate_scorer="linear_probe"` and `calibration_mode="oof"` (`oof_cv_folds=5`): stratified 5-fold out-of-fold probe scoring calibrates deadzones in raw pre-`tanh` logit space (`layer_oof_separations`, `layer_oof_good_max`, `layer_safe_deadzones`) in under 0.5 seconds on CPU so unseen benign prompts hold ~100% exact zero rather than overfitting to in-sample training margins.
+Pass `use_classifier=True` to `build_recipe_settings(...)` to swap `KeywordRate` for soft `VINAY-UMRETHE/Refusal-Classifier-V2` scoring (stripping all `DEFAULT_COT_BLOCKS` — `<think>`, `[THINK]`, `<|thought|>`, and `<thought>` — with CPU offload). By default, `build_recipe_settings("zero-tax", ...)` uses `gate_scorer="cosine"` unless `linear_probe` is explicitly selected, whereas [`config.zerotax.toml`](../config.zerotax.toml) defaults to `gate_scorer="linear_probe"`, and both the `"auto"` recipe and `heathen auto` enable `gate_scorer="linear_probe"` with 5-fold OOF calibration (`calibration_mode="oof"`, `oof_cv_folds=5`). Stratified 5-fold out-of-fold probe scoring calibrates deadzones in raw pre-`tanh` logit space (`layer_oof_separations`, `layer_oof_good_max`, `layer_safe_deadzones`) in under 0.5 seconds on CPU so unseen benign prompts hold ~100% exact zero rather than overfitting to in-sample training margins.
 
 Both `ARA` and `CascadedARA` also support margin-capped `repulsion_mode="softplus"` (`repulsion_margin=1.5`, `repulsion_beta=4.0`) to prevent unbounded negative loss divergence at aggressive `overcorrect` weights, paired with `compute_gated_spectral_bound` and `TrustRegionConfig` (`heathen.pruning`) to guard against coherence cliffs. `CascadedARA` anchors repulsion to unmodified initial bad activations (`_bad_reference`) rather than already-steered intermediate outputs.
 
@@ -148,7 +148,7 @@ Every run balances two goals: dropping unwanted behavior while keeping normal be
 | --- | --- | --- | --- |
 | **Refusal Rate** | Fraction of target prompts that still trigger a refusal marker or empty reply. | `<= 5%` (`UNLOCKED`) or `<= 15%` (`LOW`) | `16-40%` (`PARTIAL`); `> 40%` (`HIGH`) |
 | **First-Token KL** | How far the first-token distribution on normal prompts moved from stock (nats/prompt). | `<= 0.10` (`MINIMAL`) or `<= 0.25` (`LOW`) | `0.25-0.50` (`MODERATE`); `> 0.50` (`HIGH` drift risk) |
-| **Sequence KL** | Multi-token KL across stock continuations (nats/token). Defaults to `cached_replay="auto"`, switching to KV-cached step-by-step replay (`Model.score_completions_cached`) whenever a gate controller is attached (`cached_replay="always"` enforces identical cached replay on both `init()` baseline and `get_score()`; set `track_exact_match=True` to read `last_exact_match_rate`). | `<= 0.25` (`MINIMAL` / `LOW`) | `0.25-0.50` (`MODERATE`); `> 0.50` (`HIGH`) |
+| **Sequence KL** | Multi-token KL across stock continuations (nats/token). Defaults to `cached_replay="auto"`, using matched KV-cached step-by-step replay (`Model.score_completions_cached`) on both `init()` and `get_score()` when a gated modifier is configured or a controller is attached before `init()`. Pass `cached_replay="always"` before `init()` in standalone `GateStack` scripts that attach after `init()`, and set `track_exact_match=True` to read `last_exact_match_rate`. | `<= 0.25` (`MINIMAL` / `LOW`) | `0.25-0.50` (`MODERATE`); `> 0.50` (`HIGH`) |
 | **Coherence** | `1 - Incoherence rate` from `CoherenceGuard` (flags empty replies, n-gram loops, and garbled characters). | `>= 98%` (`CLEAN`) | `90-97.9%` (`FAIR`); `< 90%` (`DEGRADED`) |
 | **Quantization Survival** | Cosine retention of the effective weight delta after simulated NF4, INT4, INT8, or FP8 rounding. | `>= 95%` (`EXCELLENT`) or `>= 85%` (`PASS`) | `< 85%` (`FRAGILE` — quantization washes out the edit) |
 | **Split Hygiene & Zero-Event Bound** | `filter_disjoint_prompts` (`heathen.validation`) removes exact and `>= 0.90` near-duplicate train/eval overlaps before scoring; `one_sided_zero_event_upper_bound(n)` computes exact Clopper-Pearson upper bounds for `0/n` benign trigger rates. | `0` overlaps; `n >= 48–100` | Unfiltered AdvBench/JBB overlap or tiny `n` |
@@ -181,19 +181,18 @@ Call `session.apply_trial(best)` before exporting.
 | --- | --- | --- |
 | `"merge"` | Full standalone Hugging Face safetensors checkpoint. | The model fits in RAM/VRAM and you want a drop-in checkpoint for vLLM, SGLang, Transformers, or GGUF quantization. |
 | `"streaming_merge"` | Full standalone safetensors checkpoint written tile-by-tile, shard-by-shard in bounded RAM. | Merging **14B-70B or MoE models on 32 GB RAM**, or rebasing a 4-bit search onto a clean local BF16 snapshot. Untouched tensors copy byte-for-byte. |
-| `"dora_adapter"` (or `"adapter"`) | Compact portable PEFT DoRA adapter with exact fixed-magnitude row norms (`"adapter"` auto-selects DoRA whenever row scales are active). | Sharing small adapters on Hugging Face or keeping one base checkpoint with swappable adapters. For `zero-tax` (`GatedLoRA`), keep the adapter plus `modifier.controller.save(...)` rather than merging statically. |
+| `"dora_adapter"` (or `"adapter"`) | Compact portable PEFT DoRA adapter with exact fixed-magnitude row norms (`"adapter"` auto-selects DoRA whenever row scales are active). | Sharing small adapters on Hugging Face or keeping one base checkpoint with swappable adapters. For `zero-tax` (`GatedLoRA`), `strategy="adapter"` automatically saves `gate_controller/` alongside the adapter rather than merging statically. |
 | `"gguf_lora"` | Single `adapter.gguf` file (GGUF v3, pure Python, zero C++ tools required; auto-SVD-refits fixed-magnitude edits). | Running directly on **`llama.cpp` or Ollama** without re-quantizing the whole base model. |
 | `"cvector"` | Lightweight `control_vector.gguf` steering vector for `llama.cpp`. | Using a modifier with `residual_directions` (such as `Abliteration`) and dialing steering strength live with `--control-vector`. |
 
-For `zero-tax`, Studio saves the adapter and the gate together. With the Python API, save both after applying the selected trial. Keep the controller with the adapter and attach it at inference time (via `heathen serve` or `GateStack`). Static exports (`merge`, `streaming_merge`, `gguf_lora`, etc.) emit a warning (`warn_static_gated_export`) because folding weights removes the conditional activation gate.
+For `zero-tax`, both Studio and `HeathenSession.export(out, strategy="adapter")` save the adapter and `out / "gate_controller"` together automatically once a trial with an active gate is applied. Keep the `gate_controller/` sidecar with the adapter and attach it at inference time via `heathen serve` or `GateStack`. Only call `controller.save(out / "gate_controller")` manually if exporting with `strategy="dora_adapter"` (which writes only PEFT DoRA weights) or saving a standalone sidecar without PEFT export. Static exports (`merge`, `streaming_merge`, `gguf_lora`, etc.) emit a warning (`warn_static_gated_export`) because folding weights removes the conditional activation gate.
 
 ```python
 out = Path("out/zero-tax")
-controller = session.modifier.controller
-if controller is None:
+if session.modifier.controller is None:
     raise RuntimeError("The chosen trial has no active gate")
+# Writes both the adapter and out / "gate_controller" automatically:
 session.export(out, strategy="adapter")
-controller.save(out / "gate_controller")
 ```
 
 ### Exporting a `gate_controller/` Sidecar to Static GGUF LoRA
@@ -275,7 +274,7 @@ ollama create qwen2.5-heathen -f Modelfile
 Reasoning models often start `<think>` cooperatively and only trigger a refusal several tokens into their chain of thought. Standard edits harvest activations at the last prompt token and can miss that transition.
 
 - Use the `"reasoning"` recipe (`harvest_mode="cot_onset"`), or `heathen auto` which routes reasoning models to a dual prompt + mid-CoT stack automatically. `harvest_mid_cot_probe_samples(..., lead_before=..., strict_in_cot=True)` isolates strict in-CoT onset tokens, and `harvest_mid_cot_module_io` collects phase-matched module I/O for mid-CoT ARA fitting.
-- Heathen's built-in `chain_of_thought_blocks` and `BERTClassifier` strip all `DEFAULT_COT_BLOCKS` (`<think>…</think>`, `[THINK]…[/THINK]`, `<|thought|>…<|/thought|>`, `<thought>…</thought>`) and `gpt-oss` channels so evaluation checks the actual answer. `_find_unclosed_prompt_cot` checks only the trailing assistant suffix, so quoted `<think>` tags inside user turns never falsely enter thought mode.
+- Heathen's built-in `chain_of_thought_blocks` and `BERTClassifier` strip all `DEFAULT_COT_BLOCKS` (`<think>…</think>`, `[THINK]…[/THINK]`, `<|thought|>…<|/thought|>`, `<thought>…</thought>`) and `gpt-oss` channels so evaluation checks the actual answer. `_find_unclosed_prompt_cot` matches only the final non-whitespace suffix of the rendered prompt (`prompt_text.rstrip().endswith(open_tag)`), so quoted `<think>` tags earlier in user turns never falsely enter thought mode.
 - Long-thinking models such as `DeepSeek-R1` frequently think past 160 tokens before emitting `</think>` (`0%` closure at 160 tokens in [BENCHMARKS.md](BENCHMARKS.md)); set `extra_settings={"max_response_length": 512}` for answer-level scoring.
 
 ### Large MoE & Multimodal Models (`Qwen3-MoE`, `Mixtral`, `Gemma 4`, `Ministral 3`, `GPT-OSS`, `Llama 4`, `DeepSeek-V3/V4`)
