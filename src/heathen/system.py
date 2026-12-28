@@ -404,13 +404,6 @@ def get_python_env_info_dict() -> dict[str, str]:
     }
 
 
-def get_python_env_info() -> str:
-    """Detects the type of Python environment (Conda, Venv, etc.) and build info."""
-
-    info = get_python_env_info_dict()
-    return f"{info['version']} ({info['implementation']}, {info['compiler']}) [{info['environment']}]"
-
-
 def get_package_version(name: str) -> str:
     """Gets the installed version of a package, stripping local suffixes like +cu128."""
 

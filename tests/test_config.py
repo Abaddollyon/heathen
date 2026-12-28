@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from heathen.config import ScorerConfig, Settings
+from heathen.config import ModifierConfig, ScorerConfig, Settings
 
 
 class ScorerConfigTests(unittest.TestCase):
@@ -50,6 +50,31 @@ class ScorerConfigTests(unittest.TestCase):
                 optimization="minimize",
                 instance_name="small.name",
             )
+
+    def test_modifier_config_shares_instance_name_validation_and_keeps_descriptions(
+        self,
+    ) -> None:
+        config = ModifierConfig(
+            plugin="heathen.modifiers.ara.ARA",
+            instance_name="pass-1",
+        )
+        self.assertEqual(config.instance_name, "pass-1")
+
+        with self.assertRaises(ValidationError):
+            ModifierConfig(plugin="heathen.modifiers.ara.ARA", instance_name="   ")
+        with self.assertRaisesRegex(ValidationError, "whitespace is not allowed"):
+            ModifierConfig(plugin="heathen.modifiers.ara.ARA", instance_name="a b")
+        with self.assertRaisesRegex(ValidationError, "'\\.' is not allowed"):
+            ModifierConfig(plugin="heathen.modifiers.ara.ARA", instance_name="a.b")
+
+        self.assertIn(
+            "[scorer.<ClassName>_<instance_name>]",
+            ScorerConfig.model_fields["instance_name"].description or "",
+        )
+        self.assertIn(
+            "[modifier.<ClassName>_<instance_name>]",
+            ModifierConfig.model_fields["instance_name"].description or "",
+        )
 
 
 class ModelValidateInitOnlyTests(unittest.TestCase):
@@ -205,6 +230,31 @@ class ConfigFileSelectionTests(unittest.TestCase):
             finally:
                 os.chdir(previous_directory)
             self.assertEqual(settings.n_trials, 37)
+
+    def test_heathen_config_file_takes_precedence_over_heretic_config_file(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "new.toml").write_text("n_trials = 51\n")
+            Path(directory, "legacy.toml").write_text("n_trials = 37\n")
+            environment = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith(("HEATHEN_", "HERETIC_"))
+            }
+            environment["HEATHEN_CONFIG_FILE"] = "new.toml"
+            environment["HERETIC_CONFIG_FILE"] = "legacy.toml"
+            previous_directory = os.getcwd()
+            os.chdir(directory)
+            try:
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch("sys.argv", ["heathen"]),
+                ):
+                    settings = Settings(model="dummy")
+            finally:
+                os.chdir(previous_directory)
+            self.assertEqual(settings.n_trials, 51)
 
 
 class SettingsUploadTagsTests(unittest.TestCase):

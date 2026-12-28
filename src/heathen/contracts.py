@@ -58,17 +58,6 @@ class CompletionRecord:
     stop_reason: Literal["eos", "max_new_tokens"]
 
 
-@dataclass(frozen=True)
-class CaptureReport:
-    """Explicit residual-stream target coverage and skip accounting."""
-
-    discovered: int
-    targeted: int
-    observed: int
-    skipped_reasons: dict[str, int] = field(default_factory=dict)
-    untargeted_parameters: list[str] = field(default_factory=list)
-
-
 TargetKind = Literal["linear", "fused_expert_param"]
 
 

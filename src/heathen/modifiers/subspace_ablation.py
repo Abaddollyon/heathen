@@ -10,11 +10,10 @@ import math
 
 import torch
 from optuna import Trial
-from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt
+from pydantic import Field, NonNegativeInt, PositiveInt
 from torch import Tensor
 
-from heathen.config import DatasetSpecification, SingleDatasetSpecification
-from heathen.modifier import Context, Modifier
+from heathen.modifier import Context, Modifier, PromptPairSettings
 from heathen.modifiers.abliteration import Parameters
 from heathen.modifiers.leace import (
     apply_projection,
@@ -25,25 +24,7 @@ from heathen.modifiers.leace import (
 from heathen.utils import print
 
 
-class Settings(BaseModel):
-    good_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmless_alpaca",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce desirable responses.",
-    )
-
-    bad_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmful_behaviors",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce undesirable responses.",
-    )
-
+class Settings(PromptPairSettings):
     subspace_rank: PositiveInt = Field(
         default=4,
         description=(

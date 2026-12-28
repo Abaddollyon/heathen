@@ -153,10 +153,6 @@ class TqdmShim(tqdm.tqdm):
         if getattr(self, "disable", False) and self.rich_task_id is not None:
             self.close()
 
-    @property
-    def rich_progress(self) -> Progress | None:
-        return self._coordinator.progress
-
     def display(self, msg: str | None = None, pos: int | None = None) -> bool | None:
         with self._coordinator.lock:
             task_id = getattr(self, "rich_task_id", None)

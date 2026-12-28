@@ -615,5 +615,103 @@ class ExportStrategyTests(unittest.TestCase):
         self.assertNotIn("reserved GGUF LoRA strategy identifier", toml_text)
 
 
+class SharedUtilityAndCleanupTests(unittest.TestCase):
+    def test_unwrap_nn_module_infer_device_and_canonical_name(self) -> None:
+        from heathen.utils import (
+            canonical_module_name,
+            infer_model_device,
+            unwrap_nn_module,
+        )
+
+        base = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=24,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+            )
+        ).eval()
+        peft_model = get_peft_model(
+            base,
+            LoraConfig(
+                r=2,
+                lora_alpha=2,
+                target_modules=["o_proj"],
+                bias="none",
+                task_type="CAUSAL_LM",
+            ),
+        )
+        wrapper = SimpleNamespace(model=peft_model)
+
+        self.assertIs(unwrap_nn_module(base), base)
+        self.assertIs(unwrap_nn_module(peft_model), peft_model)
+        self.assertIs(unwrap_nn_module(wrapper), peft_model)
+        self.assertIs(unwrap_nn_module(peft_model, strip_peft=True), base)
+        self.assertIs(unwrap_nn_module(wrapper, strip_peft=True), base)
+        with self.assertRaises(TypeError):
+            unwrap_nn_module(object())
+
+        self.assertEqual(infer_model_device(base), torch.device("cpu"))
+        meta_mod = torch.nn.Linear(4, 4, device="meta")
+        self.assertEqual(infer_model_device(meta_mod), torch.device("cpu"))
+
+        self.assertEqual(
+            canonical_module_name("base_model.model.model.layers.0.self_attn.o_proj"),
+            "model.layers.0.self_attn.o_proj",
+        )
+        self.assertEqual(
+            canonical_module_name("base_model.model.base_model.model.layers.0.o_proj"),
+            "layers.0.o_proj",
+        )
+        self.assertEqual(
+            canonical_module_name("model.layers.0.mlp.down_proj"),
+            "model.layers.0.mlp.down_proj",
+        )
+
+    def test_prompt_pair_settings_and_loader(self) -> None:
+        from heathen.config import InitOnlySettings, SingleDatasetSpecification
+        from heathen.modifier import PromptPairSettings, load_good_bad_prompts
+        from heathen.plugin import Context
+        from heathen.utils import Prompt
+
+        settings = PromptPairSettings()
+        assert isinstance(settings.good_prompts, SingleDatasetSpecification)
+        assert isinstance(settings.bad_prompts, SingleDatasetSpecification)
+        self.assertEqual(settings.good_prompts.dataset, "mlabonne/harmless_alpaca")
+        self.assertEqual(settings.bad_prompts.dataset, "mlabonne/harmful_behaviors")
+
+        ctx = Context(settings=InitOnlySettings(model="dummy"), model=cast(Model, None))
+        good = [Prompt(system="", user="g1")]
+        bad = [Prompt(system="", user="b1")]
+        with patch.object(ctx, "load_prompts", side_effect=[good, bad]):
+            loaded_good, loaded_bad = load_good_bad_prompts(
+                ctx, settings, method_name="Demo"
+            )
+        self.assertEqual(loaded_good, good)
+        self.assertEqual(loaded_bad, bad)
+
+        with (
+            patch.object(ctx, "load_prompts", side_effect=[[], bad]),
+            self.assertRaisesRegex(ValueError, "Demo requires nonempty good and bad"),
+        ):
+            load_good_bad_prompts(ctx, settings, method_name="Demo")
+
+    def test_dead_symbols_removed_and_v2_compat_aliases_preserved(self) -> None:
+        from heathen import composite, contracts, progress, pruning, system
+
+        self.assertFalse(hasattr(contracts, "CaptureReport"))
+        self.assertFalse(hasattr(system, "get_python_env_info"))
+        self.assertFalse(hasattr(composite.NamespacedTrial, "wrapped_trial"))
+        self.assertFalse(hasattr(progress.TqdmShim, "rich_progress"))
+        self.assertFalse(hasattr(pruning.HybridQmcTpeSampler, "tpe_sampler"))
+        self.assertTrue(hasattr(pruning.HybridQmcTpeSampler, "qmc_sampler"))
+
+        # Documented / external v2 compatibility aliases stay intact.
+        self.assertIs(system.HereticVersionInfo, system.HeathenVersionInfo)
+        self.assertIs(system.get_heretic_version_info, system.get_heathen_version_info)
+
+
 if __name__ == "__main__":
     unittest.main()

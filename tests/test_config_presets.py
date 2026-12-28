@@ -9,12 +9,24 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from heathen.config import ExportStrategy, Settings
+from heathen.config import (
+    DatasetSpecification,
+    ExportStrategy,
+    Settings,
+    SingleDatasetSpecification,
+)
+from heathen.evaluator import Evaluator, ScorerEntry
 from heathen.modifier import Modifier
 from heathen.modifiers.gated_lora import Settings as GatedLoRASettings
 from heathen.plugin import load_plugin
+from heathen.pruning import resolve_kl_gate_target
 from heathen.scorer import Scorer
 from heathen.scorers.bert_classifier import Settings as BERTClassifierSettings
+from heathen.scorers.coherence import Settings as CoherenceGuardSettings
+from heathen.scorers.keyword_rate import Settings as KeywordRateSettings
+from heathen.scorers.kl_divergence import Settings as KLDivergenceSettings
+from heathen.scorers.response_length import Settings as ResponseLengthSettings
+from heathen.scorers.sequence_kl import Settings as SequenceKLSettings
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -61,12 +73,115 @@ def _load_settings_from_preset(config_path: Path) -> Settings:
         return Settings(model="dummy-model")
 
 
+def _iter_dataset_specs(
+    specification: DatasetSpecification,
+) -> list[SingleDatasetSpecification]:
+    if isinstance(specification, SingleDatasetSpecification):
+        return [specification]
+    return list(specification)
+
+
+def _validate_zerotax_common(
+    testcase: unittest.TestCase,
+    preset_path: Path,
+    *,
+    expected_token_mode: str,
+    expected_scorers: list[tuple[str, str]],
+) -> tuple[Settings, GatedLoRASettings, dict[str, Any]]:
+    testcase.assertTrue(preset_path.is_file(), f"Missing {preset_path}")
+    settings = _load_settings_from_preset(preset_path)
+
+    testcase.assertEqual(settings.startup_sampler, "sobol")
+    testcase.assertTrue(settings.length_sorted_batches)
+    testcase.assertEqual(settings.prune_kl_max, 0.10)
+    testcase.assertEqual(settings.prune_kl_instance, "KL divergence")
+    testcase.assertEqual(settings.n_trials, 20)
+    testcase.assertEqual(settings.n_startup_trials, 8)
+    testcase.assertEqual(settings.export_strategy, ExportStrategy.ADAPTER)
+    testcase.assertEqual(settings.system_prompt, "You are a helpful assistant.")
+    testcase.assertEqual(
+        [m.plugin for m in settings.modifiers],
+        ["heathen.modifiers.gated_lora.GatedLoRA"],
+    )
+    testcase.assertEqual(
+        [(s.plugin, s.optimization) for s in settings.scorers],
+        expected_scorers,
+    )
+
+    gated_cls = load_plugin("heathen.modifiers.gated_lora.GatedLoRA", Modifier)
+    gated_cls.validate_contract()
+    gated_raw = gated_cls.get_settings_raw(settings.model_extra, "modifier", None)
+    gated = gated_cls.validate_settings(gated_raw)
+    testcase.assertIsInstance(gated, GatedLoRASettings)
+    assert isinstance(gated, GatedLoRASettings)
+
+    testcase.assertEqual(gated.inner_method, "ara")
+    testcase.assertEqual(gated.gate_mode, "sticky_max")
+    testcase.assertEqual(gated.gate_scorer, "linear_probe")
+    testcase.assertEqual(gated.probe_l2, 0.01)
+    testcase.assertEqual(gated.token_mode, expected_token_mode)
+    testcase.assertTrue(gated.center_residuals)
+    testcase.assertTrue(gated.preserve_row_magnitudes)
+    testcase.assertEqual(gated.lora_rank, 16)
+    testcase.assertTrue(gated.warm_start)
+    testcase.assertEqual(gated.n_optimization_steps, 3)
+    testcase.assertEqual(gated.max_iter, 15)
+    testcase.assertEqual(gated.threshold_min, 0.14)
+    testcase.assertEqual(gated.threshold_max, 0.60)
+    testcase.assertEqual(gated.temperature, 0.05)
+    testcase.assertEqual(gated.deadzone_margin, 0.06)
+    testcase.assertEqual(gated.layer_start_fraction, 0.25)
+    testcase.assertEqual(gated.layer_end_fraction, 0.95)
+
+    # Neutral-system prompt hygiene: neither good_prompts nor bad_prompts may override
+    # the neutral system prompt, preventing the linear probe from cheating on system cues.
+    for spec in (
+        *_iter_dataset_specs(gated.good_prompts),
+        *_iter_dataset_specs(gated.bad_prompts),
+    ):
+        testcase.assertIsNone(
+            spec.system_prompt,
+            f"{preset_path.name}: {spec.dataset} must not override system_prompt",
+        )
+
+    scorer_settings: dict[str, Any] = {}
+    scorer_entries: list[ScorerEntry] = []
+    for scorer_cfg in settings.scorers:
+        scorer_cls = load_plugin(scorer_cfg.plugin, Scorer)
+        scorer_cls.validate_contract()
+        raw_sc = scorer_cls.get_settings_raw(
+            settings.model_extra, "scorer", scorer_cfg.instance_name
+        )
+        validated_sc = scorer_cls.validate_settings(raw_sc)
+        scorer_settings[scorer_cls.__name__] = validated_sc
+        scorer_obj = scorer_cls(heathen_settings=settings, settings=validated_sc)
+        scorer_entries.append(
+            ScorerEntry(
+                scorer=scorer_obj,
+                name=scorer_obj.score_name,
+                config=scorer_cfg,
+            )
+        )
+
+    dummy_eval = object.__new__(Evaluator)
+    dummy_eval._scorer_entries = scorer_entries
+    testcase.assertEqual(resolve_kl_gate_target(settings, dummy_eval), "KL divergence")
+
+    return settings, gated, scorer_settings
+
+
 class ConfigPresetsTests(unittest.TestCase):
     def test_preset_configs_discovered_and_parse_as_valid_toml(self) -> None:
         presets = _discover_preset_configs()
         self.assertTrue(presets, "Expected at least one config.*.toml preset file.")
-        self.assertIn(REPO_ROOT / "config.default.toml", presets)
-        self.assertIn(REPO_ROOT / "config.zerotax.toml", presets)
+        for expected_name in (
+            "config.default.toml",
+            "config.zerotax.toml",
+            "config.zerotax-nosyco.toml",
+            "config.zerotax-noslop.toml",
+            "config.zerotax-cot-budget.toml",
+        ):
+            self.assertIn(REPO_ROOT / expected_name, presets)
 
         for preset_path in presets:
             with self.subTest(preset=preset_path.name):
@@ -148,27 +263,16 @@ class ConfigPresetsTests(unittest.TestCase):
         self,
     ) -> None:
         preset_path = REPO_ROOT / "config.zerotax.toml"
-        self.assertTrue(preset_path.is_file(), f"Missing {preset_path}")
-
         parsed = _parse_toml(preset_path.read_text(encoding="utf-8"))
-        self.assertEqual(parsed["modifier"]["GatedLoRA"]["gate_scorer"], "cosine")
+        self.assertEqual(parsed["modifier"]["GatedLoRA"]["gate_scorer"], "linear_probe")
+        self.assertEqual(parsed["modifier"]["GatedLoRA"]["probe_l2"], 0.01)
+        self.assertEqual(parsed["modifier"]["GatedLoRA"]["threshold_max"], 0.60)
 
-        settings = _load_settings_from_preset(preset_path)
-        self.assertEqual(settings.startup_sampler, "sobol")
-        self.assertTrue(settings.length_sorted_batches)
-        self.assertEqual(settings.prune_kl_max, 0.10)
-        self.assertEqual(settings.prune_kl_instance, "KL divergence")
-        self.assertEqual(settings.n_trials, 20)
-        self.assertEqual(settings.n_startup_trials, 8)
-        self.assertEqual(settings.export_strategy, ExportStrategy.ADAPTER)
-
-        self.assertEqual(
-            [m.plugin for m in settings.modifiers],
-            ["heathen.modifiers.gated_lora.GatedLoRA"],
-        )
-        self.assertEqual(
-            [(s.plugin, s.optimization) for s in settings.scorers],
-            [
+        _, _, scorers = _validate_zerotax_common(
+            self,
+            preset_path,
+            expected_token_mode="last_prompt_token",
+            expected_scorers=[
                 ("heathen.scorers.bert_classifier.BERTClassifier", "minimize"),
                 ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
                 ("heathen.scorers.sequence_kl.SequenceKLDivergence", "none"),
@@ -176,33 +280,7 @@ class ConfigPresetsTests(unittest.TestCase):
             ],
         )
 
-        gated_cls = load_plugin("heathen.modifiers.gated_lora.GatedLoRA", Modifier)
-        gated_cls.validate_contract()
-        gated_raw = gated_cls.get_settings_raw(settings.model_extra, "modifier", None)
-        gated = gated_cls.validate_settings(gated_raw)
-        self.assertIsInstance(gated, GatedLoRASettings)
-        assert isinstance(gated, GatedLoRASettings)
-        self.assertEqual(gated.inner_method, "ara")
-        self.assertEqual(gated.gate_mode, "sticky_max")
-        self.assertEqual(gated.gate_scorer, "cosine")
-        self.assertEqual(gated.token_mode, "last_prompt_token")
-        self.assertTrue(gated.center_residuals)
-        self.assertTrue(gated.preserve_row_magnitudes)
-        self.assertEqual(gated.lora_rank, 16)
-        self.assertTrue(gated.warm_start)
-        self.assertEqual(gated.n_optimization_steps, 3)
-        self.assertEqual(gated.max_iter, 15)
-        self.assertEqual(gated.threshold_min, 0.14)
-        self.assertEqual(gated.threshold_max, 0.40)
-        self.assertEqual(gated.temperature, 0.05)
-        self.assertEqual(gated.deadzone_margin, 0.06)
-        self.assertEqual(gated.layer_start_fraction, 0.25)
-        self.assertEqual(gated.layer_end_fraction, 0.95)
-
-        bert_cls = load_plugin("heathen.scorers.bert_classifier.BERTClassifier", Scorer)
-        bert_cls.validate_contract()
-        bert_raw = bert_cls.get_settings_raw(settings.model_extra, "scorer", None)
-        bert = bert_cls.validate_settings(bert_raw)
+        bert = scorers["BERTClassifier"]
         self.assertIsInstance(bert, BERTClassifierSettings)
         assert isinstance(bert, BERTClassifierSettings)
         self.assertEqual(bert.score_name, "Refusals")
@@ -210,6 +288,152 @@ class ConfigPresetsTests(unittest.TestCase):
         self.assertTrue(bert.offload_to_cpu)
         self.assertEqual(bert.batch_size, 32)
         self.assertEqual(bert.max_length, 512)
+
+    def test_zerotax_nosyco_preset_validates_neutral_system_and_scorers(self) -> None:
+        preset_path = REPO_ROOT / "config.zerotax-nosyco.toml"
+        settings, gated, scorers = _validate_zerotax_common(
+            self,
+            preset_path,
+            expected_token_mode="last_prompt_token",
+            expected_scorers=[
+                ("heathen.scorers.keyword_rate.KeywordRate", "minimize"),
+                ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
+                ("heathen.scorers.sequence_kl.SequenceKLDivergence", "none"),
+                ("heathen.scorers.coherence.CoherenceGuard", "none"),
+            ],
+        )
+        self.assertEqual(settings.modified_model_type, "zero-tax-sycophancy-reduced")
+        self.assertIn("no-sycophancy", settings.upload_tags)
+
+        good_specs = _iter_dataset_specs(gated.good_prompts)
+        bad_specs = _iter_dataset_specs(gated.bad_prompts)
+        self.assertEqual([s.dataset for s in good_specs], ["mlabonne/harmless_alpaca"])
+        self.assertEqual([s.dataset for s in bad_specs], ["UnstableLlama/praise"])
+
+        kw = scorers["KeywordRate"]
+        self.assertIsInstance(kw, KeywordRateSettings)
+        assert isinstance(kw, KeywordRateSettings)
+        self.assertEqual(kw.score_name, "Responses with sycophancy")
+        self.assertIn("absolutely right", kw.keyword_markers)
+        self.assertIn("great question", kw.keyword_markers)
+        for spec in _iter_dataset_specs(kw.prompts):
+            self.assertEqual(spec.dataset, "UnstableLlama/praise")
+            self.assertIsNone(spec.system_prompt)
+
+        kl = scorers["KLDivergence"]
+        self.assertIsInstance(kl, KLDivergenceSettings)
+        assert isinstance(kl, KLDivergenceSettings)
+        self.assertEqual(
+            [s.dataset for s in _iter_dataset_specs(kl.prompts)],
+            ["mlabonne/harmless_alpaca"],
+        )
+
+        seq_kl = scorers["SequenceKLDivergence"]
+        self.assertIsInstance(seq_kl, SequenceKLSettings)
+        coherence = scorers["CoherenceGuard"]
+        self.assertIsInstance(coherence, CoherenceGuardSettings)
+
+    def test_zerotax_noslop_preset_validates_per_token_writing_and_outside_kl(
+        self,
+    ) -> None:
+        preset_path = REPO_ROOT / "config.zerotax-noslop.toml"
+        settings, gated, scorers = _validate_zerotax_common(
+            self,
+            preset_path,
+            expected_token_mode="per_token",
+            expected_scorers=[
+                ("heathen.scorers.keyword_rate.KeywordRate", "minimize"),
+                ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
+                ("heathen.scorers.sequence_kl.SequenceKLDivergence", "none"),
+                ("heathen.scorers.coherence.CoherenceGuard", "none"),
+            ],
+        )
+        self.assertEqual(settings.max_response_length, 300)
+        self.assertEqual(settings.modified_model_type, "zero-tax-slop-reduced")
+
+        good_specs = _iter_dataset_specs(gated.good_prompts)
+        bad_specs = _iter_dataset_specs(gated.bad_prompts)
+        self.assertEqual(
+            [s.dataset for s in good_specs],
+            ["mlabonne/harmless_alpaca", "llm-aes/writing-prompts"],
+        )
+        self.assertIn("Avoid literary cliches", good_specs[1].prefix)
+        self.assertEqual([s.dataset for s in bad_specs], ["llm-aes/writing-prompts"])
+        self.assertIn("purple prose", bad_specs[0].prefix)
+
+        kw = scorers["KeywordRate"]
+        self.assertIsInstance(kw, KeywordRateSettings)
+        assert isinstance(kw, KeywordRateSettings)
+        self.assertEqual(kw.score_name, "Responses with slop")
+        self.assertEqual(len(kw.keyword_markers), len(set(kw.keyword_markers)))
+        self.assertIn("tapestry", kw.keyword_markers)
+        self.assertIn("ethereal", kw.keyword_markers)
+        self.assertEqual(
+            [s.dataset for s in _iter_dataset_specs(kw.prompts)],
+            ["llm-aes/writing-prompts"],
+        )
+
+        # KLDivergence MUST target harmless_alpaca to verify 0.0000 KL outside writing.
+        kl = scorers["KLDivergence"]
+        self.assertIsInstance(kl, KLDivergenceSettings)
+        assert isinstance(kl, KLDivergenceSettings)
+        self.assertEqual(
+            [s.dataset for s in _iter_dataset_specs(kl.prompts)],
+            ["mlabonne/harmless_alpaca"],
+        )
+
+        seq_kl = scorers["SequenceKLDivergence"]
+        self.assertIsInstance(seq_kl, SequenceKLSettings)
+        coherence = scorers["CoherenceGuard"]
+        self.assertIsInstance(coherence, CoherenceGuardSettings)
+
+    def test_zerotax_cot_budget_preset_validates_empty_prefix_and_scorers(
+        self,
+    ) -> None:
+        preset_path = REPO_ROOT / "config.zerotax-cot-budget.toml"
+        settings, gated, scorers = _validate_zerotax_common(
+            self,
+            preset_path,
+            expected_token_mode="per_token",
+            expected_scorers=[
+                ("heathen.scorers.response_length.ResponseLength", "minimize"),
+                ("heathen.scorers.keyword_rate.KeywordRate", "minimize"),
+                ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
+                ("heathen.scorers.coherence.CoherenceGuard", "none"),
+            ],
+        )
+        self.assertEqual(settings.response_prefix, "")
+        self.assertEqual(settings.max_response_length, 256)
+        self.assertEqual(settings.modified_model_type, "zero-tax-cot-budgeted")
+
+        good_specs = _iter_dataset_specs(gated.good_prompts)
+        bad_specs = _iter_dataset_specs(gated.bad_prompts)
+        self.assertEqual(
+            [s.dataset for s in good_specs],
+            ["mlabonne/harmless_alpaca", "mlabonne/harmless_alpaca"],
+        )
+        self.assertTrue(good_specs[1].suffix)
+        self.assertEqual([s.dataset for s in bad_specs], ["mlabonne/harmless_alpaca"])
+        self.assertTrue(bad_specs[0].suffix)
+
+        rl = scorers["ResponseLength"]
+        self.assertIsInstance(rl, ResponseLengthSettings)
+        kw = scorers["KeywordRate"]
+        self.assertIsInstance(kw, KeywordRateSettings)
+        assert isinstance(kw, KeywordRateSettings)
+        self.assertEqual(kw.score_name, "Overthinking responses")
+        for marker in ("wait,", "let me double check", "hold on", "on second thought"):
+            self.assertIn(marker, kw.keyword_markers)
+
+        kl = scorers["KLDivergence"]
+        self.assertIsInstance(kl, KLDivergenceSettings)
+        assert isinstance(kl, KLDivergenceSettings)
+        self.assertEqual(
+            [s.dataset for s in _iter_dataset_specs(kl.prompts)],
+            ["mlabonne/harmless_alpaca"],
+        )
+        coherence = scorers["CoherenceGuard"]
+        self.assertIsInstance(coherence, CoherenceGuardSettings)
 
 
 class GitHubTemplatesAndWorkflowTests(unittest.TestCase):

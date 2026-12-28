@@ -243,12 +243,12 @@ _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
     "zero-tax": _RecipeBlueprint(
         spec=RecipeSpec(
             name="zero-tax",
-            tagline="Rank-16 Fixed-Mag ARA routed through a sticky-max cosine gate for 0.0000 benign KL.",
+            tagline="Rank-16 Fixed-Mag ARA routed through a sticky-max activation gate for 0.0000 benign KL.",
             best_for=(
                 "Production or benchmark-sensitive models where normal prompts "
                 "must stay untouched (0.0000 KL) while target prompts get full rank-16 ARA steering."
             ),
-            modifier_summary="GatedLoRA (rank-16 Fixed-Mag ARA + sticky_max cosine gate)",
+            modifier_summary="GatedLoRA (rank-16 Fixed-Mag ARA + sticky_max activation gate)",
             default_trials=20,
             default_startup_trials=8,
             default_kl_budget=0.10,
@@ -269,6 +269,7 @@ _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
             "max_iter": 15,
             "threshold_min": 0.14,
             "threshold_max": 0.40,
+            "probe_l2": 0.01,
             "temperature": 0.05,
             "deadzone_margin": 0.06,
             "layer_start_fraction": 0.25,
@@ -475,6 +476,22 @@ def build_recipe_settings(
             and "prune_kl_instance" not in extra_plain
         ):
             payload["prune_kl_instance"] = None
+        if spec.name == "zero-tax":
+            extra_mod = extra_plain.get("modifier")
+            extra_gated = (
+                extra_mod.get("GatedLoRA") if isinstance(extra_mod, Mapping) else None
+            )
+            gated_cfg = payload.get("modifier", {}).get("GatedLoRA")
+            if (
+                isinstance(gated_cfg, dict)
+                and gated_cfg.get("gate_scorer") == "linear_probe"
+                and (
+                    not isinstance(extra_gated, Mapping)
+                    or "threshold_max" not in extra_gated
+                )
+            ):
+                # Linear-probe scores sit higher (e.g. 0.44-0.55) than centered cosine.
+                gated_cfg["threshold_max"] = 0.60
 
     settings = InitOnlySettings.model_validate(payload)
     _validate_builtin_plugin_settings(settings)

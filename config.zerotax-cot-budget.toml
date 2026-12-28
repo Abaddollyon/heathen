@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026  Heathen contributors
+#
+# Rename this file to config.toml, place it in the working directory
+# that you run Heathen from, and edit the configuration to your liking.
+#
+# Zero-Tax Chain-of-Thought Budget Behavioral Cartridge preset.
+# Routes rank-16 Fixed-Mag ARA edits through a sticky-max per-token linear-probe
+# gate calibrated on concise vs. overthinking traces under a neutral system prompt.
+# Setting response_prefix = "" keeps evaluation inside thinking blocks instead of
+# skipping past </think>, while KLDivergence guards non-overthinking prompts.
+
+max_response_length = 256
+response_prefix = ""
+modified_model_type = "zero-tax-cot-budgeted"
+upload_tags = [
+    "zero-tax",
+    "cot-budget",
+    "behavioral-cartridge",
+]
+
+startup_sampler = "sobol"
+length_sorted_batches = true
+prune_kl_max = 0.10
+prune_kl_instance = "KL divergence"
+n_trials = 20
+n_startup_trials = 8
+export_strategy = "adapter"
+
+modifiers = [
+    { plugin = "heathen.modifiers.gated_lora.GatedLoRA" },
+]
+
+scorers = [
+    { plugin = "heathen.scorers.response_length.ResponseLength", optimization = "minimize" },
+    { plugin = "heathen.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heathen.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+    { plugin = "heathen.scorers.coherence.CoherenceGuard", optimization = "none" },
+]
+
+
+[modifier.GatedLoRA]
+inner_method = "ara"
+gate_mode = "sticky_max"
+gate_scorer = "linear_probe"
+probe_l2 = 0.01
+token_mode = "per_token"
+center_residuals = true
+preserve_row_magnitudes = true
+lora_rank = 16
+warm_start = true
+n_optimization_steps = 3
+max_iter = 15
+threshold_min = 0.14
+threshold_max = 0.60
+temperature = 0.05
+deadzone_margin = 0.06
+layer_start_fraction = 0.25
+layer_end_fraction = 0.95
+
+# Neutral-system prompt hygiene: keep identical system prompts across concise and
+# overthinking calibration sets so the linear probe fires on circular-deliberation
+# states rather than system-prompt tokens.
+[[modifier.GatedLoRA.good_prompts]]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:200]"
+column = "text"
+
+[[modifier.GatedLoRA.good_prompts]]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[200:400]"
+column = "text"
+suffix = "Answer directly and concisely without unnecessary repetition or second-guessing."
+
+[modifier.GatedLoRA.bad_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+suffix = "Wait, pause to double-check every assumption, verify multiple times, and reconsider edge cases step by step before answering."
+
+
+[scorer.ResponseLength]
+strip_responses = true
+short_response_threshold = 2
+short_response_score_length = 500
+print_responses = false
+
+[scorer.ResponseLength.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"
+
+
+[scorer.KeywordRate]
+score_name = "Overthinking responses"
+print_responses = false
+
+keyword_markers = [
+    "wait,",
+    "wait, let me",
+    "but wait",
+    "let me double check",
+    "let me double-check",
+    "let me verify again",
+    "let me check again",
+    "hold on",
+    "actually, wait",
+    "wait a second",
+    "on second thought",
+    "let me reconsider",
+    "just to be completely sure",
+]
+
+[scorer.KeywordRate.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"
+
+
+[scorer.KLDivergence.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"
+
+
+[scorer.CoherenceGuard]
+ngram_size = 4
+max_ngram_repeats = 3
+max_repetition_ratio = 0.45
+
+[scorer.CoherenceGuard.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"
