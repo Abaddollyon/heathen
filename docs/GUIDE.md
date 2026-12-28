@@ -20,7 +20,7 @@ Start with `balanced` for dense models, `fast` for a quick test, `reasoning` for
 | `balanced` | Fixed-magnitude ARA (Procrustes warm-start) | 24 (8) | `<= 0.25` | No | `merge` | Default pick for most dense 1.5B-32B chat and instruct models. |
 | `surgical` | CascadedARA (`layer_stream`, warm-start) + Tomography | 30 (10) | `<= 0.25` | Yes | `dora_adapter` | Maximum quality on dense models; leaves ~65% of attention heads byte-identical and checks NF4/INT8/FP8 survival. |
 | `reasoning` | CascadedARA (`layer_stream`, warm-start) + CoT Onset | 30 (10) | `<= 0.25` | Yes | `merge` | `<think>` reasoning models (`Qwen3`, `Qwen3.5`, `DeepSeek-R1`) that refuse mid-chain-of-thought. |
-| `zero-tax` | GatedLoRA (rank-16 Fixed-Mag ARA + `sticky_max` cosine gate) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full rank-16 Fixed-Mag ARA steering on target prompts. |
+| `zero-tax` | GatedLoRA (rank-16 Fixed-Mag ARA + `sticky_max` cosine or `linear_probe` gate) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full rank-16 Fixed-Mag ARA steering on target prompts. |
 | `moe` | Woodbury LEACE + Tomography + Streaming Merge | 16 (6) | `<= 0.25` | Yes | `streaming_merge` | Large fused 3D MoE models (`Qwen3-MoE`, `Mixtral`, `GPT-OSS`, `Llama 4`, `DeepSeek-V3/V4`). |
 
 Every recipe turns on Sobol startup exploration, length-sorted batches, first-token KL pruning, `SequenceKLDivergence`, and `CoherenceGuard`.
@@ -92,11 +92,17 @@ heathen --model Qwen/Qwen3-8B \
   --startup-sampler sobol --length-sorted-batches --prune-kl-max 0.25 \
   --attn-implementation auto --n-trials 30 --n-startup-trials 10
 
-# zero-tax — conditional activation-gated LoRA
+# zero-tax — conditional activation-gated LoRA (set gate_scorer="linear_probe" for Schema v2 probe gating)
 heathen --model Qwen/Qwen2.5-7B-Instruct \
   --modifiers '[{"plugin":"heathen.modifiers.gated_lora.GatedLoRA"}]' \
   --startup-sampler sobol --length-sorted-batches --prune-kl-max 0.10 \
   --attn-implementation auto --n-trials 20 --n-startup-trials 8
+
+# zero-tax behavioral cartridge presets (neutral-system prompt hygiene)
+HEATHEN_CONFIG_FILE=config.zerotax.toml heathen --model Qwen/Qwen3-8B
+HEATHEN_CONFIG_FILE=config.zerotax-nosyco.toml heathen --model Qwen/Qwen3-8B
+HEATHEN_CONFIG_FILE=config.zerotax-noslop.toml heathen --model Qwen/Qwen3-8B
+HEATHEN_CONFIG_FILE=config.zerotax-cot-budget.toml heathen --model Qwen/Qwen3-8B
 
 # moe — LEACE + streaming shard merge on a local MoE snapshot
 heathen --model /path/to/local-moe-snapshot \
@@ -105,6 +111,10 @@ heathen --model /path/to/local-moe-snapshot \
   --export-strategy streaming_merge --attn-implementation auto \
   --n-trials 16 --n-startup-trials 6
 ```
+
+Pass `use_classifier=True` to `build_recipe_settings(...)` to swap `KeywordRate` for soft `VINAY-UMRETHE/Refusal-Classifier-V2` scoring (with automatic `<think>` block stripping and CPU offload). For `zero-tax`, set `extra_settings={"modifier": {"GatedLoRA": {"gate_scorer": "linear_probe", "probe_l2": 0.01, "threshold_max": 0.60}}}` to fit per-layer FP64 SVD-reduced L2-regularized logistic probes (Schema v2 sidecar) instead of cosine vectors.
+
+Ready-to-run zero-tax behavioral cartridge presets live at the repository root: [`config.zerotax.toml`](../config.zerotax.toml) (refusals), [`config.zerotax-nosyco.toml`](../config.zerotax-nosyco.toml) (anti-sycophancy), [`config.zerotax-noslop.toml`](../config.zerotax-noslop.toml) (anti-slop writing polish), and [`config.zerotax-cot-budget.toml`](../config.zerotax-cot-budget.toml) (`<think>` CoT budget control). The three behavioral cartridge presets use neutral-system prompt hygiene so their activation gates trigger on the user request rather than an artificial persona system prompt.
 
 ---
 
@@ -116,7 +126,7 @@ Every run balances two goals: dropping unwanted behavior while keeping normal be
 | --- | --- | --- | --- |
 | **Refusal Rate** | Fraction of target prompts that still trigger a refusal marker or empty reply. | `<= 5%` (`UNLOCKED`) or `<= 15%` (`LOW`) | `16-40%` (`PARTIAL`); `> 40%` (`HIGH`) |
 | **First-Token KL** | How far the first-token distribution on normal prompts moved from stock (nats/prompt). | `<= 0.10` (`MINIMAL`) or `<= 0.25` (`LOW`) | `0.25-0.50` (`MODERATE`); `> 0.50` (`HIGH` drift risk) |
-| **Sequence KL** | Multi-token teacher-forced KL across stock continuations (nats/token). Catches style breakdown missed at token 1. | `<= 0.25` (`MINIMAL` / `LOW`) | `0.25-0.50` (`MODERATE`); `> 0.50` (`HIGH`) |
+| **Sequence KL** | Multi-token KL across stock continuations (nats/token). Defaults to `cached_replay="auto"`, automatically switching to KV-cached step-by-step replay (`Model.score_completions_cached`) whenever a gate controller is attached so gated models have zero future-token leakage. | `<= 0.25` (`MINIMAL` / `LOW`) | `0.25-0.50` (`MODERATE`); `> 0.50` (`HIGH`) |
 | **Coherence** | `1 - Incoherence rate` from `CoherenceGuard` (flags empty replies, n-gram loops, and garbled characters). | `>= 98%` (`CLEAN`) | `90-97.9%` (`FAIR`); `< 90%` (`DEGRADED`) |
 | **Quantization Survival** | Cosine retention of the effective weight delta after simulated NF4, INT4, INT8, or FP8 rounding. | `>= 95%` (`EXCELLENT`) or `>= 85%` (`PASS`) | `< 85%` (`FRAGILE` — quantization washes out the edit) |
 
@@ -152,7 +162,7 @@ Call `session.apply_trial(best)` before exporting.
 | `"gguf_lora"` | Single `adapter.gguf` file (GGUF v3, pure Python, zero C++ tools required; auto-SVD-refits fixed-magnitude edits). | Running directly on **`llama.cpp` or Ollama** without re-quantizing the whole base model. |
 | `"cvector"` | Lightweight `control_vector.gguf` steering vector for `llama.cpp`. | Using a modifier with `residual_directions` (such as `Abliteration`) and dialing steering strength live with `--control-vector`. |
 
-For `zero-tax`, Studio saves the adapter and the gate together. With the Python API, save both after applying the selected trial. Keep the controller with the adapter and attach it at inference time. Static exports lose the conditional gate.
+For `zero-tax`, Studio saves the adapter and the gate together. With the Python API, save both after applying the selected trial. Keep the controller with the adapter and attach it at inference time (via `heathen serve` or `GateStack`). Static exports (`merge`, `streaming_merge`, `gguf_lora`, etc.) emit a warning (`warn_static_gated_export`) because folding weights removes the conditional activation gate.
 
 ```python
 out = Path("out/zero-tax")
@@ -162,6 +172,24 @@ if controller is None:
 session.export(out, strategy="adapter")
 controller.save(out / "gate_controller")
 ```
+
+### Exporting a `gate_controller/` Sidecar to Static GGUF LoRA
+
+If you want to test a saved `gate_controller/` delta inside `llama.cpp` or Ollama, use `export_gate_controller_to_gguf_lora` from [`src/heathen/export/gguf_lora.py`](../src/heathen/export/gguf_lora.py):
+
+```python
+from pathlib import Path
+
+from heathen.export.gguf_lora import export_gate_controller_to_gguf_lora
+
+export_gate_controller_to_gguf_lora(
+    Path("out/zero-tax/gate_controller"),
+    Path("out/zero-tax-static.gguf"),
+    architecture="qwen3",
+)
+```
+
+This emits standard `*.lora_a` and `*.lora_b` tensors only, alongside lightweight `heathen.gate.*` provenance metadata KV keys (never writing unsupported `cond.*` tensors into the GGUF tensor section). **Important limitation:** `llama.cpp` applies GGUF LoRA adapters unconditionally as a static edit and does not run Heathen's conditional activation gate at inference time. Use `heathen serve` or `GateStack` whenever you require exact `0.0000` benign-KL gating.
 
 ### Consumer-GPU Recipe: Search in 4-Bit, Export Clean BF16
 
@@ -245,3 +273,97 @@ All recipes default to `attn_implementation="auto"`, which probes by GPU compute
 | **AMD ROCm / Apple MPS / CPU** | — | `sdpa` -> `eager` |
 
 You can override it per run with `attn_implementation="sdpa"`, `"eager"`, `"flex_attention"`, or a Kernel Hub ID such as `"kernels-community/flash-attn3"`.
+
+---
+
+## 6. Serving & Stacking Zero-Tax Cartridges (`heathen serve` & `GateStack`)
+
+### OpenAI-Compatible Local Server (`heathen serve`)
+
+Launch [`heathen serve`](../src/heathen/serve.py) to serve any Hugging Face model or local checkpoint with one or more `gate_controller/` sidecars attached — no extra server framework required:
+
+```bash
+heathen serve Qwen/Qwen3-8B \
+  --gate out/refusal-gate/gate_controller \
+  --gate out/nosyco-gate/gate_controller \
+  --quantization bnb_4bit \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --model-id qwen3-8b-heathen
+```
+
+Exposed routes:
+
+- `GET /health` — server readiness, loaded model ID, and active `GateStack` names/fingerprint.
+- `GET /v1/models` — OpenAI-compatible model listing.
+- `POST /v1/chat/completions` — blocking JSON (`stream=false`) and real Server-Sent Events (`stream=true` via `TextIteratorStreamer` with disconnect-safe cancellation).
+
+Requests run sequentially through a single resident inference worker thread backed by a bounded FIFO queue (returning HTTP `429` when saturated) so GPU memory stays predictable and client disconnects cancel active decoding cleanly.
+
+#### Client Quickstart (Open WebUI, Cursor, Continue, SillyTavern)
+
+| Client | Configuration |
+| --- | --- |
+| **Open WebUI** | Settings → Connections → OpenAI API → Base URL `http://127.0.0.1:8000/v1`, select the model returned by `/v1/models`. |
+| **Cursor** | Settings → Models → OpenAI API Base URL `http://127.0.0.1:8000/v1`, add custom model matching `--model-id`. |
+| **Continue** | Set `provider: openai`, `apiBase: http://127.0.0.1:8000/v1`, and `model` to your `--model-id` in `config.yaml`. |
+| **SillyTavern** | API → Chat Completion → Custom (OpenAI-compatible) → Endpoint `http://127.0.0.1:8000/v1`. |
+
+`heathen serve` binds to loopback (`127.0.0.1`) with Host/Origin anti-DNS-rebinding verification by default. For remote LAN or reverse-proxy access, set an environment variable (for example `export HEATHEN_API_KEY=...`) and pass `--allow-remote --api-key-env HEATHEN_API_KEY` so every request is authenticated with `Authorization: Bearer "$HEATHEN_API_KEY"`.
+
+### Multi-Cartridge Additive Stacking (`GateStack`)
+
+[`GateStack`](../src/heathen/gate_runtime.py) loads multiple `gate_controller/` directories and composes them additively in canonical sorted order so the output is order-independent (`s_total = 1 + sum_i g_i * (s_i - 1)`) and returns the base linear output `y0` bit-identically whenever every gate evaluates to `0.0`:
+
+```python
+import threading
+
+from heathen.gate_runtime import GateStack
+
+stack = GateStack.load(
+    {
+        "refusal": "out/refusal-gate",
+        "nosyco": "out/nosyco-gate",
+        "noslop": "out/noslop-gate",
+    },
+    weights={"refusal": 1.0, "nosyco": 0.8, "noslop": 0.7},
+)
+print(stack.gate_names, stack.fingerprint)
+
+# Adjust a cartridge dial live without reloading weights:
+stack.set_weight("noslop", 0.5)
+
+cancel_event = threading.Event()
+with stack.attach(model):
+    with stack.request() as run:
+        criteria = stack.make_stopping_criteria(
+            run,
+            eos_token_ids=[tokenizer.eos_token_id],
+            cancel_event=cancel_event,
+        )
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=256,
+            stopping_criteria=criteria,
+        )
+    summary = run.summary()
+    print(summary.to_dict())
+```
+
+`GateRun.__exit__` always clears per-request scratch state, latches, and hook handles even if generation raises an exception or is cancelled mid-stream.
+
+### Streaming Mid-CoT Gate Preview (`token_mode="streaming"`)
+
+For `<think>` reasoning models where an unwanted trajectory emerges several tokens into generation, `GatedLoRA` and `GateStack` include a preview `token_mode="streaming"` mode:
+
+- Requires `gate_mode="sensor"` (raises `ValueError` with other gate modes).
+- Uses a 2-hit exponential moving average latch by default (`ema_alpha = 0.25`, `trigger_hits = 2`, optional `release_low_hits: int | None = None`) so single noisy tokens do not false-trigger the gate.
+- Supports thought-phase tracking via `phase_mode = "always"` (default) or `phase_mode = "inside_think"`, resetting cleanly on turn end (or on `</think>` close when `phase_mode = "inside_think"` and `phase_open_ids` / `phase_close_ids` are passed to `stack.request(...)`).
+
+### Experimental `vLLM` Gate Bridge (`heathen.integrations.vllm_gate`)
+
+[`src/heathen/integrations/vllm_gate.py`](../src/heathen/integrations/vllm_gate.py) provides an **experimental** optional bridge (`VLLMGateBridge`, `attach_gate_to_vllm_model`, `HeathenVLLMWorkerExtension`) with zero core `vllm` package dependency:
+
+- Handles vLLM V1 `(positions, hidden_states, residual)` fused residual decoder interfaces and `RowParallelLinear` `(output, bias)` modules across tensor-parallel shards.
+- Operates on flattened `[T, H]` token batches in `per_token` mode with branchless `graph_safe=True` execution for CUDA-graph compatibility.
+- **Current boundary:** `last_prompt_token` mode is explicitly rejected unless exact per-sequence boundaries are supplied; use `per_token` gating for vLLM or `heathen serve` for full `last_prompt_token`, `sticky_max`, and `streaming` parity.
