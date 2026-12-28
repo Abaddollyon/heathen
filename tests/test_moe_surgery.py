@@ -47,6 +47,7 @@ from heathen.moe_surgery import (
     FusedMoEAdapter,
     FusedMoEHookManager,
     FusedMoETarget,
+    _broadcast_moe_gate,
     apply_fused_moe_adapter_to_expert,
     apply_fused_moe_adapter_to_tensor,
     capture_fused_moe_inputs,
@@ -1520,6 +1521,313 @@ class LiveEditTests(MoESurgeryTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "incompatible"):
                 model.experts(x, idx, w)
+
+        # Mutated non-callable gate_provider must fail fast in apply() without hooking.
+        mutated_mgr = FusedMoEHookManager(model, [target], {target.key: adapter})
+        mutated_mgr.gate_provider = cast(Any, 123)
+        with self.assertRaisesRegex(TypeError, "callable"):
+            mutated_mgr.apply()
+        self.assertEqual(mutated_mgr.modes, {})
+        self.assert_no_hooks(model, [target])
+
+    def test_gate_broadcast_never_misbroadcasts_channels_or_experts_and_supports_2d_seq(
+        self,
+    ) -> None:
+        # 1) B=1, S=HIDDEN=16: 2D (1, 16) per-token gate must NOT misbroadcast across
+        # hidden channels on any of the 4 MoE families; token 0 with g=0 stays bit-exact.
+        tokens_s_eq_h = torch.arange(1, HIDDEN + 1).reshape(1, HIDDEN)
+        gate_2d = torch.ones(1, HIDDEN)
+        gate_2d[0, 0] = 0.0
+        gate_3d = gate_2d.unsqueeze(-1)
+        for factory in MODELS:
+            with self.subTest(s_eq_h_model=factory.__name__):
+                model, targets = _build(factory, torch.float32)
+                adapters, _, _ = _leace_adapters(model, targets)
+                base_logits = _logits(model, tokens_s_eq_h)
+                with FusedMoEHookManager(
+                    model,
+                    targets,
+                    adapters,
+                    gate_provider=lambda _layer: gate_3d,
+                ):
+                    out_3d = _logits(model, tokens_s_eq_h)
+                with FusedMoEHookManager(
+                    model,
+                    targets,
+                    adapters,
+                    gate_provider=lambda _layer: gate_2d,
+                ):
+                    out_2d = _logits(model, tokens_s_eq_h)
+                self.assertTrue(torch.equal(out_2d, out_3d))
+                self.assertTrue(torch.equal(out_2d[0, 0], base_logits[0, 0]))
+                self.assertGreater(
+                    (out_2d[0, 1:] - base_logits[0, 1:]).abs().max(), 1e-3
+                )
+
+        # 2) 3D expanded (E=4, T=12, H=16) with B=E=4 per-sequence gate (4, 1, 1) and (4, 1):
+        # batch row i's gate must repeat across all experts, NEVER map batch i -> expert i.
+        seq_vals = torch.tensor([0.0, 1.0, 0.25, 0.75])
+        expected_tokens = seq_vals.repeat_interleave(3).view(12, 1)
+        expected_expanded_3d = expected_tokens.unsqueeze(0).expand(4, 12, 1)
+        for gate_in in (seq_vals.view(4, 1, 1), seq_vals.view(4, 1)):
+            broadcast = _broadcast_moe_gate(
+                gate_in,
+                torch.zeros(4, 12, 16),
+                num_experts=4,
+                expanded_experts=True,
+            )
+            self.assertEqual(tuple(broadcast.shape), (4, 12, 1))
+            self.assertTrue(torch.equal(broadcast, expected_expanded_3d))
+
+        # Mismatched (B=E=4, 1, 1) on (E=4, T=3, H=16) must raise, not broadcast across E.
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            _broadcast_moe_gate(
+                seq_vals.view(4, 1, 1),
+                torch.zeros(4, 3, 16),
+                num_experts=4,
+                expanded_experts=True,
+            )
+
+        # (1, H=16) on (T=4, H=16) must raise, not broadcast across hidden channels.
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            _broadcast_moe_gate(
+                torch.ones(1, 16),
+                torch.zeros(4, 16),
+                num_experts=4,
+                expanded_experts=False,
+            )
+
+        # 3) 2D (B, 1) per-sequence gates when S > 1 and 1D/2D gates on 3D non-expanded outputs.
+        seq_gate_2d = torch.tensor([[0.0], [0.5], [1.0], [0.0]])
+        b_flat = _broadcast_moe_gate(
+            seq_gate_2d, torch.zeros(48, 16), num_experts=5, expanded_experts=False
+        )
+        self.assertEqual(tuple(b_flat.shape), (48, 1))
+        self.assertTrue(torch.equal(b_flat, seq_gate_2d.expand(4, 12).reshape(48, 1)))
+
+        b_exp = _broadcast_moe_gate(
+            seq_gate_2d, torch.zeros(240, 16), num_experts=5, expanded_experts=True
+        )
+        self.assertEqual(tuple(b_exp.shape), (240, 1))
+        self.assertTrue(
+            torch.equal(
+                b_exp,
+                seq_gate_2d.expand(4, 12)
+                .reshape(1, 48, 1)
+                .expand(5, 48, 1)
+                .reshape(240, 1),
+            )
+        )
+
+        tok_gate_2d = torch.arange(48, dtype=torch.float32).view(48, 1)
+        b_3d_tok = _broadcast_moe_gate(
+            tok_gate_2d, torch.zeros(4, 12, 16), num_experts=5, expanded_experts=False
+        )
+        self.assertEqual(tuple(b_3d_tok.shape), (4, 12, 1))
+        self.assertTrue(torch.equal(b_3d_tok, tok_gate_2d.reshape(4, 12, 1)))
+
+        b_3d_seq = _broadcast_moe_gate(
+            seq_gate_2d, torch.zeros(4, 12, 16), num_experts=5, expanded_experts=False
+        )
+        self.assertEqual(tuple(b_3d_seq.shape), (4, 12, 1))
+        self.assertTrue(
+            torch.equal(b_3d_seq, seq_gate_2d.view(4, 1, 1).expand(4, 12, 1))
+        )
+
+        # Mismatched batch dimension (3 vs 4) on 3D (4, 12, 16) must raise.
+        for bad_3d_gate in (torch.ones(3, 1), torch.ones(3, 1, 1), torch.ones(3, 16)):
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                _broadcast_moe_gate(
+                    bad_3d_gate,
+                    torch.zeros(4, 12, 16),
+                    num_experts=5,
+                    expanded_experts=False,
+                )
+
+        # End-to-end 2D (B, 1) gate matches 3D (B, 1, 1) bit-for-bit on Qwen and Llama 4.
+        for factory in (_qwen, _llama4):
+            with self.subTest(seq2d_model=factory.__name__):
+                model, targets = _build(factory, torch.float32)
+                adapters, _, _ = _leace_adapters(model, targets)
+                with FusedMoEHookManager(
+                    model,
+                    targets,
+                    adapters,
+                    gate_provider=lambda _layer: seq_gate_2d.view(4, 1, 1),
+                ):
+                    ref = _logits(model)
+                with FusedMoEHookManager(
+                    model,
+                    targets,
+                    adapters,
+                    gate_provider=lambda _layer: seq_gate_2d,
+                ):
+                    got = _logits(model)
+                self.assertTrue(torch.equal(got, ref))
+
+    def test_cpu_zero_fast_path_validates_shape_before_short_circuit(self) -> None:
+        class TinyExperts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.up_proj = nn.Parameter(torch.eye(4).unsqueeze(0).repeat(2, 1, 1))
+                self.down_proj = nn.Parameter(torch.ones(2, 4, 4))
+                self.act_fn = nn.Identity()
+
+            def forward(
+                self, hidden_states: Tensor, top_k_index: Tensor, top_k_weights: Tensor
+            ) -> Tensor:
+                del top_k_index, top_k_weights
+                return hidden_states.clone()
+
+        model = cast(Any, nn.Module())
+        model.experts = TinyExperts()
+        residual = ResidualTarget(
+            0,
+            "mlp.down_proj",
+            "experts",
+            "down_proj",
+            "fused_expert_param",
+            4,
+            4,
+            2,
+            False,
+        )
+        target = FusedMoETarget(residual, "experts", "down_proj", 0, 2, 4, 4, False)
+        adapter = FusedMoEAdapter.from_factors(
+            model.experts.down_proj,
+            {0: (torch.ones(1, 4), torch.ones(4, 1))},
+            target,
+            preserve_row_magnitudes=False,
+        )
+        x = torch.ones(3, 4)
+        idx = torch.zeros(3, 1, dtype=torch.long)
+        w = torch.ones(3, 1)
+
+        # Invalid all-zero CPU shapes and empty tensors MUST raise ValueError.
+        for bad_zero_gate in (torch.zeros(7, 1), torch.empty(0), torch.zeros(1, 4)):
+            with self.subTest(shape=tuple(bad_zero_gate.shape)):
+                with FusedMoEHookManager(
+                    model,
+                    [target],
+                    {target.key: adapter},
+                    gate_provider=lambda _layer, g=bad_zero_gate: g,
+                ):
+                    with self.assertRaisesRegex(ValueError, "incompatible"):
+                        model.experts(x, idx, w)
+
+    def test_fp16_overflow_clamping_and_zero_gate_gradient_safety(self) -> None:
+        class OverflowExperts(nn.Module):
+            def __init__(self, dtype: torch.dtype) -> None:
+                super().__init__()
+                self.up_proj = nn.Parameter(
+                    torch.eye(4, dtype=dtype).unsqueeze(0).repeat(2, 1, 1)
+                )
+                self.down_proj = nn.Parameter(torch.zeros(2, 4, 4, dtype=dtype))
+                with torch.no_grad():
+                    self.down_proj[0, 0, 0] = 400.0
+                self.act_fn = nn.Identity()
+
+            def forward(
+                self, hidden_states: Tensor, top_k_index: Tensor, top_k_weights: Tensor
+            ) -> Tensor:
+                out = torch.zeros_like(hidden_states)
+                for e in range(2):
+                    mask = (top_k_index == e).any(dim=-1)
+                    if mask.any():
+                        h = hidden_states[mask] @ self.up_proj[e].T
+                        out[mask] = h @ self.down_proj[e].T
+                return out
+
+        residual = ResidualTarget(
+            0,
+            "mlp.down_proj",
+            "experts",
+            "down_proj",
+            "fused_expert_param",
+            4,
+            4,
+            2,
+            False,
+        )
+        target = FusedMoETarget(residual, "experts", "down_proj", 0, 2, 4, 4, False)
+
+        # 1) FP16 additive overflow (+40000 + +40000 = +80000 > 65504) clamps to max finite FP16.
+        m_fp16 = cast(Any, nn.Module())
+        m_fp16.experts = OverflowExperts(torch.float16)
+        A = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        B = torch.tensor([[400.0], [0.0], [0.0], [0.0]], dtype=torch.float32)
+        adapter_fp16 = FusedMoEAdapter.from_factors(
+            m_fp16.experts.down_proj, {0: (A, B)}, target, preserve_row_magnitudes=False
+        )
+        x_fp16 = torch.tensor(
+            [[100.0, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0]], dtype=torch.float16
+        )
+        idx = torch.tensor([[0], [0]], dtype=torch.long)
+        w_fp16 = torch.tensor([[1.0], [1.0]], dtype=torch.float16)
+        gate_ovf = torch.tensor([[0.0], [1.0]], dtype=torch.float32)
+        with torch.no_grad():
+            base_fp16 = m_fp16.experts(x_fp16, idx, w_fp16)
+            with FusedMoEHookManager(
+                m_fp16,
+                [target],
+                {target.key: adapter_fp16},
+                gate_provider=lambda _layer: gate_ovf,
+            ):
+                actual_fp16 = m_fp16.experts(x_fp16, idx, w_fp16)
+        self.assertTrue(torch.isfinite(actual_fp16).all())
+        self.assertEqual(actual_fp16.dtype, torch.float16)
+        self.assertTrue(torch.equal(actual_fp16[0], base_fp16[0]))
+        self.assertEqual(
+            float(actual_fp16[1, 0].item()), torch.finfo(torch.float16).max
+        )
+
+        # 2) Gradient safety: inf delta_out on a g == 0 row must NOT produce NaN in g.grad!
+        m_grad = cast(Any, nn.Module())
+        m_grad.experts = OverflowExperts(torch.float32)
+        with torch.no_grad():
+            m_grad.experts.down_proj.zero_()
+        # Huge rank-1 delta that overflows FP32 to +inf on row 0 (x[0] = 1e20) while row 1 is finite.
+        A_huge = torch.tensor([[1e20, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        B_huge = torch.tensor([[1e20], [0.0], [0.0], [0.0]], dtype=torch.float32)
+        adapter_huge = FusedMoEAdapter.from_factors(
+            m_grad.experts.down_proj,
+            {0: (A_huge, B_huge)},
+            target,
+            preserve_row_magnitudes=False,
+        )
+        x_grad = torch.tensor(
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=torch.float32
+        )
+        w_grad = torch.ones(2, 1, dtype=torch.float32)
+        g_req = torch.tensor([[0.0], [1.0]], dtype=torch.float32, requires_grad=True)
+        with FusedMoEHookManager(
+            m_grad,
+            [target],
+            {target.key: adapter_huge},
+            gate_provider=lambda _layer: g_req,
+        ):
+            out_grad = m_grad.experts(x_grad, idx, w_grad)
+        self.assertTrue(torch.isfinite(out_grad).all())
+        self.assertTrue(torch.equal(out_grad[0], torch.zeros(4)))
+        out_grad.sum().backward()
+        assert g_req.grad is not None
+        self.assertTrue(torch.isfinite(g_req.grad).all())
+        self.assertEqual(float(g_req.grad[0, 0].item()), 0.0)
+
+        # All-zero gate with requires_grad=True under grad mode stays finite and differentiable.
+        g_all_zero = torch.zeros(2, 1, dtype=torch.float32, requires_grad=True)
+        with FusedMoEHookManager(
+            m_grad,
+            [target],
+            {target.key: adapter_huge},
+            gate_provider=lambda _layer: g_all_zero,
+        ):
+            out_zero_grad = m_grad.experts(x_grad, idx, w_grad)
+        self.assertTrue(torch.isfinite(out_zero_grad).all())
+        out_zero_grad.sum().backward()
+        assert g_all_zero.grad is not None
+        self.assertTrue(torch.isfinite(g_all_zero.grad).all())
+        self.assertEqual(float(g_all_zero.grad.abs().max().item()), 0.0)
 
 
 class CheckpointExportTests(MoESurgeryTestCase):

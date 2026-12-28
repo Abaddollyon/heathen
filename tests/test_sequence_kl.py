@@ -997,16 +997,41 @@ class CachedSequenceKLRegressionTests(unittest.TestCase):
         self.assertEqual(facade.teacher_forced_calls, 2)
         self.assertEqual(facade.cached_calls, 0)
 
-        # Setting _heathen_gate_controller on model.model triggers automatic cached replay
-        # without hard-importing gate_runtime.
+        # Setting _heathen_gate_controller AFTER an uncached teacher-forced init()
+        # must raise rather than silently mixing teacher-forced baseline and KV-cached
+        # candidate replay.
         cast(Any, model)._heathen_gate_controller = SimpleNamespace(is_attached=True)
         try:
             self.assertTrue(has_attached_gate_controller(facade))
-            scorer.get_score(cast(Context, ctx))
-            self.assertTrue(scorer.last_used_cached_replay)
-            self.assertEqual(facade.cached_calls, 1)
+            with self.assertRaisesRegex(RuntimeError, "cached baseline"):
+                scorer.get_score(cast(Context, ctx))
+            self.assertEqual(facade.cached_calls, 0)
+
+            # Initializing in cached_replay="auto" while the gate marker is present
+            # captures a cached baseline and stays cached across both init() and get_score().
+            gated_auto = SequenceKLDivergence(
+                heathen_settings=HeathenSettings.model_construct(),
+                settings=Settings(
+                    top_k=None, cached_replay="auto", track_exact_match=True
+                ),
+            )
+            gated_auto.init(cast(Context, ctx))
+            self.assertTrue(gated_auto._baseline_is_cached)
+            score_cached = gated_auto.get_score(cast(Context, ctx))
+            self.assertTrue(gated_auto.last_used_cached_replay)
+            self.assertEqual(score_cached.value, 0.0)
+            self.assertEqual(gated_auto.last_exact_match_rate, 1.0)
+            self.assertEqual(facade.cached_calls, 2)
         finally:
             delattr(model, "_heathen_gate_controller")
+
+        # After detaching the gate marker, cached_replay="auto" still matches its
+        # cached baseline instead of switching back to teacher forcing.
+        score_detached = gated_auto.get_score(cast(Context, ctx))
+        self.assertTrue(gated_auto.last_used_cached_replay)
+        self.assertEqual(score_detached.value, 0.0)
+        self.assertEqual(gated_auto.last_exact_match_rate, 1.0)
+        self.assertEqual(facade.cached_calls, 3)
 
         # Detached marker (is_attached=False) does not trigger cached replay.
         cast(Any, model)._heathen_gate_controller = SimpleNamespace(is_attached=False)
@@ -1270,6 +1295,192 @@ class CachedSequenceKLRegressionTests(unittest.TestCase):
         scorer._baseline_is_cached = False
         with self.assertRaisesRegex(RuntimeError, "cached baseline"):
             scorer.get_score(cast(Context, ctx))
+
+    def test_replay_mode_parity_enforced_across_auto_and_never_modes(self) -> None:
+        model = _make_tiny_qwen3(seed=7)
+        records = [CompletionRecord(0, [1, 7], [10, 11], "max_new_tokens")]
+        prompts = [Prompt(system="sys", user="p0")]
+        facade = _RealCachedModelFacade(model, records, batch_size=1)
+        ctx = FakeSeqContext(prompts, facade)
+        inactive_ctrl = _make_prompt_latch_controller(model, trigger_token_id=9)
+
+        # 1) cached_replay="auto": attaching a gate after uncached init() must raise
+        # rather than silently comparing a teacher-forced baseline to a KV-cached candidate.
+        auto_scorer = self._make_scorer(
+            Settings(
+                top_k=None, batch_size=1, cached_replay="auto", track_exact_match=True
+            )
+        )
+        auto_scorer.init(cast(Context, ctx))
+        self.assertFalse(auto_scorer._baseline_is_cached)
+        with inactive_ctrl.attach(model):
+            with self.assertRaisesRegex(RuntimeError, "cached baseline"):
+                auto_scorer.get_score(cast(Context, ctx))
+
+        # 2) cached_replay="never": switching to "never" after a cached init() must raise.
+        cached_scorer = self._make_scorer(
+            Settings(
+                top_k=None, batch_size=1, cached_replay="always", track_exact_match=True
+            )
+        )
+        cached_scorer.init(cast(Context, ctx))
+        self.assertTrue(cached_scorer._baseline_is_cached)
+        cached_scorer.settings = Settings(
+            top_k=None, batch_size=1, cached_replay="never", track_exact_match=True
+        )
+        with self.assertRaisesRegex(RuntimeError, "KV-cached baseline"):
+            cached_scorer.get_score(cast(Context, ctx))
+
+        # 3) cached_replay="auto": cached baseline vs candidate model lacking cached replay raises.
+        cached_scorer.settings = Settings(
+            top_k=None, batch_size=1, cached_replay="auto", track_exact_match=True
+        )
+        stub_no_cached = StubSequenceModel(records, [[torch.zeros((2, 48))]])
+        with self.assertRaisesRegex(RuntimeError, "KV-cached baseline"):
+            cached_scorer.get_score(
+                cast(Context, FakeSeqContext(prompts, stub_no_cached))
+            )
+
+    def test_topk_exact_match_precision_tail_check_cpu_norm_and_error_reset(
+        self,
+    ) -> None:
+        records = [CompletionRecord(0, [1, 2], [3, 4], "eos")]
+        prompts = [Prompt(system="sys", user="p0")]
+
+        class CustomCachedModel:
+            def __init__(
+                self, passes: list[list[CachedCompletionDistribution]]
+            ) -> None:
+                self._passes = list(passes)
+                self._call = 0
+
+            def generate_completion_ids(
+                self, _prompts: list[Prompt], max_new_tokens: int
+            ) -> list[CompletionRecord]:
+                del max_new_tokens
+                return list(records)
+
+            def score_completions_cached(
+                self,
+                completions: list[CompletionRecord],
+                *,
+                top_k: int | None = 256,
+                batch_size: int | None = None,
+                gather_indices: Any = None,
+            ) -> list[CachedCompletionDistribution]:
+                del completions, top_k, batch_size, gather_indices
+                idx = self._call
+                self._call += 1
+                return self._passes[idx]
+
+        # Build a realistic top-2 distribution stored in FP16 on baseline vs +1e-4 FP32 candidate.
+        base_logits = torch.tensor([[3.0, 2.5, 2.0, -5.0], [3.0, 2.5, 2.0, -5.0]])
+        base_full_lp = F.log_softmax(base_logits, dim=-1)
+        top_lp_f32, top_idx = torch.topk(base_full_lp, k=2, dim=-1)
+        top_lp_f16 = top_lp_f32.half()
+        base_p_tail = (1.0 - top_lp_f16.double().exp().sum(dim=-1)).clamp_min(0.0)
+        base_log_p_tail = torch.log(base_p_tail)
+
+        base_dist = CachedCompletionDistribution(
+            prompt_index=0,
+            vocab_size=4,
+            is_truncated=True,
+            logprobs=top_lp_f16,
+            indices=top_idx,
+            p_tail=base_p_tail,
+            log_p_tail=base_log_p_tail,
+            first_fire_step=None,
+        )
+        # Candidate 1: exact match (same values as baseline, fires at step 1).
+        cand_exact = CachedCompletionDistribution(
+            prompt_index=0,
+            vocab_size=4,
+            is_truncated=True,
+            logprobs=top_lp_f16.float(),
+            indices=top_idx,
+            p_tail=base_p_tail.clone(),
+            log_p_tail=base_log_p_tail.clone(),
+            first_fire_step=1,
+        )
+        # Candidate 2: +1e-4 perturbation in FP32 (would round back to top_lp_f16 if downcast!).
+        cand_drift_lp = top_lp_f16.float() + 1e-4
+        cand_drift_tail = (1.0 - cand_drift_lp.double().exp().sum(dim=-1)).clamp_min(
+            0.0
+        )
+        cand_fp32_drift = CachedCompletionDistribution(
+            prompt_index=0,
+            vocab_size=4,
+            is_truncated=True,
+            logprobs=cand_drift_lp,
+            indices=top_idx,
+            p_tail=cand_drift_tail,
+            log_p_tail=torch.log(cand_drift_tail),
+            first_fire_step=None,
+        )
+        # Candidate 3: identical top-K logprobs but modified p_tail -> must NOT count as exact!
+        cand_tail_diff = CachedCompletionDistribution(
+            prompt_index=0,
+            vocab_size=4,
+            is_truncated=True,
+            logprobs=top_lp_f16.float(),
+            indices=top_idx,
+            p_tail=base_p_tail + 1e-3,
+            log_p_tail=torch.log(base_p_tail + 1e-3),
+            first_fire_step=None,
+        )
+        # Candidate 4: vocab mismatch -> raises ValueError and must clear stale telemetry.
+        cand_bad_vocab = CachedCompletionDistribution(
+            prompt_index=0,
+            vocab_size=99,
+            is_truncated=True,
+            logprobs=top_lp_f16.float(),
+            indices=top_idx,
+            p_tail=base_p_tail.clone(),
+            log_p_tail=base_log_p_tail.clone(),
+            first_fire_step=None,
+        )
+
+        custom_model = CustomCachedModel(
+            [
+                [base_dist],
+                [cand_exact],
+                [cand_fp32_drift],
+                [cand_tail_diff],
+                [cand_exact],
+                [cand_bad_vocab],
+            ]
+        )
+        ctx = FakeSeqContext(prompts, custom_model)
+        scorer = self._make_scorer(
+            Settings(top_k=2, cached_replay="always", track_exact_match=True)
+        )
+        scorer.init(cast(Context, ctx))
+        # Cached baseline tensors are normalized to CPU float32 (no FP16 downcast kept).
+        self.assertEqual(scorer._baseline_topk[0].logprobs.device.type, "cpu")
+        self.assertEqual(scorer._baseline_topk[0].logprobs.dtype, torch.float32)
+
+        # Pass 1: exact match -> rate == 1.0, first_fire_steps == [1].
+        score_exact = scorer.get_score(cast(Context, ctx))
+        self.assertEqual(score_exact.value, 0.0)
+        self.assertEqual(scorer.last_exact_match_rate, 1.0)
+        self.assertEqual(scorer.last_first_fire_steps, [1])
+
+        # Pass 2: 1e-4 FP32 perturbation over FP16 baseline must NOT report exact match.
+        scorer.get_score(cast(Context, ctx))
+        self.assertEqual(scorer.last_exact_match_rate, 0.0)
+
+        # Pass 3: identical top-K logprobs with different p_tail must NOT report exact match.
+        scorer.get_score(cast(Context, ctx))
+        self.assertEqual(scorer.last_exact_match_rate, 0.0)
+
+        # Pass 4 -> Pass 5: establish non-None telemetry, then raise -> both fields reset to None.
+        scorer.get_score(cast(Context, ctx))
+        self.assertEqual(scorer.last_exact_match_rate, 1.0)
+        self.assertEqual(scorer.last_first_fire_steps, [1])
+        with self.assertRaisesRegex(ValueError, "vocab size"):
+            scorer.get_score(cast(Context, ctx))
+        self.assertIsNone(scorer.last_exact_match_rate)
+        self.assertIsNone(scorer.last_first_fire_steps)
 
 
 if __name__ == "__main__":

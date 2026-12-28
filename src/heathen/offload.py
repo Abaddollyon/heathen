@@ -120,6 +120,26 @@ class OffloadPlan:
         }
 
 
+_MISSING = object()
+
+
+def _cfg_lookup(cfg: Any, key: str) -> tuple[bool, Any]:
+    """Return ``(present, value)`` distinguishing missing keys from explicit ``None``."""
+    if cfg is None:
+        return False, None
+    if isinstance(cfg, Mapping):
+        if key in cfg:
+            return True, cfg[key]
+        return False, None
+    try:
+        value = getattr(cfg, key, _MISSING)
+    except Exception:
+        return False, None
+    if value is _MISSING:
+        return False, None
+    return True, value
+
+
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     """Safely read an attribute or mapping key from a HF config or dict."""
     if cfg is None:
@@ -245,9 +265,12 @@ def _is_quantizable_param(path: str, module: nn.Module, name: str) -> bool:
     It replaces plain linear modules, but neither subclasses of these nor raw parameters
     such as fused 3-D experts. Routers are counted as unquantized, which is conservative.
     """
+    if name != "weight":
+        return False
+    if isinstance(module, Linear4bit):
+        return True
     return (
-        name == "weight"
-        and (type(module) is nn.Linear or isinstance(module, (Conv1D, Linear4bit)))
+        (type(module) is nn.Linear or isinstance(module, Conv1D))
         and not any(part.startswith("lora_") for part in path.split("."))
         and not (
             _is_embedding_or_head_path(path)
@@ -508,14 +531,28 @@ def _estimate_params_from_config(config: Any) -> tuple[int, int, int, int]:
     engram_params = engram_vocab * engram_dim
 
     # Optional Gemma-4 Per-Layer Embeddings (PLE), kept unquantized in BF16/FP16.
-    raw_ple_vocab = _cfg_get(text_cfg, "vocab_size_per_layer_input")
-    if raw_ple_vocab is None and text_cfg is not config:
-        raw_ple_vocab = _cfg_get(config, "vocab_size_per_layer_input")
-    raw_ple_dim = _cfg_get(text_cfg, "hidden_size_per_layer_input")
-    if raw_ple_dim is None and text_cfg is not config:
-        raw_ple_dim = _cfg_get(config, "hidden_size_per_layer_input")
-    ple_vocab = _positive_int(raw_ple_vocab) or 0
+    # Respect explicit None / 0 overrides on text_config rather than falling back to root.
+    has_text_ple_dim, raw_ple_dim = _cfg_lookup(text_cfg, "hidden_size_per_layer_input")
+    if not has_text_ple_dim and text_cfg is not config:
+        _, raw_ple_dim = _cfg_lookup(config, "hidden_size_per_layer_input")
     ple_dim = _positive_int(raw_ple_dim) or 0
+
+    has_text_ple_vocab, raw_ple_vocab = _cfg_lookup(
+        text_cfg, "vocab_size_per_layer_input"
+    )
+    if not has_text_ple_vocab and text_cfg is not config:
+        _, raw_ple_vocab = _cfg_lookup(config, "vocab_size_per_layer_input")
+
+    if ple_dim > 0:
+        # When PLE is enabled and vocab_size_per_layer_input is omitted (None), HF
+        # Gemma4TextConfig / Gemma3nTextConfig defaults it to vocab_size. Explicit 0
+        # disables PLE.
+        if raw_ple_vocab is None:
+            ple_vocab = vocab_size
+        else:
+            ple_vocab = _positive_int(raw_ple_vocab) or 0
+    else:
+        ple_vocab = 0
     ple_params = ple_vocab * ple_dim * num_layers
 
     # Optional vision/audio tower parameters on multimodal configs.
