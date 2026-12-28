@@ -258,7 +258,6 @@ class BuildRecipeSettingsTests(unittest.TestCase):
         self.assertIn("reload", auto_spec.tagline.lower())
 
         auto_settings, auto_surg = build_recipe_settings("auto", "org/model")
-        zt_ref_settings, _ = build_recipe_settings("zero-tax", "org/model")
         self.assertEqual(
             auto_settings.modifiers[0].plugin,
             "heathen.modifiers.gated_lora.GatedLoRA",
@@ -267,11 +266,12 @@ class BuildRecipeSettingsTests(unittest.TestCase):
         self.assertEqual(auto_settings.export_strategy, ExportStrategy.ADAPTER)
         self.assertEqual(auto_settings.prune_kl_max, 0.10)
         assert auto_settings.model_extra is not None
-        assert zt_ref_settings.model_extra is not None
-        self.assertEqual(
-            auto_settings.model_extra["modifier"]["GatedLoRA"],
-            zt_ref_settings.model_extra["modifier"]["GatedLoRA"],
-        )
+        auto_mod = auto_settings.model_extra["modifier"]["GatedLoRA"]
+        self.assertEqual(auto_mod["gate_scorer"], "linear_probe")
+        self.assertEqual(auto_mod["calibration_mode"], "oof")
+        self.assertTrue(auto_mod["adaptive_layer_deadzone"])
+        self.assertEqual(auto_mod["repulsion_mode"], "softplus")
+        self.assertEqual(auto_mod["threshold_max"], 0.60)
 
         auto_probe, _ = build_recipe_settings(
             "auto",
@@ -1057,6 +1057,33 @@ class MainAutoSubcommandDispatchTests(unittest.TestCase):
         self.assertIn("heathen studio", result.stdout)
         self.assertIn("heathen serve", result.stdout)
         self.assertIn("heathen recipes", result.stdout)
+
+    def test_dispatch_auto_does_not_mutate_sys_argv(self) -> None:
+        from heathen.main import _dispatch_fast_subcommand
+
+        fake_mod = SimpleNamespace(run_auto_cli=lambda argv: 0)
+        original_argv = ["heathen", "studio", "--port", "8765"]
+        with (
+            patch.object(sys, "argv", list(original_argv)),
+            patch.dict(sys.modules, {"heathen.auto": fake_mod}),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                _dispatch_fast_subcommand(["auto", "org/model", "--plan-only"])
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertEqual(sys.argv, original_argv)
+
+    def test_config_zerotax_toml_matches_v030_zero_tax_settings(self) -> None:
+        import tomllib
+
+        preset_path = Path(__file__).resolve().parents[1] / "config.zerotax.toml"
+        parsed = tomllib.loads(preset_path.read_text(encoding="utf-8"))
+        gated = parsed["modifier"]["GatedLoRA"]
+        self.assertEqual(gated["gate_scorer"], "linear_probe")
+        self.assertEqual(gated["calibration_mode"], "oof")
+        self.assertTrue(gated["adaptive_layer_deadzone"])
+        self.assertEqual(gated["repulsion_mode"], "softplus")
+        self.assertEqual(gated["threshold_max"], 0.60)
+        self.assertTrue(parsed["scorer"]["SequenceKLDivergence"]["track_exact_match"])
 
 
 if __name__ == "__main__":

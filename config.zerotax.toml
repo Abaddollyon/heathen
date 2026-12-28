@@ -38,8 +38,10 @@ inner_method = "ara"
 gate_mode = "sticky_max"
 # Gate activation scorer: "linear_probe" (L2-regularized logistic probe, default) or "cosine".
 gate_scorer = "linear_probe"
-# For zero unseen benign firing via 5-fold out-of-fold probe calibration, use
-# `heathen auto <model>` (sets calibration_mode = "oof" when supported).
+# 5-fold out-of-fold probe calibration with adaptive per-layer deadzones and softplus repulsion.
+calibration_mode = "oof"
+adaptive_layer_deadzone = true
+repulsion_mode = "softplus"
 probe_l2 = 0.01
 token_mode = "last_prompt_token"
 center_residuals = true
@@ -64,3 +66,7 @@ mode = "soft"
 offload_to_cpu = true
 batch_size = 32
 max_length = 512
+
+
+[scorer.SequenceKLDivergence]
+track_exact_match = true

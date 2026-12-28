@@ -142,6 +142,15 @@ _ZERO_TAX_MODIFIER_SETTINGS: dict[str, Any] = {
     "condition_bank_size": 1,
 }
 
+_AUTO_ZERO_TAX_MODIFIER_SETTINGS: dict[str, Any] = {
+    **_ZERO_TAX_MODIFIER_SETTINGS,
+    "gate_scorer": "linear_probe",
+    "calibration_mode": "oof",
+    "adaptive_layer_deadzone": True,
+    "repulsion_mode": "softplus",
+    "threshold_max": 0.60,
+}
+
 _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
     "auto": _RecipeBlueprint(
         spec=RecipeSpec(
@@ -166,7 +175,7 @@ _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
         ),
         modifier_plugin="heathen.modifiers.gated_lora.GatedLoRA",
         modifier_class_key="GatedLoRA",
-        modifier_settings=_ZERO_TAX_MODIFIER_SETTINGS,
+        modifier_settings=_AUTO_ZERO_TAX_MODIFIER_SETTINGS,
         scorer_configs=_STANDARD_SCORERS,
         scorer_settings=_STANDARD_SCORER_SETTINGS,
     ),

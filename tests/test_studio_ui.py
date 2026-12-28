@@ -2335,6 +2335,434 @@ setImmediate(async () => {
             self.assertEqual(st_fail["error"], "CUDA OOM during auto calibration")
             self.assertNotIn("Traceback", st_fail["error"])
 
+    def test_auto_worker_system_exit_never_wedges_and_releases_lock_before_sse(
+        self,
+    ) -> None:
+        @dataclasses.dataclass
+        class _Cfg:
+            model: str
+            out_dir: Path
+            preset: str = "zero-tax"
+            plan_only: bool = False
+            max_trials: int = 8
+            max_rank: int = 32
+            seed: int = 42
+            quantization: str | None = None
+            batch_size: int | None = None
+            allow_gguf: bool = False
+            json_output: bool = False
+
+        class _SystemExitPipeline:
+            def __init__(self, config: _Cfg) -> None:
+                self.config = config
+
+            def run(self, progress_callback: Any = None) -> Any:
+                if progress_callback:
+                    progress_callback(
+                        "RESOLVE", {"recommended_route": "single_gated_ara"}
+                    )
+                raise SystemExit(2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_a = Path(tmp) / "out_sys_exit"
+            out_b = Path(tmp) / "out_followup"
+
+            # 1. SystemExit(2) must transition cleanly to "failed", never wedge "running".
+            with patch.dict(
+                sys.modules,
+                {
+                    "heathen.auto": SimpleNamespace(
+                        AutoConfig=_Cfg, AutoPipeline=_SystemExitPipeline
+                    )
+                },
+            ):
+                code, _ = self._post(
+                    "auto/run", model="Qwen/Qwen3-8B", out_dir=str(out_a)
+                )
+                self.assertEqual(code, 202)
+                st = self._join("failed")
+            self.assertIn("2", st["error"])
+            self.assertFalse(self.state._model_lock.locked())
+
+            # 2. Terminal SSE "complete" must arrive AFTER _model_lock is released so
+            # an immediate follow-up /api/auto/run never hits a spurious 409 Conflict.
+            class _QuickPassPipeline:
+                def __init__(self, config: _Cfg) -> None:
+                    self.config = config
+
+                def run(self, progress_callback: Any = None) -> dict[str, Any]:
+                    if progress_callback:
+                        progress_callback(
+                            "RESOLVE",
+                            {
+                                "family": "qwen3",
+                                "recommended_route": "single_gated_ara",
+                            },
+                        )
+                        progress_callback(
+                            "PASS",
+                            {"bundle_dir": str(self.config.out_dir)},
+                        )
+                    return {
+                        "status": "PASS",
+                        "exit_code": 0,
+                        "hold_reason": None,
+                        "bundle_dir": str(self.config.out_dir),
+                        "serve_command": f"heathen serve {self.config.model}",
+                        "metrics": {},
+                    }
+
+            lock_state_on_complete: list[bool] = []
+            sse_ready = threading.Event()
+            done_event = threading.Event()
+
+            def watch_complete() -> None:
+                req = urllib.request.Request(
+                    f"{self.base_url}/api/events", method="GET"
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    ev_name = "message"
+                    data_lines: list[str] = []
+                    while True:
+                        raw = resp.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8").rstrip("\r\n")
+                        if line.startswith(":"):
+                            continue
+                        if line == "":
+                            if data_lines:
+                                if ev_name == "snapshot":
+                                    sse_ready.set()
+                                elif ev_name == "complete":
+                                    lock_state_on_complete.append(
+                                        self.state._model_lock.locked()
+                                    )
+                                    done_event.set()
+                                    break
+                            ev_name = "message"
+                            data_lines = []
+                            continue
+                        if line.startswith("event:"):
+                            ev_name = line.partition(":")[2].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line.partition(":")[2].strip())
+
+            watcher = threading.Thread(target=watch_complete, daemon=True)
+            watcher.start()
+            self.assertTrue(sse_ready.wait(3.0))
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "heathen.auto": SimpleNamespace(
+                        AutoConfig=_Cfg, AutoPipeline=_QuickPassPipeline
+                    )
+                },
+            ):
+                code, _ = self._post(
+                    "auto/run", model="Qwen/Qwen3-8B", out_dir=str(out_b)
+                )
+                self.assertEqual(code, 202)
+                self.assertTrue(done_event.wait(5.0))
+                self.assertEqual(lock_state_on_complete, [False])
+                # Immediate follow-up run must be accepted (202), not 409.
+                out_c = Path(tmp) / "out_followup_2"
+                code2, resp2 = self._post(
+                    "auto/run", model="Qwen/Qwen3-8B", out_dir=str(out_c)
+                )
+                self.assertEqual(code2, 202, resp2)
+                st2 = self._join("completed")
+            watcher.join(timeout=2.0)
+            # Real auto.py payloads without "message" key produce human-readable stage messages.
+            self.assertIn("single_gated_ara", st2["auto_stages"][0]["message"])
+            self.assertIn("PASS", st2["auto_stages"][-1]["message"])
+
+    def test_auto_run_cancel_event_forwarding_and_stage_abort(self) -> None:
+        @dataclasses.dataclass
+        class _Cfg:
+            model: str
+            out_dir: Path
+            preset: str = "zero-tax"
+            plan_only: bool = False
+            max_trials: int = 8
+            max_rank: int = 32
+            seed: int = 42
+            quantization: str | None = None
+            batch_size: int | None = None
+            allow_gguf: bool = False
+            json_output: bool = False
+
+        class AutoCancelledError(Exception):
+            pass
+
+        # Case 1: Pipeline accepts cancel_event and raises AutoCancelledError.
+        entered_1 = threading.Event()
+        received_cancel_events: list[threading.Event] = []
+
+        class _CancelAwarePipeline:
+            def __init__(self, config: _Cfg) -> None:
+                self.config = config
+
+            def run(
+                self,
+                progress_callback: Any = None,
+                *,
+                cancel_event: threading.Event | None = None,
+            ) -> Any:
+                assert cancel_event is not None
+                received_cancel_events.append(cancel_event)
+                if progress_callback:
+                    progress_callback(
+                        "RESOLVE", {"recommended_route": "single_gated_ara"}
+                    )
+                entered_1.set()
+                if cancel_event.wait(5.0):
+                    raise AutoCancelledError("cancelled by user")
+                raise AssertionError("cancel_event was not set")
+
+        # Case 2: Legacy pipeline without cancel_event param; on_stage aborts before PASS.
+        entered_2 = threading.Event()
+        release_2 = threading.Event()
+        published_after_cancel = {"called": False}
+
+        class _LegacyPipeline:
+            def __init__(self, config: _Cfg) -> None:
+                self.config = config
+
+            def run(self, progress_callback: Any = None) -> Any:
+                assert progress_callback is not None
+                progress_callback("RESOLVE", {"message": "resolved"})
+                entered_2.set()
+                release_2.wait(5.0)
+                progress_callback("SEARCH", {"message": "searching"})
+                published_after_cancel["called"] = True
+                return {"status": "PASS", "exit_code": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(
+                sys.modules,
+                {
+                    "heathen.auto": SimpleNamespace(
+                        AutoConfig=_Cfg, AutoPipeline=_CancelAwarePipeline
+                    )
+                },
+            ):
+                code, _ = self._post(
+                    "auto/run",
+                    model="Qwen/Qwen3-8B",
+                    out_dir=str(Path(tmp) / "cancel_1"),
+                )
+                self.assertEqual(code, 202)
+                self.assertTrue(entered_1.wait(3.0))
+                self.assertEqual(self._post("cancel")[0], 200)
+                st1 = self._join("cancelled")
+            self.assertEqual(len(received_cancel_events), 1)
+            self.assertIn("RESOLVE", st1["progress"]["message"])
+            self.assertNotIn("0/8 trials", st1["progress"]["message"])
+            self.assertFalse(self.state._model_lock.locked())
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "heathen.auto": SimpleNamespace(
+                        AutoConfig=_Cfg, AutoPipeline=_LegacyPipeline
+                    )
+                },
+            ):
+                code, _ = self._post(
+                    "auto/run",
+                    model="Qwen/Qwen3-8B",
+                    out_dir=str(Path(tmp) / "cancel_2"),
+                )
+                self.assertEqual(code, 202)
+                self.assertTrue(entered_2.wait(3.0))
+                self.assertEqual(self._post("cancel")[0], 200)
+                release_2.set()
+                st2 = self._join("cancelled")
+            self.assertFalse(published_after_cancel["called"])
+            self.assertNotEqual(st2["auto_stage"], "PASS")
+            self.assertIsNone(st2["auto_result"])
+
+    def test_auto_model_validation_oserror_400_safe_default_out_dir_and_plan_seq(
+        self,
+    ) -> None:
+        @dataclasses.dataclass
+        class _Cfg:
+            model: str
+            out_dir: Path
+            preset: str = "zero-tax"
+            plan_only: bool = False
+            max_trials: int = 8
+            max_rank: int = 32
+            seed: int = 42
+            quantization: str | None = None
+            batch_size: int | None = None
+            allow_gguf: bool = False
+            json_output: bool = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_dir = root / "valid_model"
+            valid_dir.mkdir()
+            (valid_dir / "config.json").write_text('{"model_type": "qwen3"}')
+
+            missing_cfg_dir = root / "no_cfg_model"
+            missing_cfg_dir.mkdir()
+
+            symlink_dir = root / "symlink_model"
+            symlink_dir.symlink_to(valid_dir, target_is_directory=True)
+
+            symlink_cfg_dir = root / "symlink_cfg_model"
+            symlink_cfg_dir.mkdir()
+            (symlink_cfg_dir / "config.json").symlink_to(valid_dir / "config.json")
+
+            huge_cfg_dir = root / "huge_cfg_model"
+            huge_cfg_dir.mkdir()
+            (huge_cfg_dir / "config.json").write_bytes(b" " * (10 * 1024 * 1024 + 1))
+
+            nonempty_out = root / "nonempty_out"
+            nonempty_out.mkdir()
+            (nonempty_out / "keep.txt").write_text("do not delete")
+
+            symlink_out = root / "symlink_out"
+            symlink_out.symlink_to(root, target_is_directory=True)
+
+            fake_auto = SimpleNamespace(
+                AutoConfig=_Cfg,
+                AutoPipeline=Mock(),
+                profile_model_spec=lambda m, **kw: {
+                    "model_id": m,
+                    "family": "qwen3",
+                    "recommended_route": "single_gated_ara",
+                },
+            )
+
+            with patch.dict(sys.modules, {"heathen.auto": fake_auto}):
+                # Reject bad repo IDs, missing paths, symlinks, missing/huge config.json, ~otheruser
+                for bad_model in (
+                    "http://evil.example/model",
+                    "org/repo/extra",
+                    "org/model.git",
+                    "not-a-repo",
+                    "~otheruser/model",
+                    "/definitely/does/not/exist/model",
+                    str(missing_cfg_dir),
+                    str(symlink_dir),
+                    str(symlink_cfg_dir),
+                    str(huge_cfg_dir),
+                ):
+                    with self.subTest(bad_model=bad_model):
+                        self.assertEqual(
+                            self._post("auto/plan", model=bad_model)[0], 400
+                        )
+                        self.assertEqual(
+                            self._post("auto/run", model=bad_model)[0], 400
+                        )
+
+                # Valid local directory succeeds on /api/auto/plan
+                code, plan = self._post("auto/plan", model=str(valid_dir))
+                self.assertEqual(code, 200, plan)
+                self.assertEqual(plan["model_id"], str(valid_dir.resolve()))
+
+                # Pre-existing non-empty or symlinked out_dir rejected with 400
+                self.assertEqual(
+                    self._post(
+                        "auto/run", model="Qwen/Qwen3-8B", out_dir=str(nonempty_out)
+                    )[0],
+                    400,
+                )
+                self.assertEqual(
+                    self._post(
+                        "auto/run", model="Qwen/Qwen3-8B", out_dir=str(symlink_out)
+                    )[0],
+                    400,
+                )
+                self.assertEqual(
+                    (nonempty_out / "keep.txt").read_text(), "do not delete"
+                )
+
+            # OSError / ValueError from profile_model_spec maps to HTTP 400 (never 500)
+            for exc in (OSError("offline hub"), ValueError("malformed config.json")):
+                with (
+                    self.subTest(exc=type(exc).__name__),
+                    patch.dict(
+                        sys.modules,
+                        {
+                            "heathen.auto": SimpleNamespace(
+                                profile_model_spec=Mock(side_effect=exc)
+                            )
+                        },
+                    ),
+                ):
+                    code, err = self._post("auto/plan", model="Qwen/Qwen3-8B")
+                    self.assertEqual(code, 400, err)
+                    self.assertIn("Auto Plan", err["error"])
+
+            # Default out_dir works safely even when CWD is a symlinked directory
+            seen_out_dirs: list[Path] = []
+
+            class _CapturePipeline:
+                def __init__(self, config: _Cfg) -> None:
+                    seen_out_dirs.append(config.out_dir)
+
+                def run(self, progress_callback: Any = None) -> dict[str, Any]:
+                    return {"status": "PASS", "exit_code": 0}
+
+            symlink_cwd = root / "cwd_link"
+            real_cwd = root / "cwd_real"
+            real_cwd.mkdir()
+            symlink_cwd.symlink_to(real_cwd, target_is_directory=True)
+            safe_home = root / "safe_home"
+            safe_home.mkdir()
+
+            with (
+                patch.dict(os.environ, {"HOME": str(safe_home)}),
+                patch.object(Path, "cwd", return_value=symlink_cwd),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "heathen.auto": SimpleNamespace(
+                            AutoConfig=_Cfg, AutoPipeline=_CapturePipeline
+                        )
+                    },
+                ),
+            ):
+                code, accepted = self._post("auto/run", model="Qwen/Qwen3-8B")
+                self.assertEqual(code, 202, accepted)
+                self._join("completed")
+            self.assertEqual(len(seen_out_dirs), 1)
+            self.assertTrue(
+                seen_out_dirs[0].is_relative_to(
+                    (safe_home / "heathen-auto-runs").resolve()
+                )
+            )
+
+            # Server-side sequence guard: slower earlier auto_plan cannot overwrite newer one
+            first_entered = threading.Event()
+            release_first = threading.Event()
+
+            def sequenced_profile(model_id: str, **_kw: Any) -> dict[str, Any]:
+                if model_id == "org/model-a":
+                    first_entered.set()
+                    release_first.wait(5.0)
+                return {"model_id": model_id, "family": "qwen3"}
+
+            with patch.dict(
+                sys.modules,
+                {"heathen.auto": SimpleNamespace(profile_model_spec=sequenced_profile)},
+            ):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_a = pool.submit(self.state.auto_plan, model="org/model-a")
+                    self.assertTrue(first_entered.wait(3.0))
+                    fut_b = pool.submit(self.state.auto_plan, model="org/model-b")
+                    self.assertEqual(fut_b.result()["model_id"], "org/model-b")
+                    release_first.set()
+                    self.assertEqual(fut_a.result()["model_id"], "org/model-a")
+            self.assertEqual(
+                self._status()["last_auto_plan"]["model_id"], "org/model-b"
+            )
+
     @unittest.skipUnless(
         shutil.which("node"), "Node required to execute the embedded UI"
     )
@@ -2426,6 +2854,112 @@ setImmediate(async () => {
   assert.equal(get("auto-stage-terminal").dataset.state, "hold");
   assert.match(get("auto-hold-reason").textContent, /BENIGN_FIRE/);
   assert(!get("auto-hold-reason").classList.contains("hidden"));
+
+  // Early HOLD at BASELINE must NOT paint unexecuted SEARCH / VERIFY pills green ("done").
+  send("complete", {
+    job_id:"auto1", event_id:7, status:"completed", mode:"auto",
+    auto_status:"HOLD", auto_stage:"HOLD",
+    auto_stages:[{ stage:"RESOLVE" }, { stage:"BASELINE" }, { stage:"HOLD" }],
+    auto_result:{
+      status:"HOLD",
+      hold_reason:"CENSORED_BASELINE",
+      bundle_dir:null,
+      serve_command:null,
+      stages:[
+        { stage:"RESOLVE", payload:{} },
+        { stage:"BASELINE", payload:{} },
+        { stage:"HOLD", payload:{ failing_stage:"BASELINE" } },
+      ],
+    },
+    summary:"Auto Unlock HOLD (CENSORED_BASELINE)",
+  });
+  assert.equal(get("auto-stage-resolve").dataset.state, "done");
+  assert.equal(get("auto-stage-baseline").dataset.state, "hold");
+  assert.equal(get("auto-stage-search").dataset.state, "");
+  assert.equal(get("auto-stage-verify").dataset.state, "");
+  assert.equal(get("auto-stage-terminal").textContent, "HOLD");
+  assert.equal(get("auto-stage-terminal").dataset.state, "hold");
+
+  // Cancelled during SEARCH must keep VERIFY blank and show CANCELLED.
+  send("cancelled", {
+    job_id:"auto1", event_id:8, status:"cancelled", mode:"auto",
+    auto_stage:"SEARCH",
+    auto_stages:[{ stage:"RESOLVE" }, { stage:"BASELINE" }, { stage:"SEARCH" }],
+    message:"Auto Unlock cancelled during SEARCH.",
+  });
+  // Clear autoResult via snapshot for a clean cancelled-without-result check
+  events.snapshot({ data: JSON.stringify({
+    ...initial, status:"cancelled", job_id:"auto2", event_id:9,
+    auto_stage:"SEARCH",
+    auto_stages:[{ stage:"RESOLVE" }, { stage:"BASELINE" }, { stage:"SEARCH" }],
+    auto_result:null,
+    progress:{ stage:"cancelled", message:"Auto Unlock cancelled during SEARCH.", percent:65 },
+  }) });
+  assert.equal(get("auto-stage-resolve").dataset.state, "done");
+  assert.equal(get("auto-stage-baseline").dataset.state, "done");
+  assert.equal(get("auto-stage-search").dataset.state, "hold");
+  assert.equal(get("auto-stage-verify").dataset.state, "");
+  assert.equal(get("auto-stage-terminal").textContent, "CANCELLED");
+  assert.equal(get("auto-stage-terminal").dataset.state, "hold");
+});
+"""
+        subprocess.run(
+            ["node", "-"],
+            input=_MINI_DOM + harness + script,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+    @unittest.skipUnless(
+        shutil.which("node"), "Node required to execute the embedded UI"
+    )
+    def test_browser_auto_plan_sequence_guard_drops_stale_response(self) -> None:
+        html_doc = studio_ui.render_studio_html("test")
+        script = re.findall(r"<script[^>]*>(.*?)</script>", html_doc, re.DOTALL)[0]
+        harness = r"""
+let resolveSlowPlan;
+const initial = {
+  status:"idle", event_id:0, job_id:null, kl_budget:.10, n_trials:8,
+  quantization:"auto", recipe:"auto", demo_mode:false,
+  use_classifier:false, gate_scorer:"linear_probe",
+  recipes:[
+    { id:"auto", short_name:"Auto Zero-Tax", badge:"Recommended", modifier:"Auto GatedLoRA", default_kl_budget:0.10, default_n_trials:8 },
+  ],
+  progress:{},
+};
+global.fetch = async (path, init) => {
+  if (path === "/api/auto/plan") {
+    const body = JSON.parse(init.body);
+    if (body.model === "org/slow-model") {
+      return await new Promise((resolve) => {
+        resolveSlowPlan = () => resolve({
+          ok:true,
+          json:async () => ({ model_id:"org/slow-model", family:"llama", recommended_route:"single_gated_ara" }),
+        });
+      });
+    }
+    return {
+      ok:true,
+      json:async () => ({ model_id:body.model, family:"qwen3", recommended_route:"dual_reasoning_stack" }),
+    };
+  }
+  return { ok:true, json:async () => initial };
+};
+get("model-input").value = "org/slow-model";
+setImmediate(async () => {
+  // Start slow plan for org/slow-model
+  const slowPromise = get("auto-plan-btn").on.click();
+  // User edits model input before slow plan completes
+  get("model-input").value = "org/fast-model";
+  get("model-input").on.input();
+  assert(get("auto-plan-card").classList.contains("hidden"));
+  // Resolve stale slow plan — must be ignored and keep plan card hidden
+  resolveSlowPlan();
+  await slowPromise;
+  assert(get("auto-plan-card").classList.contains("hidden"));
+  assert.equal(get("auto-plan-btn").textContent, "Auto Plan");
+  assert.equal(get("auto-plan-btn").disabled, false);
 });
 """
         subprocess.run(

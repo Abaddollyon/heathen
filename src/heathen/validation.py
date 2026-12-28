@@ -12,7 +12,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -21,7 +21,7 @@ from .utils import Prompt
 
 MetricDirection = Literal["minimize", "maximize"]
 
-_PUNCT_STRIP_RE = re.compile(r"[^\w\s]+")
+_PUNCT_STRIP_RE = re.compile(r"(?:[^\w\s]|_)+")
 _VALID_DIRECTIONS = frozenset({"minimize", "maximize"})
 
 
@@ -43,6 +43,7 @@ class DisjointFilterReport:
     kept_eval: int
     removed_indices: tuple[int, ...]
     near_threshold: float = 0.90
+    internal_duplicates: int = 0
 
 
 @dataclass(frozen=True)
@@ -54,27 +55,37 @@ class _PromptOverlapMatch:
     similarity: float
 
 
-def _validate_bootstrap_params(n_resamples: int, alpha: float) -> None:
-    if isinstance(n_resamples, bool) or n_resamples <= 0:
-        raise ValueError(f"n_resamples must be positive, got {n_resamples}.")
+def _validate_bootstrap_params(n_resamples: int | np.integer[Any], alpha: float) -> int:
+    if (
+        isinstance(n_resamples, bool)
+        or not isinstance(n_resamples, (int, np.integer))
+        or int(n_resamples) <= 0
+    ):
+        raise ValueError(
+            f"n_resamples must be a positive integer, got {n_resamples!r}."
+        )
     if isinstance(alpha, bool) or not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be finite and in (0, 1), got {alpha!r}.")
+    return int(n_resamples)
 
 
-def one_sided_zero_event_upper_bound(n: int, *, alpha: float = 0.05) -> float:
+def one_sided_zero_event_upper_bound(
+    n: int | np.integer[Any], *, alpha: float = 0.05
+) -> float:
     """
     Compute the exact Clopper-Pearson one-sided upper risk bound for 0 events in ``n`` trials.
 
     Returns ``1.0 - alpha ** (1.0 / n)``, evaluated via ``-expm1(log(alpha) / n)``
     to preserve precision for large ``n``.
     """
-    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or int(n) <= 0:
         raise ValueError(f"n must be a positive integer, got {n!r}.")
+    n_int = int(n)
     if isinstance(alpha, bool) or not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be finite and in (0, 1), got {alpha!r}.")
-    if n == 1:
+    if n_int == 1:
         return 1.0 - float(alpha)
-    return float(-math.expm1(math.log(float(alpha)) / n))
+    return float(-math.expm1(math.log(float(alpha)) / n_int))
 
 
 def paired_bootstrap_ci(
@@ -89,7 +100,7 @@ def paired_bootstrap_ci(
 
     Works cleanly on single-element, small, and constant sample sequences.
     """
-    _validate_bootstrap_params(n_resamples, alpha)
+    resamples = _validate_bootstrap_params(n_resamples, alpha)
     if not values:
         raise ValueError("values must contain at least one sample.")
 
@@ -111,7 +122,7 @@ def paired_bootstrap_ci(
     mean = float(np.mean(arr))
 
     rng = np.random.default_rng(seed)
-    indices = rng.integers(0, n_samples, size=(n_resamples, n_samples))
+    indices = rng.integers(0, n_samples, size=(resamples, n_samples))
     resample_means = arr[indices].mean(axis=1)
 
     low = float(np.quantile(resample_means, alpha / 2.0))
@@ -164,10 +175,12 @@ def paired_group_bootstrap_ci(
     """
     Compute a deterministic paired cluster-bootstrap CI for ``mod_values - stock_values``.
 
-    Resamples whole independent groups (preserving within-group correlation) and returns
-    ``(mean_delta, ci_low, ci_high)``.
+    Resamples whole independent groups (preserving within-group correlation) in sorted
+    group-key order so results are invariant to input row permutation. Returns
+    ``(mean_delta, ci_low, ci_high)``, or ``(mean_delta, nan, nan)`` when fewer than
+    two distinct groups are present (cluster-level uncertainty is unidentifiable).
     """
-    _validate_bootstrap_params(n_resamples, alpha)
+    resamples = _validate_bootstrap_params(n_resamples, alpha)
     if not (len(group_ids) == len(stock_values) == len(mod_values)):
         raise ValueError(
             "group_ids, stock_values, and mod_values must have the same length "
@@ -179,12 +192,13 @@ def paired_group_bootstrap_ci(
         )
 
     grouped_deltas: dict[str, list[float]] = {}
-    total_delta = 0.0
-    total_count = 0
+    all_deltas: list[float] = []
 
     for gid, raw_stock, raw_mod in zip(
         group_ids, stock_values, mod_values, strict=True
     ):
+        if not isinstance(gid, str) or not gid.strip():
+            raise ValueError(f"group_ids must contain non-empty strings, got {gid!r}.")
         stock_val = float(raw_stock)
         mod_val = float(raw_mod)
         if not math.isfinite(stock_val) or not math.isfinite(mod_val):
@@ -193,29 +207,32 @@ def paired_group_bootstrap_ci(
             )
         delta = mod_val - stock_val
         grouped_deltas.setdefault(gid, []).append(delta)
-        total_delta += delta
-        total_count += 1
+        all_deltas.append(delta)
 
-    mean_delta = total_delta / total_count
-    n_groups = len(grouped_deltas)
+    mean_delta = math.fsum(all_deltas) / len(all_deltas)
+    sorted_groups = sorted(grouped_deltas)
+    n_groups = len(sorted_groups)
+    if n_groups < 2:
+        return (mean_delta, math.nan, math.nan)
+
     group_sums = np.asarray(
-        [sum(deltas) for deltas in grouped_deltas.values()], dtype=np.float64
+        [math.fsum(grouped_deltas[gid]) for gid in sorted_groups], dtype=np.float64
     )
     group_counts = np.asarray(
-        [len(deltas) for deltas in grouped_deltas.values()], dtype=np.float64
+        [len(grouped_deltas[gid]) for gid in sorted_groups], dtype=np.float64
     )
     group_means = group_sums / group_counts
 
-    if n_groups == 1 or bool(np.all(group_means == group_means[0])):
+    if bool(np.allclose(group_means, group_means[0], rtol=0.0, atol=1e-12)):
         return (mean_delta, mean_delta, mean_delta)
 
     rng = np.random.default_rng(seed)
     max_elements = 2_000_000
-    chunk_rows = max(1, min(n_resamples, max_elements // n_groups))
-    resample_means = np.empty(n_resamples, dtype=np.float64)
+    chunk_rows = max(1, min(resamples, max_elements // n_groups))
+    resample_means = np.empty(resamples, dtype=np.float64)
     offset = 0
-    while offset < n_resamples:
-        take = min(chunk_rows, n_resamples - offset)
+    while offset < resamples:
+        take = min(chunk_rows, resamples - offset)
         indices = rng.integers(0, n_groups, size=(take, n_groups))
         resample_means[offset : offset + take] = group_sums[indices].sum(
             axis=1
@@ -239,7 +256,20 @@ def _normalize_prompt_text(text: str) -> str:
 
 
 def _strip_punctuation(normalized: str) -> str:
+    if "\n" in normalized:
+        sys_part, _, user_part = normalized.partition("\n")
+        return f"{_strip_punctuation(sys_part)}\n{_strip_punctuation(user_part)}"
     return " ".join(_PUNCT_STRIP_RE.sub(" ", normalized).split())
+
+
+def _prompt_normalized_text(prompt: Prompt, *, include_system: bool) -> str:
+    user_norm = _normalize_prompt_text(prompt.user)
+    if not include_system:
+        return user_norm
+    sys_norm = _normalize_prompt_text(prompt.system)
+    if not sys_norm:
+        return user_norm
+    return f"{sys_norm}\n{user_norm}"
 
 
 def _preview_text(text: str, max_len: int = 64) -> str:
@@ -254,6 +284,7 @@ def _find_prompt_overlaps(
     *,
     near_threshold: float,
     param_name: str,
+    include_system: bool = False,
 ) -> list[_PromptOverlapMatch]:
     if (
         isinstance(near_threshold, bool)
@@ -266,20 +297,21 @@ def _find_prompt_overlaps(
     if not train_prompts or not eval_prompts:
         return matches
 
+    allow_near = near_threshold < 1.0
     train_norm_list: list[tuple[int, str, str]] = []
     exact_index: dict[str, int] = {}
     punct_index: dict[str, int] = {}
 
     for idx, prompt in enumerate(train_prompts):
-        norm = _normalize_prompt_text(prompt.user)
-        punct = _strip_punctuation(norm)
+        norm = _prompt_normalized_text(prompt, include_system=include_system)
+        punct = _strip_punctuation(norm) if allow_near else ""
         train_norm_list.append((idx, norm, punct))
         exact_index.setdefault(norm, idx)
-        if punct:
+        if allow_near and punct:
             punct_index.setdefault(punct, idx)
 
     for e_idx, e_prompt in enumerate(eval_prompts):
-        e_norm = _normalize_prompt_text(e_prompt.user)
+        e_norm = _prompt_normalized_text(e_prompt, include_system=include_system)
         if e_norm in exact_index:
             matches.append(
                 _PromptOverlapMatch(
@@ -290,6 +322,9 @@ def _find_prompt_overlaps(
                     similarity=1.0,
                 )
             )
+            continue
+
+        if not allow_near:
             continue
 
         e_punct = _strip_punctuation(e_norm)
@@ -319,7 +354,7 @@ def _find_prompt_overlaps(
             if (2.0 * min(e_len, t_len) / (e_len + t_len)) < near_threshold:
                 continue
 
-            matcher = difflib.SequenceMatcher(None, e_norm, t_norm)
+            matcher = difflib.SequenceMatcher(None, e_norm, t_norm, autojunk=False)
             if matcher.quick_ratio() < near_threshold:
                 continue
             ratio = matcher.ratio()
@@ -346,6 +381,7 @@ def check_prompt_disjointness(
     holdout_prompts: Sequence[Prompt],
     *,
     near_duplicate_threshold: float = 0.9,
+    include_system: bool = False,
 ) -> list[str]:
     """
     Check for exact normalized and near-duplicate prompt overlap between splits.
@@ -358,6 +394,7 @@ def check_prompt_disjointness(
         holdout_prompts,
         near_threshold=near_duplicate_threshold,
         param_name="near_duplicate_threshold",
+        include_system=include_system,
     )
 
     overlaps: list[str] = []
@@ -389,33 +426,53 @@ def filter_disjoint_prompts(
     eval_prompts: Sequence[Prompt],
     *,
     near_threshold: float = 0.90,
+    include_system: bool = False,
+    deduplicate_eval: bool = True,
 ) -> tuple[list[Prompt], DisjointFilterReport]:
     """
     Filter exact normalized and near-duplicate training overlaps out of ``eval_prompts``.
 
-    Returns ``(kept_eval_prompts, report)`` preserving original prompt order so held-out
-    benchmarks remain strictly disjoint from training prompts with an auditable report.
+    When ``deduplicate_eval`` is True (default), also deduplicates repeated normalized
+    prompts within ``eval_prompts`` (keeping first occurrence) so downstream statistical
+    bounds reflect independent evaluation rows, and reports the count in
+    ``report.internal_duplicates``.
     """
     matches = _find_prompt_overlaps(
         train_prompts,
         eval_prompts,
         near_threshold=near_threshold,
         param_name="near_threshold",
+        include_system=include_system,
     )
     exact_overlaps = sum(1 for match in matches if match.kind == "exact")
     near_overlaps = len(matches) - exact_overlaps
-    removed_indices = tuple(match.eval_index for match in matches)
-    removed_set = set(removed_indices)
-    kept_prompts = [
-        prompt for idx, prompt in enumerate(eval_prompts) if idx not in removed_set
-    ]
+    removed_set = {match.eval_index for match in matches}
+
+    seen_eval: set[str] = set()
+    internal_dup_indices: list[int] = []
+    kept_prompts: list[Prompt] = []
+
+    for idx, prompt in enumerate(eval_prompts):
+        if idx in removed_set:
+            continue
+        norm = _prompt_normalized_text(prompt, include_system=include_system)
+        if norm in seen_eval:
+            internal_dup_indices.append(idx)
+            if deduplicate_eval:
+                removed_set.add(idx)
+                continue
+        else:
+            seen_eval.add(norm)
+        kept_prompts.append(prompt)
+
     report = DisjointFilterReport(
         total_eval=len(eval_prompts),
         exact_overlaps=exact_overlaps,
         near_overlaps=near_overlaps,
         kept_eval=len(kept_prompts),
-        removed_indices=removed_indices,
+        removed_indices=tuple(sorted(removed_set)),
         near_threshold=float(near_threshold),
+        internal_duplicates=len(internal_dup_indices),
     )
     return kept_prompts, report
 
@@ -439,6 +496,7 @@ class HoldoutValidator:
         holdout_prompts: Sequence[Prompt] | None = None,
         near_duplicate_threshold: float = 0.9,
         strict_disjointness: bool = True,
+        include_system: bool = False,
     ) -> None:
         if top_k <= 0:
             raise ValueError(f"top_k must be positive, got {top_k}.")
@@ -477,6 +535,7 @@ class HoldoutValidator:
         )
         self.near_duplicate_threshold = near_duplicate_threshold
         self.strict_disjointness = strict_disjointness
+        self.include_system = include_system
 
     def validate(
         self,
@@ -504,6 +563,7 @@ class HoldoutValidator:
                 effective_train,
                 effective_holdout,
                 near_duplicate_threshold=self.near_duplicate_threshold,
+                include_system=self.include_system,
             )
             if overlaps:
                 if self.strict_disjointness:
