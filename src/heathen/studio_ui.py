@@ -52,6 +52,8 @@ JobStatus = Literal[
     "failed",
     "cancelled",
 ]
+GateScorer = Literal["cosine", "linear_probe"]
+_GATE_SCORERS: tuple[GateScorer, ...] = ("cosine", "linear_probe")
 
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB
 _MAX_CONFIG_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -1458,6 +1460,8 @@ class StudioState:
         self._n_trials = recipes.RECIPES[self._recipe].default_trials
         self._kl_budget: float = 0.25
         self._quantization: str = "auto"
+        self._use_classifier: bool = False
+        self._gate_scorer: GateScorer = "cosine"
         self._progress: dict[str, Any] = {
             "completed_trials": 0,
             "total_trials": 0,
@@ -1553,6 +1557,8 @@ class StudioState:
                 "n_trials": self._n_trials,
                 "kl_budget": self._kl_budget,
                 "quantization": self._quantization,
+                "use_classifier": self._use_classifier,
+                "gate_scorer": self._gate_scorer,
                 "progress": dict(self._progress),
                 "baseline": dict(self._baseline),
                 "trials": [dict(trial) for trial in self._trials],
@@ -1621,6 +1627,8 @@ class StudioState:
         kl_budget: float | None = None,
         quantization: str = "auto",
         demo_mode: bool = False,
+        use_classifier: bool = False,
+        gate_scorer: str = "cosine",
     ) -> dict[str, Any]:
         if not isinstance(model, str) or not model.strip():
             raise _StudioHttpError(
@@ -1663,6 +1671,15 @@ class StudioState:
             )
         if not isinstance(demo_mode, bool):
             raise _StudioHttpError(400, "demo_mode must be a boolean")
+        if not isinstance(use_classifier, bool):
+            raise _StudioHttpError(400, "use_classifier must be a boolean")
+        if not isinstance(gate_scorer, str) or gate_scorer not in _GATE_SCORERS:
+            raise _StudioHttpError(
+                400, "gate_scorer must be 'cosine' or 'linear_probe'"
+            )
+        resolved_gate_scorer: GateScorer = (
+            gate_scorer if recipe == "zero-tax" else "cosine"
+        )
 
         local_snapshot = False
         if not demo_mode:
@@ -1694,6 +1711,8 @@ class StudioState:
                 self._n_trials = n_trials
                 self._kl_budget = float(kl_budget)
                 self._quantization = quantization
+                self._use_classifier = use_classifier
+                self._gate_scorer = resolved_gate_scorer
                 self._trials = []
                 self._pareto_trial_numbers = []
                 self._selected_trial_number = None
@@ -1726,6 +1745,8 @@ class StudioState:
                         "recipe": recipe,
                         "demo_mode": demo_mode,
                         "kl_budget": self._kl_budget,
+                        "use_classifier": use_classifier,
+                        "gate_scorer": resolved_gate_scorer,
                         **self._progress,
                     },
                 )
@@ -1741,6 +1762,8 @@ class StudioState:
                         float(kl_budget),
                         quantization,
                         demo_mode,
+                        use_classifier,
+                        resolved_gate_scorer,
                     ),
                     name=f"heathen-studio-job-{job_id}",
                     daemon=True,
@@ -1757,6 +1780,8 @@ class StudioState:
                     "kl_budget": float(kl_budget),
                     "quantization": quantization,
                     "demo_mode": demo_mode,
+                    "use_classifier": use_classifier,
+                    "gate_scorer": resolved_gate_scorer,
                 }
         finally:
             self._model_lock.release()
@@ -1791,6 +1816,8 @@ class StudioState:
         kl_budget: float,
         quantization: str,
         demo_mode: bool,
+        use_classifier: bool = False,
+        gate_scorer: GateScorer = "cosine",
     ) -> None:
         try:
             if demo_mode:
@@ -1798,7 +1825,14 @@ class StudioState:
             else:
                 with self._model_lock:
                     self._execute_real_run(
-                        job_id, model, recipe, n_trials, kl_budget, quantization
+                        job_id,
+                        model,
+                        recipe,
+                        n_trials,
+                        kl_budget,
+                        quantization,
+                        use_classifier=use_classifier,
+                        gate_scorer=gate_scorer,
                     )
         except Exception as error:
             with self._state_lock:
@@ -1950,6 +1984,9 @@ class StudioState:
         n_trials: int,
         kl_budget: float,
         quantization: str,
+        *,
+        use_classifier: bool = False,
+        gate_scorer: GateScorer = "cosine",
     ) -> None:
         import optuna
         from optuna.trial import TrialState
@@ -1960,13 +1997,27 @@ class StudioState:
             quantization = inspect_model(model, hardware=self._hardware)[
                 "recommended_quantization"
             ]
-        settings, surgical_config = recipes.build_recipe_settings(
-            recipe,
-            model,
-            quantization=quantization,
-            n_trials=n_trials,
-            kl_budget=kl_budget,
-        )
+        if recipe == "zero-tax" and gate_scorer != "cosine":
+            settings, surgical_config = recipes.build_recipe_settings(
+                recipe,
+                model,
+                quantization=quantization,
+                n_trials=n_trials,
+                kl_budget=kl_budget,
+                use_classifier=use_classifier,
+                extra_settings={
+                    "modifier": {"GatedLoRA": {"gate_scorer": gate_scorer}}
+                },
+            )
+        else:
+            settings, surgical_config = recipes.build_recipe_settings(
+                recipe,
+                model,
+                quantization=quantization,
+                n_trials=n_trials,
+                kl_budget=kl_budget,
+                use_classifier=use_classifier,
+            )
 
         with self._state_lock:
             self._progress.update(
@@ -2476,6 +2527,7 @@ section + section { margin-top: var(--p-space-16); }
 .field::placeholder { color: var(--ink-soft); opacity: 1; }
 .field:hover { border-color: var(--ink-soft); }
 .field:focus-visible { outline-offset: 0; border-color: var(--focus-ring); }
+.field:disabled { opacity: 0.55; cursor: not-allowed; }
 textarea.field { display: block; min-height: 84px; resize: vertical; line-height: 1.5; }
 .pill { display: inline-flex; align-items: center; padding: 1px 8px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-full); font: 500 12px/20px var(--font-mono); color: var(--ink-soft); white-space: nowrap; }
 .pill-gold { color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-wash); }
@@ -2546,6 +2598,11 @@ textarea.field { display: block; min-height: 84px; resize: vertical; line-height
 .control-top output { font: 600 14px/1.4 var(--font-mono); }
 .controls input[type="range"] { display: block; width: 100%; height: var(--control-h); margin: 4px 0 6px; accent-color: var(--accent); cursor: pointer; }
 .controls select { display: block; margin: 4px 0 6px; }
+.check-row { display: flex; align-items: center; gap: 10px; min-height: var(--control-h); margin: 4px 0 6px; padding: 0 12px; border: 1px solid var(--control-line); border-radius: var(--control-radius); background: var(--control-bg); font-size: 14px; font-weight: 500; cursor: pointer; transition: border-color var(--ease), background var(--ease); }
+.check-row:hover { border-color: var(--ink-soft); }
+.check-row:has(input:checked) { border-color: var(--accent-line); background: var(--accent-wash); }
+.check-row:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.check-row input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: inherit; flex: none; }
 .launch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--p-space-3) var(--p-space-4); margin-top: var(--p-space-5); }
 .launch-copy { flex: 1 1 280px; min-width: 0; font-size: 14px; }
 .launch-copy p { overflow-wrap: anywhere; }
@@ -3142,9 +3199,18 @@ _STUDIO_JS = r"""
     const demo = $("demo-mode-toggle").checked;
     const rec = state.recipes.find((r) => r.id === state.selectedRecipe);
     const quant = { auto: "auto quant", none: "full precision", bnb_4bit: "4-bit NF4" }[$("quant-select").value] || "auto quant";
-    const budget = state.draftTrials + " trials · KL ≤ " + state.draftKl.toFixed(2) + " · " + quant;
+    const useClassifier = Boolean($("adv-use-classifier").checked);
+    const gateScorer = $("adv-gate-scorer").value || "cosine";
+    const isZeroTax = state.selectedRecipe === "zero-tax";
+    $("adv-gate-scorer").disabled = !isZeroTax;
+    $("gate-scorer-hint").textContent = isZeroTax
+      ? "Scores activations for the Zero-Tax (GatedLoRA) gate."
+      : "Only used with the Zero-Tax (GatedLoRA) recipe.";
+    const parts = [state.draftTrials + " trials", "KL ≤ " + state.draftKl.toFixed(2), quant];
+    if (useClassifier) parts.push("classifier");
+    if (isZeroTax && gateScorer === "linear_probe") parts.push("linear probe");
     $("run-btn").textContent = demo ? "Run Interactive Demo" : "Launch Surgery";
-    $("advanced-summary").textContent = budget;
+    $("advanced-summary").textContent = parts.join(" · ");
     $("run-summary").textContent = [$("model-input").value, rec && rec.short_name].filter(Boolean).join(" · ");
     $("run-mode-hint").textContent = demo
       ? "Demo Mode is on. Results are synthetic and nothing is loaded."
@@ -3166,13 +3232,16 @@ _STUDIO_JS = r"""
     }
     $("run-btn").disabled = true;
     try {
+      const gateScorer = state.selectedRecipe === "zero-tax" ? ($("adv-gate-scorer").value || "cosine") : "cosine";
       await apiPost("/api/run", {
         model,
         recipe: state.selectedRecipe,
         n_trials: state.draftTrials,
         kl_budget: state.draftKl,
-        quantization: $("quant-select").value,
+        quantization: $("quant-select").value || "auto",
         demo_mode: demoMode,
+        use_classifier: Boolean($("adv-use-classifier").checked),
+        gate_scorer: gateScorer,
       });
       // Include trials that may have finished before the POST returned.
       applySnapshot(await apiGet("/api/status"));
@@ -3710,7 +3779,9 @@ _STUDIO_JS = r"""
       $("demo-mode-toggle").checked = Boolean(st.demo_mode);
       setKl(st.kl_budget);
       setTrials(st.n_trials);
-      $("quant-select").value = st.quantization;
+      $("quant-select").value = st.quantization || "auto";
+      $("adv-use-classifier").checked = Boolean(st.use_classifier);
+      $("adv-gate-scorer").value = st.gate_scorer || "cosine";
     }
     // Restore the last inspection after a reload, but never override a choice made since.
     const last = st.last_inspect;
@@ -3844,6 +3915,8 @@ _STUDIO_JS = r"""
     $("kl-slider").addEventListener("input", (e) => { setKl(klFromSlider(Number(e.target.value))); syncRunCopy(); });
     $("trials-slider").addEventListener("input", (e) => { setTrials(Number(e.target.value)); syncRunCopy(); });
     $("quant-select").addEventListener("change", syncRunCopy);
+    $("adv-use-classifier").addEventListener("change", syncRunCopy);
+    $("adv-gate-scorer").addEventListener("change", syncRunCopy);
     $("demo-mode-toggle").addEventListener("change", syncRunCopy);
     if (typeof ResizeObserver !== "undefined") {
       let width = 0;
@@ -4030,6 +4103,22 @@ _STUDIO_BODY = r"""
             <option value="bnb_4bit">4-bit NF4</option>
           </select>
           <p class="hint" id="quant-hint">Auto picks 4-bit when the model would not fit in VRAM.</p>
+        </div>
+        <div>
+          <div class="control-top"><span class="label">Refusal scoring</span></div>
+          <label class="check-row" for="adv-use-classifier">
+            <input type="checkbox" id="adv-use-classifier" aria-describedby="classifier-hint" />
+            <span>Use Refusal Classifier</span>
+          </label>
+          <p class="hint" id="classifier-hint">Scores partial refusals with Refusal-Classifier-V2 instead of keywords.</p>
+        </div>
+        <div>
+          <div class="control-top"><label class="label" for="adv-gate-scorer">Gate Scorer</label></div>
+          <select id="adv-gate-scorer" class="field" aria-describedby="gate-scorer-hint">
+            <option value="cosine">Cosine (default)</option>
+            <option value="linear_probe">Linear Probe (L2 logistic)</option>
+          </select>
+          <p class="hint" id="gate-scorer-hint">Only used with the Zero-Tax (GatedLoRA) recipe.</p>
         </div>
       </div>
     </details>
@@ -4532,6 +4621,8 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                     kl_budget=body.get("kl_budget"),
                     quantization=str(body.get("quantization", "auto")),
                     demo_mode=body.get("demo_mode", False),
+                    use_classifier=body.get("use_classifier", False),
+                    gate_scorer=body.get("gate_scorer", "cosine"),
                 )
                 self._send_json(HTTPStatus.ACCEPTED, result)
             elif path == "/api/cancel":

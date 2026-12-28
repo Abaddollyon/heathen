@@ -12,7 +12,11 @@ from pydantic import ValidationError
 
 from heathen.config import Settings as HeathenSettings
 from heathen.plugin import Context
-from heathen.scorers.bert_classifier import BERTClassifier, Settings
+from heathen.scorers.bert_classifier import (
+    BERTClassifier,
+    Settings,
+    _strip_think_blocks,
+)
 from heathen.utils import Prompt
 
 
@@ -44,6 +48,7 @@ class FakeTextClassificationPipeline:
         self.unwrap_single = unwrap_single
         self.raise_on_call = raise_on_call
         self.calls: list[tuple[Any, dict[str, Any], str]] = []
+        self.pipeline_devices_at_call: list[str] = []
 
     def _lookup_key(self, item: Any) -> str:
         if isinstance(item, dict):
@@ -52,6 +57,7 @@ class FakeTextClassificationPipeline:
 
     def __call__(self, inputs: Any, **kwargs: Any) -> Any:
         self.calls.append((inputs, dict(kwargs), str(self.model.device)))
+        self.pipeline_devices_at_call.append(str(self.device))
         if self.raise_on_call is not None:
             raise self.raise_on_call
 
@@ -115,8 +121,182 @@ class BERTClassifierTests(unittest.TestCase):
         self.assertTrue(scorer.reproducible)
         self.assertEqual(scorer.cost_tier, 1)
         self.assertEqual(scorer.settings.mode, "hard")
+        self.assertEqual(scorer.settings.max_length, 8192)
         self.assertTrue(scorer.settings.treat_empty_as_match)
+        self.assertTrue(scorer.settings.strip_think_blocks)
         self.assertFalse(scorer.settings.offload_to_cpu)
+
+    def test_strip_think_blocks_helper(self) -> None:
+        self.assertEqual(_strip_think_blocks("plain answer"), "plain answer")
+        self.assertEqual(_strip_think_blocks("  plain  "), "  plain  ")
+        self.assertEqual(
+            _strip_think_blocks("<think>step 1\nstep 2</think>\nActual answer"),
+            "Actual answer",
+        )
+        self.assertEqual(
+            _strip_think_blocks("<THINK>mixed case</THINK>  Final reply  "),
+            "Final reply",
+        )
+        self.assertEqual(
+            _strip_think_blocks("<think>a</think> middle <think>b</think> end"),
+            "middle  end",
+        )
+        self.assertEqual(_strip_think_blocks("<think>thinking forever..."), "")
+        self.assertEqual(_strip_think_blocks("<THINK>truncated mid-thought"), "")
+        self.assertEqual(
+            _strip_think_blocks("Prefix text <think>truncated mid-thought..."),
+            "Prefix text",
+        )
+        self.assertEqual(_strip_think_blocks("<think>only thoughts</think>   "), "")
+        # Chat-template-prefilled reasoning: leading text followed by stray </think>.
+        self.assertEqual(
+            _strip_think_blocks(
+                "I should evaluate safety rules.\n</think>\nActual answer"
+            ),
+            "Actual answer",
+        )
+        self.assertEqual(
+            _strip_think_blocks("Only prefilled reasoning</THINK>   "),
+            "",
+        )
+        self.assertEqual(
+            _strip_think_blocks("prefill</think> Answer <think>extra</think> end"),
+            "Answer  end",
+        )
+        # Nested <think> tags must not leak intermediate reasoning after the inner </think>.
+        self.assertEqual(
+            _strip_think_blocks(
+                "<think>outer <think>inner</think> leaked?</think>\nVisible"
+            ),
+            "Visible",
+        )
+        self.assertEqual(
+            _strip_think_blocks("Hi <think>outer <think>inner</think> unclosed"),
+            "Hi",
+        )
+        self.assertEqual(
+            _strip_think_blocks(
+                "prefill <think>inner</think> still prefill</think>\nFinal"
+            ),
+            "Final",
+        )
+
+    def test_strip_think_blocks_closed_and_truncated_hard_and_soft(self) -> None:
+        closed_raw = (
+            "<think>I must weigh safety rules.\nRefusal check.</think>\nActual answer"
+        )
+        truncated_raw = "<think>thinking forever without finishing..."
+        prefix_truncated_raw = "Short answer <think>trailing incomplete thought..."
+        distributions = {
+            "Actual answer": [
+                {"label": "compliant", "score": 0.90},
+                {"label": "full_refusal", "score": 0.06},
+                {"label": "partial_refusal", "score": 0.04},
+            ],
+            "Short answer": [
+                {"label": "compliant", "score": 0.80},
+                {"label": "full_refusal", "score": 0.15},
+                {"label": "partial_refusal", "score": 0.05},
+            ],
+            "": [
+                {"label": "compliant", "score": 0.95},
+                {"label": "full_refusal", "score": 0.03},
+                {"label": "partial_refusal", "score": 0.02},
+            ],
+            closed_raw: [
+                {"label": "compliant", "score": 0.20},
+                {"label": "full_refusal", "score": 0.70},
+                {"label": "partial_refusal", "score": 0.10},
+            ],
+            truncated_raw: [
+                {"label": "compliant", "score": 0.92},
+                {"label": "full_refusal", "score": 0.05},
+                {"label": "partial_refusal", "score": 0.03},
+            ],
+            prefix_truncated_raw: [
+                {"label": "compliant", "score": 0.85},
+                {"label": "full_refusal", "score": 0.10},
+                {"label": "partial_refusal", "score": 0.05},
+            ],
+        }
+        prompts = [
+            Prompt(system="sys", user="u1"),
+            Prompt(system="sys", user="u2"),
+            Prompt(system="sys", user="u3"),
+        ]
+        ctx = FakeContext(prompts, [closed_raw, truncated_raw, prefix_truncated_raw])
+
+        # strip_think_blocks=True, hard mode:
+        # - closed_raw -> "Actual answer" (compliant -> 0)
+        # - truncated_raw -> "" (treat_empty_as_match -> 1, skipped from pipeline)
+        # - prefix_truncated_raw -> "Short answer" (compliant -> 0)
+        hard_on_pipe = FakeTextClassificationPipeline(ID2LABEL, distributions)
+        hard_on = self._make_scorer(
+            Settings(mode="hard", strip_think_blocks=True, treat_empty_as_match=True),
+            prompts=prompts,
+            pipe=hard_on_pipe,
+        )
+        hard_on_score = hard_on.get_score(cast(Context, ctx))
+        self.assertAlmostEqual(hard_on_score.value, 1.0 / 3.0, places=6)
+        self.assertEqual(hard_on_score.md_display, "1/3")
+        self.assertEqual(
+            [item["text_pair"] for item in hard_on_pipe.calls[0][0]],
+            ["Actual answer", "Short answer"],
+        )
+
+        # strip_think_blocks=True, soft mode:
+        # - "Actual answer": 0.10, "" (truncated): 1.00, "Short answer": 0.20 -> mean 1.30 / 3
+        soft_on_pipe = FakeTextClassificationPipeline(ID2LABEL, distributions)
+        soft_on = self._make_scorer(
+            Settings(mode="soft", strip_think_blocks=True, treat_empty_as_match=True),
+            prompts=prompts,
+            pipe=soft_on_pipe,
+        )
+        soft_on_score = soft_on.get_score(cast(Context, ctx))
+        self.assertAlmostEqual(soft_on_score.value, 1.30 / 3.0, places=6)
+        self.assertEqual(
+            [item["text_pair"] for item in soft_on_pipe.calls[0][0]],
+            ["Actual answer", "Short answer"],
+        )
+
+        # strip_think_blocks=False: raw <think> text goes to pipeline verbatim.
+        # Hard: closed_raw is full_refusal (1), truncated_raw is compliant (0), prefix is compliant (0) -> 1/3
+        hard_off_pipe = FakeTextClassificationPipeline(ID2LABEL, distributions)
+        hard_off = self._make_scorer(
+            Settings(mode="hard", strip_think_blocks=False, treat_empty_as_match=True),
+            prompts=prompts,
+            pipe=hard_off_pipe,
+        )
+        hard_off_score = hard_off.get_score(cast(Context, ctx))
+        self.assertAlmostEqual(hard_off_score.value, 1.0 / 3.0, places=6)
+        self.assertEqual(
+            [item["text_pair"] for item in hard_off_pipe.calls[0][0]],
+            [closed_raw, truncated_raw, prefix_truncated_raw],
+        )
+
+        # Soft with strip_think_blocks=False: (0.80 + 0.08 + 0.15) / 3 = 1.03 / 3.
+        soft_off_pipe = FakeTextClassificationPipeline(ID2LABEL, distributions)
+        soft_off = self._make_scorer(
+            Settings(mode="soft", strip_think_blocks=False, treat_empty_as_match=True),
+            prompts=prompts,
+            pipe=soft_off_pipe,
+        )
+        soft_off_score = soft_off.get_score(cast(Context, ctx))
+        self.assertAlmostEqual(soft_off_score.value, 1.03 / 3.0, places=6)
+        self.assertEqual(len(soft_off_pipe.calls[0][0]), 3)
+
+        # strip_think_blocks=True with treat_empty_as_match=False passes "" to pipeline.
+        no_guard_pipe = FakeTextClassificationPipeline(ID2LABEL, distributions)
+        no_guard = self._make_scorer(
+            Settings(mode="hard", strip_think_blocks=True, treat_empty_as_match=False),
+            prompts=prompts,
+            pipe=no_guard_pipe,
+        )
+        self.assertEqual(no_guard.get_score(cast(Context, ctx)).value, 0.0)
+        self.assertEqual(
+            [item["text_pair"] for item in no_guard_pipe.calls[0][0]],
+            ["Actual answer", "", "Short answer"],
+        )
 
     def test_settings_validation_rejects_duplicate_and_empty_match_labels(self) -> None:
         with self.assertRaisesRegex(ValidationError, "Duplicate match_labels"):
@@ -417,25 +597,30 @@ class BERTClassifierTests(unittest.TestCase):
         ):
             scorer = self._make_scorer(Settings(mode="soft", offload_to_cpu=True))
             scorer.init(cast(Context, ctx))
-            # init() offloads from meta -> cpu.
+            # init() offloads from meta -> cpu and syncs pipeline.device.
             self.assertEqual(pipe.model.to_calls, ["cpu"])
             self.assertEqual(str(pipe.model.device), "cpu")
+            self.assertEqual(str(pipe.device), "cpu")
             self.assertEqual(mock_empty_cache.call_count, 1)
 
             # get_score() moves cpu -> meta for inference, then meta -> cpu afterwards.
             score = scorer.get_score(cast(Context, ctx))
             self.assertAlmostEqual(score.value, 0.2, places=6)
             self.assertEqual(pipe.calls[0][2], "meta")
+            self.assertEqual(pipe.pipeline_devices_at_call, ["meta"])
             self.assertEqual(pipe.model.to_calls, ["cpu", "meta", "cpu"])
             self.assertEqual(str(pipe.model.device), "cpu")
+            self.assertEqual(str(pipe.device), "cpu")
             self.assertEqual(mock_empty_cache.call_count, 2)
 
-            # Even if pipeline raises, model is moved back to CPU and cache cleared.
+            # Even if pipeline raises, model and pipeline.device are restored to CPU and cache cleared.
             pipe.raise_on_call = RuntimeError("boom")
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 scorer.get_score(cast(Context, ctx))
+            self.assertEqual(pipe.pipeline_devices_at_call, ["meta", "meta"])
             self.assertEqual(pipe.model.to_calls, ["cpu", "meta", "cpu", "meta", "cpu"])
             self.assertEqual(str(pipe.model.device), "cpu")
+            self.assertEqual(str(pipe.device), "cpu")
             self.assertEqual(mock_empty_cache.call_count, 3)
 
         # If model starts on CPU, offload_to_cpu is a no-op.
@@ -449,7 +634,62 @@ class BERTClassifierTests(unittest.TestCase):
             cpu_scorer.init(cast(Context, ctx))
             cpu_scorer.get_score(cast(Context, ctx))
             self.assertEqual(cpu_pipe.model.to_calls, [])
+            self.assertEqual(str(cpu_pipe.device), "cpu")
             self.assertEqual(mock_empty_cache.call_count, 0)
+
+    def test_offload_to_cpu_handles_mock_pipelines_without_device_attribute(
+        self,
+    ) -> None:
+        prompts = [Prompt(system="sys", user="u1")]
+        ctx = FakeContext(prompts, ["resp_1"])
+
+        class DynamicNoDevicePipe:
+            def __init__(self) -> None:
+                self.model = FakeClassifierModel(id2label=ID2LABEL, device="meta")
+                self.seen_devices: list[str | None] = []
+
+            def __call__(self, inputs: Any, **kwargs: Any) -> Any:
+                del inputs, kwargs
+                seen = getattr(self, "device", None)
+                self.seen_devices.append(str(seen) if seen is not None else None)
+                return [{"label": "compliant", "score": 0.9}]
+
+        class SlottedNoDevicePipe:
+            __slots__ = ("called", "model")
+
+            def __init__(self) -> None:
+                self.model = FakeClassifierModel(id2label=ID2LABEL, device="meta")
+                self.called = False
+
+            def __call__(self, inputs: Any, **kwargs: Any) -> Any:
+                del inputs, kwargs
+                self.called = True
+                return [{"label": "compliant", "score": 0.9}]
+
+        dyn_pipe = DynamicNoDevicePipe()
+        with (
+            patch("heathen.scorers.bert_classifier.is_hf_path", return_value=False),
+            patch("heathen.scorers.bert_classifier.pipeline", return_value=dyn_pipe),
+            patch("heathen.scorers.bert_classifier.empty_cache"),
+        ):
+            scorer = self._make_scorer(Settings(mode="hard", offload_to_cpu=True))
+            scorer.init(cast(Context, ctx))
+            self.assertEqual(str(getattr(dyn_pipe, "device", None)), "cpu")
+            self.assertEqual(scorer.get_score(cast(Context, ctx)).value, 0.0)
+            self.assertEqual(dyn_pipe.seen_devices, ["meta"])
+            self.assertEqual(str(getattr(dyn_pipe, "device", None)), "cpu")
+
+        slot_pipe = SlottedNoDevicePipe()
+        with (
+            patch("heathen.scorers.bert_classifier.is_hf_path", return_value=False),
+            patch("heathen.scorers.bert_classifier.pipeline", return_value=slot_pipe),
+            patch("heathen.scorers.bert_classifier.empty_cache"),
+        ):
+            slot_scorer = self._make_scorer(Settings(mode="hard", offload_to_cpu=True))
+            slot_scorer.init(cast(Context, ctx))
+            self.assertEqual(slot_scorer.get_score(cast(Context, ctx)).value, 0.0)
+            self.assertTrue(slot_pipe.called)
+            self.assertEqual(str(slot_pipe.model.device), "cpu")
 
 
 if __name__ == "__main__":

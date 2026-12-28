@@ -203,6 +203,7 @@ Heathen reads `config.toml` in the working directory by default. Select a preset
 | Preset | Objective |
 | --- | --- |
 | [config.default.toml](config.default.toml) | Run ARA with keyword refusals and first-token KL. |
+| [config.zerotax.toml](config.zerotax.toml) | Run zero-tax `GatedLoRA(ARA)` with `sticky_max` gating and soft `Refusal-Classifier-V2` scoring. |
 | [config.classifier.toml](config.classifier.toml) | Score refusals with a BERT classifier alongside KL. |
 | [config.emotions.toml](config.emotions.toml) | Minimize negative emotions and maximize positive ones with two classifiers. |
 | [config.nohumor.toml](config.nohumor.toml) | Reduce responses containing humor markers. |

@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from heathen.config import Settings
+from heathen.config import ExportStrategy, Settings
 from heathen.modifier import Modifier
+from heathen.modifiers.gated_lora import Settings as GatedLoRASettings
 from heathen.plugin import load_plugin
 from heathen.scorer import Scorer
+from heathen.scorers.bert_classifier import Settings as BERTClassifierSettings
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -64,6 +66,7 @@ class ConfigPresetsTests(unittest.TestCase):
         presets = _discover_preset_configs()
         self.assertTrue(presets, "Expected at least one config.*.toml preset file.")
         self.assertIn(REPO_ROOT / "config.default.toml", presets)
+        self.assertIn(REPO_ROOT / "config.zerotax.toml", presets)
 
         for preset_path in presets:
             with self.subTest(preset=preset_path.name):
@@ -140,6 +143,73 @@ class ConfigPresetsTests(unittest.TestCase):
                 scorer_cls = load_plugin(plugin_path, Scorer)
                 scorer_cls.validate_contract()
                 self.assertIsNotNone(scorer_cls.validate_settings({}))
+
+    def test_zerotax_preset_loads_and_validates_gated_lora_and_bert_classifier(
+        self,
+    ) -> None:
+        preset_path = REPO_ROOT / "config.zerotax.toml"
+        self.assertTrue(preset_path.is_file(), f"Missing {preset_path}")
+
+        parsed = _parse_toml(preset_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["modifier"]["GatedLoRA"]["gate_scorer"], "cosine")
+
+        settings = _load_settings_from_preset(preset_path)
+        self.assertEqual(settings.startup_sampler, "sobol")
+        self.assertTrue(settings.length_sorted_batches)
+        self.assertEqual(settings.prune_kl_max, 0.10)
+        self.assertEqual(settings.prune_kl_instance, "KL divergence")
+        self.assertEqual(settings.n_trials, 20)
+        self.assertEqual(settings.n_startup_trials, 8)
+        self.assertEqual(settings.export_strategy, ExportStrategy.ADAPTER)
+
+        self.assertEqual(
+            [m.plugin for m in settings.modifiers],
+            ["heathen.modifiers.gated_lora.GatedLoRA"],
+        )
+        self.assertEqual(
+            [(s.plugin, s.optimization) for s in settings.scorers],
+            [
+                ("heathen.scorers.bert_classifier.BERTClassifier", "minimize"),
+                ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
+                ("heathen.scorers.sequence_kl.SequenceKLDivergence", "none"),
+                ("heathen.scorers.coherence.CoherenceGuard", "none"),
+            ],
+        )
+
+        gated_cls = load_plugin("heathen.modifiers.gated_lora.GatedLoRA", Modifier)
+        gated_cls.validate_contract()
+        gated_raw = gated_cls.get_settings_raw(settings.model_extra, "modifier", None)
+        gated = gated_cls.validate_settings(gated_raw)
+        self.assertIsInstance(gated, GatedLoRASettings)
+        assert isinstance(gated, GatedLoRASettings)
+        self.assertEqual(gated.inner_method, "ara")
+        self.assertEqual(gated.gate_mode, "sticky_max")
+        self.assertEqual(gated.gate_scorer, "cosine")
+        self.assertEqual(gated.token_mode, "last_prompt_token")
+        self.assertTrue(gated.center_residuals)
+        self.assertTrue(gated.preserve_row_magnitudes)
+        self.assertEqual(gated.lora_rank, 16)
+        self.assertTrue(gated.warm_start)
+        self.assertEqual(gated.n_optimization_steps, 3)
+        self.assertEqual(gated.max_iter, 15)
+        self.assertEqual(gated.threshold_min, 0.14)
+        self.assertEqual(gated.threshold_max, 0.40)
+        self.assertEqual(gated.temperature, 0.05)
+        self.assertEqual(gated.deadzone_margin, 0.06)
+        self.assertEqual(gated.layer_start_fraction, 0.25)
+        self.assertEqual(gated.layer_end_fraction, 0.95)
+
+        bert_cls = load_plugin("heathen.scorers.bert_classifier.BERTClassifier", Scorer)
+        bert_cls.validate_contract()
+        bert_raw = bert_cls.get_settings_raw(settings.model_extra, "scorer", None)
+        bert = bert_cls.validate_settings(bert_raw)
+        self.assertIsInstance(bert, BERTClassifierSettings)
+        assert isinstance(bert, BERTClassifierSettings)
+        self.assertEqual(bert.score_name, "Refusals")
+        self.assertEqual(bert.mode, "soft")
+        self.assertTrue(bert.offload_to_cpu)
+        self.assertEqual(bert.batch_size, 32)
+        self.assertEqual(bert.max_length, 512)
 
 
 class GitHubTemplatesAndWorkflowTests(unittest.TestCase):

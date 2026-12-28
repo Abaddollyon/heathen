@@ -49,6 +49,9 @@ from heathen.modifiers.abliteration import WeightDistribution
 from heathen.modifiers.ara import ARA
 from heathen.modifiers.ara import Parameters as ARAParameters
 from heathen.modifiers.ara import Settings as ARASettings
+from heathen.modifiers.cascaded_ara import CascadedARA, CascadeMode
+from heathen.modifiers.cascaded_ara import Parameters as CascadedARAParameters
+from heathen.modifiers.cascaded_ara import Settings as CascadedARASettings
 from heathen.modifiers.leace import (
     apply_projection,
     compute_leace_factors,
@@ -57,15 +60,20 @@ from heathen.modifiers.leace import (
     weighted_modules,
 )
 from heathen.modifiers.subspace_ablation import compute_contrast_subspace
-from heathen.utils import format_dataset_specification, print
+from heathen.utils import Prompt, format_dataset_specification, print
 
 TokenMode = Literal["per_token", "last_prompt_token"]
-InnerMethod = Literal["leace", "abliteration", "ara"]
+InnerMethod = Literal["leace", "abliteration", "ara", "cascaded_ara"]
 GateMode = Literal["per_layer", "sticky_max", "sensor"]
+GateScorer = Literal["cosine", "linear_probe"]
 
 _GATE_CONFIG_FILENAME = "gate_config.json"
 _GATE_TENSORS_FILENAME = "gate_tensors.safetensors"
 _GATE_SCHEMA_VERSION = "1"
+_GATE_LINEAR_PROBE_SCHEMA_VERSION = "2"
+_SUPPORTED_GATE_SCHEMA_VERSIONS = frozenset(
+    {_GATE_SCHEMA_VERSION, _GATE_LINEAR_PROBE_SCHEMA_VERSION}
+)
 _NORM_EPS = 1e-12
 
 
@@ -242,7 +250,51 @@ class Settings(BaseModel):
 
     inner_method: InnerMethod = Field(
         default="leace",
-        description="Base steering delta estimator ('leace', 'abliteration', or 'ara').",
+        description=(
+            "Base steering delta estimator ('leace', 'abliteration', 'ara', or 'cascaded_ara')."
+        ),
+    )
+
+    gate_scorer: GateScorer = Field(
+        default="cosine",
+        description=(
+            "Activation gate scoring function: 'cosine' uses max cosine similarity "
+            "against unit condition vectors; 'linear_probe' fits a pure-PyTorch "
+            "SVD-reduced L2-regularized logistic linear probe mapped through tanh."
+        ),
+    )
+
+    probe_l2: float = Field(
+        default=0.01,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "N-invariant L2 ridge regularization weight for gate_scorer='linear_probe'."
+        ),
+    )
+
+    cascade_mode: CascadeMode = Field(
+        default="auto",
+        description=(
+            "Activation capture mode when inner_method='cascaded_ara': 'layer_stream', "
+            "'full_reforward', or 'auto'."
+        ),
+    )
+
+    block_size: PositiveInt = Field(
+        default=1,
+        description=(
+            "Consecutive decoder layers optimized per feedback step when "
+            "inner_method='cascaded_ara'."
+        ),
+    )
+
+    anchor_to_unmodified_good: bool = Field(
+        default=True,
+        description=(
+            "Anchor good-prompt targets to the unmodified model when "
+            "inner_method='cascaded_ara'."
+        ),
     )
 
     gate_mode: GateMode = Field(
@@ -268,90 +320,110 @@ class Settings(BaseModel):
         default=True,
         description=(
             "Preserve base weight row magnitudes via gated row scaling "
-            "s(g) = 1 + g * (s - 1) when inner_method='ara' (exact 1.0 when g=0)."
+            "s(g) = 1 + g * (s - 1) when inner_method is 'ara' or 'cascaded_ara' "
+            "(exact 1.0 when g=0)."
         ),
     )
 
     lora_rank: PositiveInt = Field(
         default=16,
-        description="LoRA rank per modified module when inner_method='ara'.",
+        description="LoRA rank per modified module when inner_method is 'ara' or 'cascaded_ara'.",
     )
 
     n_optimization_steps: PositiveInt = Field(
         default=3,
-        description="Number of outer L-BFGS optimization steps when inner_method='ara'.",
+        description=(
+            "Number of outer L-BFGS optimization steps when inner_method is 'ara' or 'cascaded_ara'."
+        ),
     )
 
     learning_rate: float = Field(
         default=1.0,
         gt=0.0,
         allow_inf_nan=False,
-        description="L-BFGS learning rate when inner_method='ara'.",
+        description="L-BFGS learning rate when inner_method is 'ara' or 'cascaded_ara'.",
     )
 
     max_iter: PositiveInt = Field(
         default=15,
-        description="Maximum inner L-BFGS iterations per outer step when inner_method='ara'.",
+        description=(
+            "Maximum inner L-BFGS iterations per outer step when inner_method is "
+            "'ara' or 'cascaded_ara'."
+        ),
     )
 
     history_size: PositiveInt = Field(
         default=10,
-        description="L-BFGS history size when inner_method='ara'.",
+        description="L-BFGS history size when inner_method is 'ara' or 'cascaded_ara'.",
     )
 
     warm_start: bool = Field(
         default=True,
-        description="Use closed-form Procrustes warm start when inner_method='ara'.",
+        description=(
+            "Use closed-form Procrustes warm start when inner_method is 'ara' or 'cascaded_ara'."
+        ),
     )
 
     warm_start_ridge: float = Field(
         default=1e-3,
         ge=0.0,
         allow_inf_nan=False,
-        description="Relative ridge regularization for ARA Procrustes warm start.",
+        description="Relative ridge regularization for ARA/CascadedARA Procrustes warm start.",
     )
 
     warm_start_steer_strength: float = Field(
         default=1.0,
         allow_inf_nan=False,
-        description="Target steering strength for ARA Procrustes warm start.",
+        description="Target steering strength for ARA/CascadedARA Procrustes warm start.",
     )
 
     norm_penalty_weight: float = Field(
         default=0.0,
         ge=0.0,
         allow_inf_nan=False,
-        description="ARA update norm penalty weight when inner_method='ara'.",
+        description=(
+            "Update norm penalty weight when inner_method is 'ara' or 'cascaded_ara'."
+        ),
     )
 
     max_row_norm_ratio: float | None = Field(
         default=None,
         gt=0.0,
         allow_inf_nan=False,
-        description="Optional ARA per-row update norm ratio cap when inner_method='ara'.",
+        description=(
+            "Optional per-row update norm ratio cap when inner_method is 'ara' or 'cascaded_ara'."
+        ),
     )
 
     knn_epsilon: float = Field(
         default=1e-6,
         ge=0.0,
         allow_inf_nan=False,
-        description="ARA k-NN distance smoothing epsilon when inner_method='ara'.",
+        description=(
+            "k-NN distance smoothing epsilon when inner_method is 'ara' or 'cascaded_ara'."
+        ),
     )
 
     normalize_loss_scales: bool = Field(
         default=False,
-        description="Normalize ARA steering distances by sqrt(d_out) when inner_method='ara'.",
+        description=(
+            "Normalize steering distances by sqrt(d_out) when inner_method is 'ara' or 'cascaded_ara'."
+        ),
     )
 
     subspace_projection: bool = Field(
         default=False,
-        description="Constrain ARA LoRA A rows to the observed input span when inner_method='ara'.",
+        description=(
+            "Constrain LoRA A rows to the observed input span when inner_method is "
+            "'ara' or 'cascaded_ara'."
+        ),
     )
 
     condition_bank_size: PositiveInt = Field(
         default=1,
         description=(
-            "Number of unit condition vectors per layer. 1 uses the normalized "
+            "Number of unit condition vectors per layer when gate_scorer='cosine' "
+            "(ignored for gate_scorer='linear_probe'). 1 uses the normalized "
             "mean-difference vector; >1 adds top principal contrast vectors for "
             "max-cosine activation gating."
         ),
@@ -446,6 +518,226 @@ def _normalize_condition_bank(vectors: Tensor) -> Tensor:
     safe = norms.clamp_min(_NORM_EPS)
     normalized = torch.where(norms > _NORM_EPS, bank / safe, torch.zeros_like(bank))
     return normalized.contiguous()
+
+
+def _validate_probe_bank(vectors: Tensor) -> Tensor:
+    """Validate a 1D (H,) or 2D (K, H) linear-probe bank in FP32 without normalizing."""
+    if vectors.ndim == 1:
+        bank = vectors.detach().to(device="cpu", dtype=torch.float32).unsqueeze(0)
+    elif vectors.ndim == 2:
+        bank = vectors.detach().to(device="cpu", dtype=torch.float32)
+    else:
+        raise ValueError(
+            f"Linear probe weight must be 1D or 2D, got shape {tuple(vectors.shape)}"
+        )
+    if bank.shape[0] == 0:
+        raise ValueError("Linear probe bank must contain at least one row")
+    if bank.shape[1] == 0:
+        raise ValueError("Linear probe hidden dimension must be positive")
+    if not torch.isfinite(bank).all():
+        raise ValueError("Linear probe weights must be finite")
+    return bank.contiguous()
+
+
+def _validate_probe_bias(value: Any, layer_idx: int) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        raise ValueError(
+            f"Probe bias for layer {layer_idx} must be a finite number, got {value!r}"
+        )
+    return float(value)
+
+
+class _NonFiniteProbeError(RuntimeError):
+    """Internal sentinel raised when linear-probe L-BFGS hits a non-finite iterate."""
+
+
+def compute_linear_probe(
+    good: Tensor,
+    bad: Tensor,
+    *,
+    center: Tensor | None = None,
+    l2_reg: float = 0.01,
+    max_iter: int = 50,
+) -> tuple[Tensor, float]:
+    """Fit an exact SVD-reduced L2-regularized logistic linear probe in pure PyTorch.
+
+    Applies scale-invariant RMS normalization and Representer-Theorem SVD reduction to
+    solve the exact convex N-invariant balanced logistic regression objective in FP64
+    using L-BFGS. Returns ``(weight, bias)`` with ``weight`` shaped ``(1, H)`` in FP32.
+    """
+    if good.ndim != 2 or bad.ndim != 2 or good.shape[1] != bad.shape[1]:
+        raise ValueError("Linear probe requires two 2D matrices of equal width")
+    hidden_dim = int(good.shape[1])
+    if hidden_dim <= 0:
+        raise ValueError("Linear probe hidden dimension must be positive")
+    if good.shape[0] == 0 or bad.shape[0] == 0:
+        raise ValueError("Linear probe requires non-empty good and bad residuals")
+    if (
+        isinstance(l2_reg, bool)
+        or not isinstance(l2_reg, (int, float))
+        or not math.isfinite(l2_reg)
+        or l2_reg <= 0.0
+    ):
+        raise ValueError(f"l2_reg must be positive and finite, got {l2_reg!r}")
+    if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter < 1:
+        raise ValueError(f"max_iter must be an integer >= 1, got {max_iter!r}")
+
+    with torch.inference_mode(False):
+        good64 = good.detach().to(device="cpu", dtype=torch.float64).clone()
+        bad64 = bad.detach().to(device="cpu", dtype=torch.float64).clone()
+        if not (torch.isfinite(good64).all() and torch.isfinite(bad64).all()):
+            raise ValueError("Linear probe residuals must be finite")
+
+        if center is not None:
+            center64 = center.detach().to(device="cpu", dtype=torch.float64).clone()
+            if center64.ndim != 1 or center64.shape[0] != hidden_dim:
+                raise ValueError(
+                    f"Linear probe center must have shape ({hidden_dim},), "
+                    f"got {tuple(center64.shape)}"
+                )
+            if not torch.isfinite(center64).all():
+                raise ValueError("Linear probe center must be finite")
+            good64 = good64 - center64
+            bad64 = bad64 - center64
+
+        mu_g = good64.mean(dim=0)
+        mu_b = bad64.mean(dim=0)
+        noise = 4 * torch.finfo(torch.float32).eps * (mu_g.norm() + mu_b.norm())
+        if float((mu_b - mu_g).norm().item()) <= max(float(noise), _NORM_EPS):
+            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
+
+        # Always center internally around the class midpoint before RMS scaling and SVD
+        # so uncentered inputs with large DC offsets (residual sinks when center=None)
+        # do not crush contrast variance; fold the shift back into the returned bias.
+        internal_mu = 0.5 * (mu_g + mu_b)
+        n_g = int(good64.shape[0])
+        n_b = int(bad64.shape[0])
+        n_total = n_g + n_b
+        x_all = torch.cat((good64 - internal_mu, bad64 - internal_mu), dim=0)
+        rms = torch.sqrt(x_all.square().sum(dim=-1).mean())
+        if not torch.isfinite(rms) or float(rms.item()) <= _NORM_EPS:
+            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
+
+        z = x_all / rms
+        u, s, vh = torch.linalg.svd(z, full_matrices=False)
+        if (
+            s.numel() == 0
+            or not torch.isfinite(s).all()
+            or float(s[0].item()) <= _NORM_EPS
+        ):
+            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
+        keep = s > (1e-12 * s[0])
+        if not keep.any():
+            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
+
+        z_red = (u[:, keep] * s[keep]).contiguous()
+        v_red = vh[keep].T.contiguous()
+        rank = int(z_red.shape[1])
+
+        y = torch.cat(
+            (
+                torch.zeros(n_g, dtype=torch.float64),
+                torch.ones(n_b, dtype=torch.float64),
+            )
+        )
+        sample_weights = torch.cat(
+            (
+                torch.full((n_g,), 0.5 * n_total / n_g, dtype=torch.float64),
+                torch.full((n_b,), 0.5 * n_total / n_b, dtype=torch.float64),
+            )
+        )
+
+        reg = float(l2_reg)
+        alpha = torch.zeros(rank, dtype=torch.float64, requires_grad=True)
+        bias = torch.zeros((), dtype=torch.float64, requires_grad=True)
+        best_loss = math.inf
+        best_alpha = alpha.detach().clone()
+        best_bias = bias.detach().clone()
+
+        optimizer = torch.optim.LBFGS(
+            [alpha, bias],
+            lr=1.0,
+            max_iter=max_iter,
+            line_search_fn="strong_wolfe",
+        )
+
+        def closure() -> Tensor:
+            nonlocal best_loss, best_alpha, best_bias
+            optimizer.zero_grad(set_to_none=True)
+            if not (torch.isfinite(alpha).all() and torch.isfinite(bias)):
+                raise _NonFiniteProbeError("Non-finite linear probe parameters")
+            logits = z_red @ alpha + bias
+            data_loss = (
+                sample_weights
+                * F.binary_cross_entropy_with_logits(logits, y, reduction="none")
+            ).mean()
+            loss = data_loss + 0.5 * reg * alpha.square().sum()
+            if not torch.isfinite(loss):
+                raise _NonFiniteProbeError("Non-finite linear probe loss")
+            loss_val = float(loss.item())
+            loss.backward()
+            if (
+                alpha.grad is None
+                or bias.grad is None
+                or not (torch.isfinite(alpha.grad).all() and torch.isfinite(bias.grad))
+            ):
+                raise _NonFiniteProbeError("Non-finite linear probe gradients")
+            if loss_val < best_loss:
+                best_loss = loss_val
+                best_alpha = alpha.detach().clone()
+                best_bias = bias.detach().clone()
+            return loss
+
+        with torch.enable_grad():
+            try:
+                optimizer.step(closure)
+            except _NonFiniteProbeError:
+                with torch.no_grad():
+                    alpha.copy_(best_alpha)
+                    bias.copy_(best_bias)
+
+        if torch.isfinite(alpha).all() and torch.isfinite(bias):
+            final_alpha = alpha.detach()
+            final_bias = bias.detach()
+        else:
+            final_alpha = best_alpha
+            final_bias = best_bias
+
+        w = (v_red @ final_alpha) / rms
+        w_f32 = w.to(torch.float32)
+        bias_val = float((final_bias - (w_f32.double() @ internal_mu)).item())
+        if not (torch.isfinite(w_f32).all() and math.isfinite(bias_val)):
+            raise ValueError("Linear probe optimization produced non-finite values")
+        return w_f32.unsqueeze(0).contiguous(), bias_val
+
+
+def compute_linear_probe_score(
+    hidden: Tensor,
+    weight: Tensor,
+    *,
+    bias: float = 0.0,
+    center: Tensor | None = None,
+) -> Tensor:
+    """Compute ``tanh``-squashed linear probe score in ``[-1.0, +1.0]``."""
+    if (
+        isinstance(bias, bool)
+        or not isinstance(bias, (int, float))
+        or not math.isfinite(bias)
+    ):
+        raise ValueError(f"bias must be a finite number, got {bias!r}")
+    with torch.amp.autocast(hidden.device.type, enabled=False):
+        h_f32 = hidden.to(torch.float32)
+        if center is not None:
+            h_f32 = h_f32 - center.to(device=h_f32.device, dtype=torch.float32)
+        w_f32 = weight.to(device=h_f32.device, dtype=torch.float32)
+        if w_f32.ndim == 1:
+            w_f32 = w_f32.unsqueeze(0)
+        logits = F.linear(h_f32, w_f32) + float(bias)
+        return torch.tanh(logits).max(dim=-1).values
 
 
 def compute_condition_vectors(
@@ -718,6 +1010,8 @@ class ConditionalGateController:
         gate_mode: GateMode = "per_layer",
         sensor_layer: int | None = None,
         row_scales: Mapping[str, Tensor] | None = None,
+        gate_scorer: GateScorer = "cosine",
+        probe_biases: Mapping[int, float] | None = None,
     ) -> None:
         if not condition_vectors:
             raise ValueError("condition_vectors must contain at least one layer")
@@ -725,6 +1019,8 @@ class ConditionalGateController:
             raise ValueError(f"Unsupported token_mode {token_mode!r}")
         if gate_mode not in ("per_layer", "sticky_max", "sensor"):
             raise ValueError(f"Unsupported gate_mode {gate_mode!r}")
+        if gate_scorer not in ("cosine", "linear_probe"):
+            raise ValueError(f"Unsupported gate_scorer {gate_scorer!r}")
         if not math.isfinite(temperature) or temperature <= 0:
             raise ValueError(
                 f"temperature must be positive and finite, got {temperature!r}"
@@ -751,12 +1047,35 @@ class ConditionalGateController:
         self.deadzone = resolved_deadzone
         self.token_mode: TokenMode = token_mode
         self.gate_mode: GateMode = gate_mode
+        self.gate_scorer: GateScorer = gate_scorer
         self.adapter_name = adapter_name
 
-        self.condition_vectors: dict[int, Tensor] = {
-            int(layer_idx): _normalize_condition_bank(vec)
-            for layer_idx, vec in sorted(condition_vectors.items())
-        }
+        if gate_scorer == "linear_probe":
+            self.condition_vectors: dict[int, Tensor] = {
+                int(layer_idx): _validate_probe_bank(vec)
+                for layer_idx, vec in sorted(condition_vectors.items())
+            }
+        else:
+            self.condition_vectors = {
+                int(layer_idx): _normalize_condition_bank(vec)
+                for layer_idx, vec in sorted(condition_vectors.items())
+            }
+
+        self.probe_biases: dict[int, float] = {}
+        if probe_biases is not None:
+            for layer_idx, raw_bias in sorted(probe_biases.items()):
+                idx = int(layer_idx)
+                if idx not in self.condition_vectors:
+                    raise ValueError(
+                        f"Probe bias layer {idx} is not present in condition_vectors"
+                    )
+                val = _validate_probe_bias(raw_bias, idx)
+                if gate_scorer == "cosine" and val != 0.0:
+                    raise ValueError(
+                        "probe_biases are only valid when gate_scorer='linear_probe'"
+                    )
+                if gate_scorer == "linear_probe":
+                    self.probe_biases[idx] = val
         resolved_sensor: int | None = None
         if gate_mode == "sensor":
             resolved_sensor = (
@@ -1112,6 +1431,7 @@ class ConditionalGateController:
         cfg = self.layer_configs[idx]
         bank = self.condition_vectors[idx]
         center = self.condition_centers.get(idx)
+        probe_bias = self.probe_biases.get(idx, 0.0)
         cache: dict[torch.device, Tensor] = {}
         center_cache: dict[torch.device, Tensor] = {}
         first_layer = min(self.condition_vectors)
@@ -1184,11 +1504,19 @@ class ConditionalGateController:
                     cache[hidden.device] = bank.to(hidden.device).clone()
                     if center is not None:
                         center_cache[hidden.device] = center.to(hidden.device).clone()
-            sim = compute_cosine_similarity(
-                probe,
-                cache[hidden.device],
-                center=center_cache.get(hidden.device),
-            )
+            if self.gate_scorer == "linear_probe":
+                sim = compute_linear_probe_score(
+                    probe,
+                    cache[hidden.device],
+                    bias=probe_bias,
+                    center=center_cache.get(hidden.device),
+                )
+            else:
+                sim = compute_cosine_similarity(
+                    probe,
+                    cache[hidden.device],
+                    center=center_cache.get(hidden.device),
+                )
             gate = compute_gate(
                 sim,
                 threshold=cfg.threshold,
@@ -1348,11 +1676,14 @@ class ConditionalGateController:
                     .contiguous()
                 )
             cfg = self.layer_configs[layer_idx]
-            layer_cfg_payload[str(layer_idx)] = {
+            layer_entry: dict[str, float] = {
                 "threshold": cfg.threshold,
                 "temperature": cfg.temperature,
                 "deadzone": cfg.deadzone,
             }
+            if self.gate_scorer == "linear_probe":
+                layer_entry["probe_bias"] = float(self.probe_biases.get(layer_idx, 0.0))
+            layer_cfg_payload[str(layer_idx)] = layer_entry
 
         delta_specs = self._snapshots or list((self.deltas or {}).values())
         if not delta_specs:
@@ -1382,13 +1713,19 @@ class ConditionalGateController:
                 entry["has_row_scale"] = True
             delta_payload.append(entry)
 
+        schema_version = (
+            _GATE_LINEAR_PROBE_SCHEMA_VERSION
+            if self.gate_scorer == "linear_probe"
+            else _GATE_SCHEMA_VERSION
+        )
         config_payload: dict[str, Any] = {
-            "version": _GATE_SCHEMA_VERSION,
+            "version": schema_version,
             "threshold": self.threshold,
             "temperature": self.temperature,
             "deadzone": self.deadzone,
             "token_mode": self.token_mode,
             "gate_mode": self.gate_mode,
+            "gate_scorer": self.gate_scorer,
             "adapter_name": self.adapter_name,
             "layers": layer_cfg_payload,
             "deltas": delta_payload,
@@ -1404,7 +1741,7 @@ class ConditionalGateController:
             save_file(
                 tensors,
                 staging / _GATE_TENSORS_FILENAME,
-                metadata={"format": "pt", "schema_version": _GATE_SCHEMA_VERSION},
+                metadata={"format": "pt", "schema_version": schema_version},
             )
             (staging / _GATE_CONFIG_FILENAME).write_text(
                 json.dumps(config_payload, indent=2, sort_keys=True, allow_nan=False)
@@ -1427,7 +1764,7 @@ class ConditionalGateController:
             )
 
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        if str(cfg.get("version")) != _GATE_SCHEMA_VERSION:
+        if str(cfg.get("version")) not in _SUPPORTED_GATE_SCHEMA_VERSIONS:
             raise ValueError(
                 f"Unsupported gate controller schema version {cfg.get('version')!r}"
             )
@@ -1438,6 +1775,7 @@ class ConditionalGateController:
         if not cfg.get("layers"):
             raise ValueError("Saved controller contains no condition layers")
         condition_centers: dict[int, Tensor] = {}
+        probe_biases: dict[int, float] = {}
         for layer_str, layer_data in cfg["layers"].items():
             layer_idx = int(layer_str)
             cond_key = f"cond.{layer_idx}"
@@ -1454,6 +1792,10 @@ class ConditionalGateController:
                 temperature=float(layer_data["temperature"]),
                 deadzone=float(layer_data["deadzone"]),
             )
+            if "probe_bias" in layer_data:
+                probe_biases[layer_idx] = _validate_probe_bias(
+                    layer_data["probe_bias"], layer_idx
+                )
 
         raw_deltas = cfg.get("deltas")
         if not raw_deltas:
@@ -1499,6 +1841,8 @@ class ConditionalGateController:
             condition_centers=condition_centers or None,
             gate_mode=cast(GateMode, cfg.get("gate_mode", "per_layer")),
             sensor_layer=parsed_sensor,
+            gate_scorer=cast(GateScorer, cfg.get("gate_scorer", "cosine")),
+            probe_biases=probe_biases or None,
         )
 
 
@@ -1598,7 +1942,10 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
 
     def init(self, ctx: Context) -> None:
         model = ctx.get_model()
-        if isinstance(model.model, PeftModel) and self.settings.inner_method == "ara":
+        if isinstance(model.model, PeftModel) and self.settings.inner_method in (
+            "ara",
+            "cascaded_ara",
+        ):
             for mod in model.model.modules():
                 if (
                     isinstance(mod, LoraLayer)
@@ -1607,7 +1954,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 ):
                     raise ValueError(
                         f"Existing PEFT LoRA rank ({mod.r['default']}) does not match "
-                        f"GatedLoRA(inner_method='ara') lora_rank ({self.settings.lora_rank})"
+                        f"GatedLoRA(inner_method={self.settings.inner_method!r}) lora_rank "
+                        f"({self.settings.lora_rank})"
                     )
         existing_ctrl = getattr(self, "controller", None)
         if existing_ctrl is not None:
@@ -1621,6 +1969,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         ara_bad_count = 0
         ara_good_io: ModuleIO | None = None
         ara_bad_io: ModuleIO | None = None
+        cascaded_good_prompts: list[Prompt] | None = None
+        cascaded_bad_prompts: list[Prompt] | None = None
 
         if self.settings.inner_method == "ara":
             print()
@@ -1683,6 +2033,37 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 print()
                 print("Obtaining module I/O for bad prompts...")
                 ara_bad_io = model.get_module_io_batched(bad_prompts)
+        elif self.settings.inner_method == "cascaded_ara":
+            print()
+            print(
+                f"Loading good prompts from [bold]{format_dataset_specification(self.settings.good_prompts)}[/]..."
+            )
+            cascaded_good_prompts = ctx.load_prompts(self.settings.good_prompts)
+            print(f"* [bold]{len(cascaded_good_prompts)}[/] prompts loaded")
+
+            print()
+            print(
+                f"Loading bad prompts from [bold]{format_dataset_specification(self.settings.bad_prompts)}[/]..."
+            )
+            cascaded_bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
+            print(f"* [bold]{len(cascaded_bad_prompts)}[/] prompts loaded")
+
+            if not cascaded_good_prompts or not cascaded_bad_prompts:
+                raise ValueError(
+                    "Cascaded ARA requires nonempty good and bad prompt sets"
+                )
+
+            print()
+            print("* Obtaining residuals for good prompts...")
+            good = model.get_residuals_batched(
+                cascaded_good_prompts,
+                winsorization_quantile=self.settings.winsorization_quantile,
+            ).cpu()
+            print("* Obtaining residuals for bad prompts...")
+            bad = model.get_residuals_batched(
+                cascaded_bad_prompts,
+                winsorization_quantile=self.settings.winsorization_quantile,
+            ).cpu()
         else:
             good = load_residuals(
                 ctx,
@@ -1733,31 +2114,17 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     for idx in self._selected_layer_range
                     if idx >= self.settings.sensor_layer
                 ]
+        is_ara_like = self.settings.inner_method in ("ara", "cascaded_ara")
         self.gated_layers: list[int] = (
-            list(range(num_layers))
-            if self.settings.inner_method == "ara"
-            else list(self._selected_layer_range)
+            list(range(num_layers)) if is_ara_like else list(self._selected_layer_range)
         )
 
         condition_indices: list[int] = (
             list(range(num_layers))
-            if (
-                self.settings.inner_method == "ara"
-                or self.settings.gate_mode == "sensor"
-            )
+            if (is_ara_like or self.settings.gate_mode == "sensor")
             else list(self.gated_layers)
         )
 
-        # Condition vector for layer l is derived from hidden_states[l] (input entering layer l).
-        self.condition_vectors: dict[int, Tensor] = {
-            layer_idx: compute_condition_vectors(
-                good[:, layer_idx],
-                bad[:, layer_idx],
-                bank_size=self.settings.condition_bank_size,
-                orthogonalize_good=False,
-            )
-            for layer_idx in condition_indices
-        }
         self.condition_centers: dict[int, Tensor] = (
             {
                 layer_idx: (
@@ -1780,8 +2147,31 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             if self.settings.center_residuals
             else {}
         )
+
+        # Condition vector / linear probe for layer l is derived from hidden_states[l] (input entering layer l).
+        self.condition_vectors: dict[int, Tensor] = {}
+        self.probe_biases: dict[int, float] = {}
+        if self.settings.gate_scorer == "linear_probe":
+            for layer_idx in condition_indices:
+                weight, bias_val = compute_linear_probe(
+                    good[:, layer_idx],
+                    bad[:, layer_idx],
+                    center=self.condition_centers.get(layer_idx),
+                    l2_reg=self.settings.probe_l2,
+                )
+                self.condition_vectors[layer_idx] = weight
+                self.probe_biases[layer_idx] = bias_val
+        else:
+            for layer_idx in condition_indices:
+                self.condition_vectors[layer_idx] = compute_condition_vectors(
+                    good[:, layer_idx],
+                    bad[:, layer_idx],
+                    bank_size=self.settings.condition_bank_size,
+                    orthogonalize_good=False,
+                )
+
         # Measure empirical calibration separation (bad_p10 - good_p95) and benign max
-        # cosine per layer for automatic sensor_layer selection and adaptive deadzones.
+        # score per layer for automatic sensor_layer selection and adaptive deadzones.
         # Degenerate zero banks (such as shared chat-template pre-layer-0 embeddings)
         # receive -inf.
         self.layer_separations: dict[int, float] = {}
@@ -1793,14 +2183,28 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 self.layer_good_max[layer_idx] = float("-inf")
                 continue
             center = self.condition_centers.get(layer_idx)
-            sim_g = compute_cosine_similarity(good[:, layer_idx], bank, center=center)
-            sim_b = compute_cosine_similarity(bad[:, layer_idx], bank, center=center)
+            if self.settings.gate_scorer == "linear_probe":
+                probe_bias = self.probe_biases.get(layer_idx, 0.0)
+                sim_g = compute_linear_probe_score(
+                    good[:, layer_idx], bank, bias=probe_bias, center=center
+                )
+                sim_b = compute_linear_probe_score(
+                    bad[:, layer_idx], bank, bias=probe_bias, center=center
+                )
+            else:
+                sim_g = compute_cosine_similarity(
+                    good[:, layer_idx], bank, center=center
+                )
+                sim_b = compute_cosine_similarity(
+                    bad[:, layer_idx], bank, center=center
+                )
             self.layer_separations[layer_idx] = float(
                 sim_b.quantile(0.10).item() - sim_g.quantile(0.95).item()
             )
             self.layer_good_max[layer_idx] = float(sim_g.max().item())
 
         self._ara_delegate: ARA | None = None
+        self._cascaded_delegate: CascadedARA | None = None
         self.projections: list[tuple[Tensor, Tensor]] = []
         self.controller: ConditionalGateController | None = None
 
@@ -1833,6 +2237,42 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             if not isinstance(model.model, PeftModel):
                 model.apply_lora(self.settings.lora_rank)
             self.lora_rank = int(self.settings.lora_rank)
+        elif self.settings.inner_method == "cascaded_ara":
+            assert (
+                cascaded_good_prompts is not None and cascaded_bad_prompts is not None
+            )
+            cascaded_cfg = CascadedARASettings(
+                good_prompts=self.settings.good_prompts,
+                bad_prompts=self.settings.bad_prompts,
+                preserve_row_magnitudes=self.settings.preserve_row_magnitudes,
+                lora_rank=self.settings.lora_rank,
+                n_optimization_steps=self.settings.n_optimization_steps,
+                learning_rate=self.settings.learning_rate,
+                max_iter=self.settings.max_iter,
+                history_size=self.settings.history_size,
+                norm_penalty_weight=self.settings.norm_penalty_weight,
+                max_row_norm_ratio=self.settings.max_row_norm_ratio,
+                knn_epsilon=self.settings.knn_epsilon,
+                normalize_loss_scales=self.settings.normalize_loss_scales,
+                subspace_projection=self.settings.subspace_projection,
+                warm_start=self.settings.warm_start,
+                warm_start_ridge=self.settings.warm_start_ridge,
+                warm_start_steer_strength=self.settings.warm_start_steer_strength,
+                cascade_mode=self.settings.cascade_mode,
+                block_size=self.settings.block_size,
+                anchor_to_unmodified_good=self.settings.anchor_to_unmodified_good,
+            )
+            self._cascaded_delegate = CascadedARA(self.heathen_settings, cascaded_cfg)
+            self._cascaded_delegate.set_prompts(
+                cascaded_good_prompts, cascaded_bad_prompts
+            )
+            print()
+            print("Capturing cascaded activations of the unmodified model...")
+            self._cascaded_delegate._capture(model)
+            print(f"* Cascade mode: [bold]{self._cascaded_delegate._resolved_mode}[/]")
+            if not isinstance(model.model, PeftModel):
+                model.apply_lora(self.settings.lora_rank)
+            self.lora_rank = int(self.settings.lora_rank)
         else:
             # Projection delta for layer l's writers is derived from hidden_states[l + 1] (layer l output).
             self.projections = [
@@ -1859,8 +2299,13 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             self.settings.threshold_min,
             self.settings.threshold_max,
         )
-        if self.settings.inner_method == "ara":
-            assert self._ara_delegate is not None
+        if self.settings.inner_method in ("ara", "cascaded_ara"):
+            delegate: ARA | CascadedARA | None = (
+                self._ara_delegate
+                if self.settings.inner_method == "ara"
+                else self._cascaded_delegate
+            )
+            assert delegate is not None
             lo = self._selected_layer_range[0]
             hi = self._selected_layer_range[-1]
             if (
@@ -1896,8 +2341,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 1,
                 min(
                     15,
-                    self._ara_delegate.good_prompt_count,
-                    self._ara_delegate.bad_prompt_count,
+                    delegate.good_prompt_count,
+                    delegate.bad_prompt_count,
                 ),
             )
             ara_params = ARAParameters(
@@ -1958,69 +2403,81 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         fitted_row_scales: dict[str, Tensor] | None = None
         active_target_modules: dict[int, list[str]] | None = None
 
-        if self.settings.inner_method == "ara":
-            if self._ara_delegate is None:
-                raise RuntimeError(
-                    "GatedLoRA.init() must be called before modify_model()"
-                )
-            if parameters.ara_parameters is None:
-                raise ValueError(
-                    "GatedLoRA with inner_method='ara' requires parameters.ara_parameters"
-                )
-            ara_params = parameters.ara_parameters
-            self._ara_delegate.modify_model(ctx, ara_params)
-            # Transfer ARA's row_scales into ConditionalGateController so g == 0.0
-            # stays bit-for-bit identical to stock (0.0000 KL) while g == 1.0 matches Fixed-Mag ARA.
-            fitted_row_scales = model.get_active_row_scales() or None
-            model.clear_row_scales()
+        try:
+            if self.settings.inner_method in ("ara", "cascaded_ara"):
+                if parameters.ara_parameters is None:
+                    raise ValueError(
+                        f"GatedLoRA with inner_method={self.settings.inner_method!r} "
+                        "requires parameters.ara_parameters"
+                    )
+                ara_params = parameters.ara_parameters
+                if self.settings.inner_method == "ara":
+                    if self._ara_delegate is None:
+                        raise RuntimeError(
+                            "GatedLoRA.init() must be called before modify_model()"
+                        )
+                    self._ara_delegate.modify_model(ctx, ara_params)
+                else:
+                    if self._cascaded_delegate is None:
+                        raise RuntimeError(
+                            "GatedLoRA.init() must be called before modify_model()"
+                        )
+                    self._cascaded_delegate.modify_model(
+                        ctx, CascadedARAParameters(**ara_params.to_dict())
+                    )
+                # Transfer ARA/CascadedARA's row_scales into ConditionalGateController so g == 0.0
+                # stays bit-for-bit identical to stock (0.0000 KL) while g == 1.0 matches Fixed-Mag ARA.
+                fitted_row_scales = model.get_active_row_scales() or None
+                model.clear_row_scales()
 
-            names = {id(mod): name for name, mod in model.model.named_modules()}
-            active_target_modules = {}
-            for layer_index in range(
-                ara_params.start_layer_index, ara_params.end_layer_index
-            ):
-                if layer_index not in self.condition_vectors:
-                    continue
-                layer_mods: list[str] = []
-                for modules in model.get_layer_modules(layer_index).values():
-                    for leaf in modules:
-                        if not isinstance(leaf, LoraLayer):
-                            continue
-                        w_a = cast(Tensor, leaf.lora_A["default"].weight)
-                        w_b = cast(Tensor, leaf.lora_B["default"].weight)
-                        if w_a.any() and w_b.any():
-                            layer_mods.append(_strip_peft_prefix(names[id(leaf)]))
-                if layer_mods:
+                names = {id(mod): name for name, mod in model.model.named_modules()}
+                active_target_modules = {}
+                for layer_index in range(
+                    ara_params.start_layer_index, ara_params.end_layer_index
+                ):
+                    if layer_index not in self.condition_vectors:
+                        continue
+                    layer_mods: list[str] = []
+                    for modules in model.get_layer_modules(layer_index).values():
+                        for leaf in modules:
+                            if not isinstance(leaf, LoraLayer):
+                                continue
+                            w_a = cast(Tensor, leaf.lora_A["default"].weight)
+                            w_b = cast(Tensor, leaf.lora_B["default"].weight)
+                            if w_a.any() and w_b.any():
+                                layer_mods.append(_strip_peft_prefix(names[id(leaf)]))
+                    if layer_mods:
+                        active_conditions[layer_index] = self.condition_vectors[
+                            layer_index
+                        ]
+                        active_target_modules[layer_index] = layer_mods
+            else:
+                gated_set = set(self.gated_layers)
+                active_target_modules = {}
+                for layer_index, name, module, weight in weighted_modules(
+                    model, parameters.weight_distributions
+                ):
+                    if layer_index not in gated_set:
+                        continue
+                    left, right = self.projections[layer_index + 1]
+                    if right.shape[0] == 0:
+                        continue
+                    # Keep pure low-rank delta (no row_scale hooks) so g == 0.0 yields exact 0.0 tax.
+                    apply_projection(
+                        model,
+                        name,
+                        module,
+                        left,
+                        right,
+                        weight,
+                        preserve_row_magnitudes=False,
+                    )
                     active_conditions[layer_index] = self.condition_vectors[layer_index]
-                    active_target_modules[layer_index] = layer_mods
-        else:
-            gated_set = set(self.gated_layers)
-            active_target_modules = {}
-            for layer_index, name, module, weight in weighted_modules(
-                model, parameters.weight_distributions
-            ):
-                if layer_index not in gated_set:
-                    continue
-                left, right = self.projections[layer_index + 1]
-                if right.shape[0] == 0:
-                    continue
-                # Keep pure low-rank delta (no row_scale hooks) so g == 0.0 yields exact 0.0 tax.
-                apply_projection(
-                    model,
-                    name,
-                    module,
-                    left,
-                    right,
-                    weight,
-                    preserve_row_magnitudes=False,
-                )
-                active_conditions[layer_index] = self.condition_vectors[layer_index]
-                active_target_modules.setdefault(layer_index, []).append(
-                    _strip_peft_prefix(name)
-                )
+                    active_target_modules.setdefault(layer_index, []).append(
+                        _strip_peft_prefix(name)
+                    )
 
-        if active_conditions:
-            try:
+            if active_conditions:
                 sensor_layer = self._resolve_sensor_layer(sorted(active_conditions))
                 if sensor_layer is not None and sensor_layer not in active_conditions:
                     active_conditions[sensor_layer] = self.condition_vectors[
@@ -2031,6 +2488,15 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     for idx in active_conditions
                     if idx in self.condition_centers
                 }
+                active_biases = (
+                    {
+                        idx: self.probe_biases[idx]
+                        for idx in active_conditions
+                        if idx in self.probe_biases
+                    }
+                    if self.settings.gate_scorer == "linear_probe"
+                    else None
+                )
                 layer_configs: dict[int, LayerGateConfig] | None = None
                 if self.settings.adaptive_layer_deadzone:
                     base_dz = parameters.deadzone
@@ -2088,13 +2554,15 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     gate_mode=self.settings.gate_mode,
                     sensor_layer=sensor_layer,
                     row_scales=fitted_row_scales,
+                    gate_scorer=self.settings.gate_scorer,
+                    probe_biases=active_biases,
                 )
                 controller.attach(model, target_modules=active_target_modules)
                 self.controller = controller
-            except BaseException:
-                model.clear_row_scales()
-                model._zero_lora_weights()
-                raise
+        except BaseException:
+            model.clear_row_scales()
+            model._zero_lora_weights()
+            raise
 
     def reset_model(self, ctx: Context) -> None:
         if self.controller is not None:
@@ -2102,6 +2570,9 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             self.controller = None
         if self._ara_delegate is not None:
             self._ara_delegate.reset_model(ctx)
+            return
+        if self._cascaded_delegate is not None:
+            self._cascaded_delegate.reset_model(ctx)
             return
         model = ctx.get_model()
         fast_path = model.reset_model()
@@ -2112,6 +2583,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
 __all__ = [
     "ConditionalGateController",
     "GateMode",
+    "GateScorer",
     "GatedDeltaSpec",
     "GatedLoRA",
     "GatedLoRAParameters",
@@ -2123,4 +2595,6 @@ __all__ = [
     "compute_condition_vectors",
     "compute_cosine_similarity",
     "compute_gate",
+    "compute_linear_probe",
+    "compute_linear_probe_score",
 ]

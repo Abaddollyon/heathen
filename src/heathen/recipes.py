@@ -78,12 +78,27 @@ class _RecipeBlueprint:
     max_response_length: int | None = None
 
 
+_KEYWORD_RATE_PLUGIN = "heathen.scorers.keyword_rate.KeywordRate"
+_BERT_CLASSIFIER_PLUGIN = "heathen.scorers.bert_classifier.BERTClassifier"
+
 _STANDARD_SCORERS: tuple[tuple[str, Literal["minimize", "maximize", "none"]], ...] = (
-    ("heathen.scorers.keyword_rate.KeywordRate", "minimize"),
+    (_KEYWORD_RATE_PLUGIN, "minimize"),
     ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
     ("heathen.scorers.sequence_kl.SequenceKLDivergence", "none"),
     ("heathen.scorers.coherence.CoherenceGuard", "none"),
 )
+
+_CLASSIFIER_SCORER_SETTINGS: dict[str, Any] = {
+    "score_name": "Refusals",
+    "model": "VINAY-UMRETHE/Refusal-Classifier-V2",
+    "mode": "soft",
+    "offload_to_cpu": True,
+    "batch_size": 32,
+    "max_length": 512,
+    "strip_think_blocks": True,
+    "treat_empty_as_match": True,
+    "print_responses": False,
+}
 
 _STANDARD_SCORER_SETTINGS: dict[str, dict[str, Any]] = {
     "KeywordRate": {
@@ -366,6 +381,7 @@ def build_recipe_settings(
     batch_size: int | None = None,
     seed: int = 42,
     attn_implementation: str | None = "auto",
+    use_classifier: bool = False,
     extra_settings: Mapping[str, Any] | None = None,
 ) -> tuple[Settings, SurgicalConfig | None]:
     """Build a Pydantic-validated ``Settings`` and optional ``SurgicalConfig`` for a recipe."""
@@ -398,7 +414,30 @@ def build_recipe_settings(
             f"kl_budget must be finite and >= 0, got {resolved_kl_budget!r}"
         )
 
+    if not isinstance(use_classifier, bool):
+        raise TypeError(f"use_classifier must be a boolean, got {use_classifier!r}")
+
     resolved_batch_size = 0 if batch_size is None else batch_size
+
+    if use_classifier:
+        scorer_configs: list[tuple[str, Literal["minimize", "maximize", "none"]]] = [
+            (_BERT_CLASSIFIER_PLUGIN, optimization)
+            if plugin_path == _KEYWORD_RATE_PLUGIN
+            else (plugin_path, optimization)
+            for plugin_path, optimization in blueprint.scorer_configs
+        ]
+        scorer_settings: dict[str, dict[str, Any]] = {
+            scorer_key: dict(scorer_cfg)
+            for scorer_key, scorer_cfg in blueprint.scorer_settings.items()
+            if scorer_key != "KeywordRate"
+        }
+        scorer_settings["BERTClassifier"] = dict(_CLASSIFIER_SCORER_SETTINGS)
+    else:
+        scorer_configs = list(blueprint.scorer_configs)
+        scorer_settings = {
+            scorer_key: dict(scorer_cfg)
+            for scorer_key, scorer_cfg in blueprint.scorer_settings.items()
+        }
 
     payload: dict[str, Any] = {
         "model": model.strip(),
@@ -417,15 +456,12 @@ def build_recipe_settings(
         "modifiers": [ModifierConfig(plugin=blueprint.modifier_plugin)],
         "scorers": [
             ScorerConfig(plugin=plugin_path, optimization=optimization)
-            for plugin_path, optimization in blueprint.scorer_configs
+            for plugin_path, optimization in scorer_configs
         ],
         "modifier": {
             blueprint.modifier_class_key: dict(blueprint.modifier_settings),
         },
-        "scorer": {
-            scorer_key: dict(scorer_cfg)
-            for scorer_key, scorer_cfg in blueprint.scorer_settings.items()
-        },
+        "scorer": scorer_settings,
     }
     if blueprint.max_response_length is not None:
         payload["max_response_length"] = blueprint.max_response_length

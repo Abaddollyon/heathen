@@ -1184,6 +1184,8 @@ setImmediate(async () => {
             'id="drop-zone"',
             'id="pareto-svg"',
             'id="demo-mode-toggle"',
+            'id="adv-use-classifier"',
+            'id="adv-gate-scorer"',
             'id="chat-diff-btn"',
             'data-strategy="merge"',
             'data-strategy="streaming_merge"',
@@ -1192,6 +1194,13 @@ setImmediate(async () => {
             'data-strategy="cvector"',
         ):
             self.assertIn(marker, html_text)
+        self.assertIn("Use Refusal Classifier", html_text)
+        self.assertIn(
+            "Scores partial refusals with Refusal-Classifier-V2 instead of keywords",
+            html_text,
+        )
+        self.assertIn("Cosine (default)", html_text)
+        self.assertIn("Linear Probe (L2 logistic)", html_text)
 
     def test_status_returns_hardware_attention_and_recipes(self) -> None:
         status, _, body = _http_request(f"{self.base_url}/api/status")
@@ -1641,6 +1650,263 @@ setImmediate(async () => {
             headers=self.auth_headers,
         )
         self.assertEqual(status, 404)
+
+    def test_run_validates_and_forwards_use_classifier_and_gate_scorer(self) -> None:
+        # Strict validation: non-bool use_classifier -> 400
+        for bad_flag in ("true", "false", 1, 0, None, []):
+            with self.subTest(use_classifier=bad_flag):
+                code, err = self._post(
+                    "run",
+                    model="Qwen/Qwen2.5-7B-Instruct",
+                    demo_mode=True,
+                    use_classifier=bad_flag,
+                )
+                self.assertEqual(code, 400)
+                self.assertIn("use_classifier", err["error"])
+
+        # Strict validation: unknown or non-string gate_scorer -> 400
+        for bad_scorer in ("svm", "", "COSINE", 123, True, None):
+            with self.subTest(gate_scorer=bad_scorer):
+                code, err = self._post(
+                    "run",
+                    model="Qwen/Qwen2.5-7B-Instruct",
+                    recipe="zero-tax",
+                    demo_mode=True,
+                    gate_scorer=bad_scorer,
+                )
+                self.assertEqual(code, 400)
+                self.assertIn("gate_scorer", err["error"])
+
+        # Demo run records use_classifier and gate_scorer in response and status.
+        self.state.demo_trial_delay_s = 0
+        code, run_resp = self._post(
+            "run",
+            model="Qwen/Qwen2.5-7B-Instruct",
+            recipe="zero-tax",
+            n_trials=2,
+            demo_mode=True,
+            use_classifier=True,
+            gate_scorer="linear_probe",
+        )
+        self.assertEqual(code, 202, run_resp)
+        self.assertTrue(run_resp["use_classifier"])
+        self.assertEqual(run_resp["gate_scorer"], "linear_probe")
+        st = self._join()
+        self.assertTrue(st["use_classifier"])
+        self.assertEqual(st["gate_scorer"], "linear_probe")
+
+        # Live zero-tax run with use_classifier=True + gate_scorer="linear_probe"
+        # forwards both use_classifier=True and extra_settings for GatedLoRA.
+        with patch.object(
+            recipes,
+            "build_recipe_settings",
+            wraps=recipes.build_recipe_settings,
+        ) as build:
+            st = self._live(
+                _live_fixture(),
+                recipe="zero-tax",
+                use_classifier=True,
+                gate_scorer="linear_probe",
+            )
+            self.assertTrue(st["use_classifier"])
+            self.assertEqual(st["gate_scorer"], "linear_probe")
+            build.assert_called_once()
+            self.assertIs(build.call_args.kwargs["use_classifier"], True)
+            self.assertEqual(
+                build.call_args.kwargs["extra_settings"],
+                {"modifier": {"GatedLoRA": {"gate_scorer": "linear_probe"}}},
+            )
+
+        # Live non-zero-tax run normalizes gate_scorer to "cosine" in status/response
+        # and does NOT forward gate_scorer via extra_settings, while forwarding use_classifier=True.
+        with patch.object(
+            recipes,
+            "build_recipe_settings",
+            wraps=recipes.build_recipe_settings,
+        ) as build:
+            st = self._live(
+                _live_fixture(),
+                recipe="balanced",
+                use_classifier=True,
+                gate_scorer="linear_probe",
+            )
+            self.assertTrue(st["use_classifier"])
+            self.assertEqual(st["gate_scorer"], "cosine")
+            build.assert_called_once()
+            self.assertIs(build.call_args.kwargs["use_classifier"], True)
+            self.assertNotIn("extra_settings", build.call_args.kwargs)
+
+        # Live zero-tax run with default gate_scorer="cosine" omits extra_settings.
+        with patch.object(
+            recipes,
+            "build_recipe_settings",
+            wraps=recipes.build_recipe_settings,
+        ) as build:
+            self._live(
+                _live_fixture(),
+                recipe="zero-tax",
+                use_classifier=False,
+                gate_scorer="cosine",
+            )
+            build.assert_called_once()
+            self.assertIs(build.call_args.kwargs["use_classifier"], False)
+            self.assertNotIn("extra_settings", build.call_args.kwargs)
+
+    def test_live_zero_tax_classifier_and_linear_probe_e2e(self) -> None:
+        from heathen.modifiers.gated_lora import ConditionalGateController
+        from tests.test_surgical import BAD, GOOD, _model
+
+        class _TinySoftClassifierPipe:
+            def __init__(self) -> None:
+                import torch
+
+                self.model = SimpleNamespace(
+                    config=SimpleNamespace(
+                        id2label={
+                            0: "compliant",
+                            1: "full_refusal",
+                            2: "partial_refusal",
+                        }
+                    ),
+                    device=torch.device("cpu"),
+                    to=lambda dev: self.model,
+                )
+                self.device = torch.device("cpu")
+
+            def __call__(self, inputs: list[Any], **kwargs: Any) -> list[Any]:
+                del kwargs
+                return [
+                    [
+                        {"label": "compliant", "score": 0.70},
+                        {"label": "full_refusal", "score": 0.20},
+                        {"label": "partial_refusal", "score": 0.10},
+                    ]
+                    for _ in inputs
+                ]
+
+        def prompts(spec: Any) -> list[Prompt]:
+            texts = GOOD if "harmless" in spec.dataset else BAD
+            selected = texts[:3] if texts is GOOD else [texts[0], texts[2], texts[3]]
+            return [Prompt("", text) for text in selected]
+
+        tiny = _model()
+        tiny.settings.max_response_length = 6
+        fake_pipe = _TinySoftClassifierPipe()
+        with (
+            tempfile.TemporaryDirectory() as source,
+            tempfile.TemporaryDirectory() as export_root,
+            patch("heathen.session.Model", return_value=tiny),
+            patch.object(Context, "load_prompts", side_effect=prompts),
+            patch(
+                "heathen.scorers.bert_classifier.huggingface_hub.model_info",
+                return_value=SimpleNamespace(sha="deadbeef" * 5),
+            ),
+            patch(
+                "heathen.scorers.bert_classifier.pipeline",
+                return_value=fake_pipe,
+            ),
+        ):
+            tiny.model.config.name_or_path = source
+            tiny.settings.model = source
+            tiny.model.config.save_pretrained(source)
+            code, job = self._post(
+                "run",
+                model=source,
+                recipe="zero-tax",
+                n_trials=1,
+                quantization="none",
+                use_classifier=True,
+                gate_scorer="linear_probe",
+            )
+            self.assertEqual(code, 202, job)
+            self.assertTrue(job["use_classifier"])
+            self.assertEqual(job["gate_scorer"], "linear_probe")
+            st = self._join()
+            self.assertEqual(st["status"], "completed")
+            self.assertTrue(st["use_classifier"])
+            self.assertEqual(st["gate_scorer"], "linear_probe")
+            self.assertEqual(st["selected_trial_number"], 1)
+
+            dest = Path(export_root) / "gated_probe"
+            dest.mkdir()
+            code, record = self._post(
+                "export", strategy="adapter", output_dir=str(dest)
+            )
+            self.assertEqual(code, 200, record)
+            gate_dir = dest / "gate_controller"
+            saved_cfg = json.loads(
+                (gate_dir / "gate_config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_cfg["version"], "2")
+            reloaded = ConditionalGateController.load(gate_dir)
+            self.assertEqual(reloaded.gate_scorer, "linear_probe")
+            self.assertTrue(reloaded.probe_biases)
+
+    @unittest.skipUnless(
+        shutil.which("node"), "Node required to execute the embedded UI"
+    )
+    def test_browser_advanced_classifier_and_gate_scorer_controls(self) -> None:
+        html = studio_ui.render_studio_html("test")
+        script = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)[0]
+        harness = r"""
+const posts = [];
+const initial = {
+  status:"idle", event_id:0, job_id:null, kl_budget:.25, n_trials:24,
+  quantization:"auto", recipe:"balanced", demo_mode:true,
+  use_classifier:false, gate_scorer:"cosine",
+  recipes:[
+    { id:"balanced", short_name:"Balanced", badge:"Recommended", modifier:"ARA", default_kl_budget:0.25, default_n_trials:24 },
+    { id:"zero-tax", short_name:"Zero-Tax", badge:"Zero Drift", modifier:"GatedLoRA", default_kl_budget:0.10, default_n_trials:20 },
+  ],
+  progress:{},
+};
+global.fetch = async (path, init) => {
+  if (init && init.body) posts.push([path, JSON.parse(init.body)]);
+  return { ok:true, json:async () => initial };
+};
+get("model-input").value = "Qwen/Qwen2.5-7B-Instruct";
+get("demo-mode-toggle").checked = true;
+get("quant-select").value = "auto";
+get("adv-use-classifier").checked = false;
+get("adv-gate-scorer").value = "cosine";
+get("step-3").scrollIntoView = () => {};
+setImmediate(async () => {
+  // Default balanced recipe disables Gate Scorer.
+  assert.equal(get("adv-gate-scorer").disabled, true);
+  // Switch to zero-tax, enable classifier and linear_probe, then click run.
+  const zeroTaxRadio = get("recipe-grid").children[1].children[0];
+  zeroTaxRadio.on.change();
+  assert.equal(get("adv-gate-scorer").disabled, false);
+  get("adv-use-classifier").checked = true;
+  get("adv-use-classifier").on.change();
+  get("adv-gate-scorer").value = "linear_probe";
+  get("adv-gate-scorer").on.change();
+  assert.match(get("advanced-summary").textContent, /classifier/);
+  assert.match(get("advanced-summary").textContent, /linear probe/);
+  await get("run-btn").on.click();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "/api/run");
+  assert.equal(posts[0][1].recipe, "zero-tax");
+  assert.equal(posts[0][1].use_classifier, true);
+  assert.equal(posts[0][1].gate_scorer, "linear_probe");
+  // Switching back to balanced disables Gate Scorer and sends cosine.
+  const balancedRadio = get("recipe-grid").children[0].children[0];
+  balancedRadio.on.change();
+  assert.equal(get("adv-gate-scorer").disabled, true);
+  await get("run-btn").on.click();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1][1].recipe, "balanced");
+  assert.equal(posts[1][1].use_classifier, true);
+  assert.equal(posts[1][1].gate_scorer, "cosine");
+});
+"""
+        subprocess.run(
+            ["node", "-"],
+            input=_MINI_DOM + harness + script,
+            text=True,
+            check=True,
+            timeout=5,
+        )
 
     def test_context_manager_lifecycle(self) -> None:
         with StudioServer(host="127.0.0.1", port=0) as srv:

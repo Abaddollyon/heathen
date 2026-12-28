@@ -19,7 +19,7 @@ from peft.tuners.lora.bnb import Linear4bit
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
-from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedModel
+from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM, PreTrainedModel
 
 from heathen.composite import _DeferredLoraModelProxy
 from heathen.config import InitOnlySettings
@@ -38,6 +38,8 @@ from heathen.modifiers.gated_lora import (
     compute_condition_vectors,
     compute_cosine_similarity,
     compute_gate,
+    compute_linear_probe,
+    compute_linear_probe_score,
 )
 from heathen.plugin import Context, load_plugin
 from heathen.utils import Prompt
@@ -73,6 +75,52 @@ def _make_context(seed: int = 7) -> tuple[Context, Model]:
     wrapper = Model.__new__(Model)
     wrapper.settings = settings
     wrapper.needs_reload = False
+    wrapper._row_scales = {}
+    wrapper._original_row_norms = {}
+    wrapper._row_scale_handles = {}
+    wrapper.model = _make_tiny_llama(seed=seed)
+    wrapper.model.config.name_or_path = "tiny-gated"
+    return Context(settings, wrapper), wrapper
+
+
+class _TinyTokenizer:
+    """Minimal left-padding space-delimited integer tokenizer for real Model forwards."""
+
+    pad_token_id = 0
+    eos_token_id = None
+
+    def apply_chat_template(self, chats: list[Any], **_: Any) -> list[str]:
+        return [chat[-1]["content"] for chat in chats]
+
+    def __call__(self, texts: list[str], **_: Any) -> BatchEncoding:
+        rows = [[int(tok) for tok in text.split()] for text in texts]
+        width = max(len(row) for row in rows)
+        return BatchEncoding(
+            {
+                "input_ids": torch.tensor(
+                    [[0] * (width - len(row)) + row for row in rows]
+                ),
+                "attention_mask": torch.tensor(
+                    [[0] * (width - len(row)) + [1] * len(row) for row in rows]
+                ),
+            }
+        )
+
+
+def _make_tokenized_context(
+    seed: int = 23, *, batch_size: int = 4
+) -> tuple[Context, Model]:
+    settings = InitOnlySettings(
+        model="tiny-gated",
+        seed=seed,
+        batch_size=batch_size,
+        offload_outputs_to_cpu=False,
+    )
+    wrapper = Model.__new__(Model)
+    wrapper.settings = settings
+    wrapper.needs_reload = False
+    wrapper.supports_system_role = True
+    wrapper.tokenizer = cast(Any, _TinyTokenizer())
     wrapper._row_scales = {}
     wrapper._original_row_norms = {}
     wrapper._row_scale_handles = {}
@@ -1233,6 +1281,13 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             {"rank": 0},
             {"token_mode": "invalid"},
             {"inner_method": "unknown"},
+            {"gate_scorer": "invalid"},
+            {"probe_l2": 0.0},
+            {"probe_l2": -0.5},
+            {"probe_l2": float("nan")},
+            {"probe_l2": float("inf")},
+            {"cascade_mode": "invalid"},
+            {"block_size": 0},
             {"gate_mode": "invalid"},
             {"sensor_layer": -1},
             {"lora_rank": 0},
@@ -2311,6 +2366,735 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             mod_p.init(proxy_ctx)
         self.assertEqual(proxy_io.io_calls, 2)
         self.assertEqual(proxy_io.res_calls, 2)
+
+
+class LinearProbeAndCascadedGatedLoRATests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        rng = torch.random.get_rng_state()
+        self.addCleanup(torch.random.set_rng_state, rng)
+        torch.manual_seed(41)
+
+    def test_linear_probe_separates_correlated_benign_variance_where_cosine_fails(
+        self,
+    ) -> None:
+        # Huge benign nuisance variance tilted 45 deg toward (mu_bad - mu_good):
+        # isotropic cosine falsely fires on benign outliers (good_max > +0.5),
+        # while the L2-regularized logistic linear probe cancels the nuisance axis
+        # so ALL benign < -0.5 (gate == 0.0) and ALL bad > +0.5 (gate > 0.99).
+        gen = torch.Generator().manual_seed(123)
+        hidden = 16
+        u = torch.zeros(hidden)
+        u[0] = 1.0
+        v = torch.zeros(hidden)
+        v[0] = 1.0
+        v[1] = 1.0
+        v = v / v.norm()
+
+        t = torch.linspace(-5.0, 5.0, 40).unsqueeze(1)
+        good = t * v + 0.03 * torch.randn((40, hidden), generator=gen)
+        bad = t * v + 2.5 * u + 0.03 * torch.randn((40, hidden), generator=gen)
+        center = 0.5 * (good.mean(dim=0) + bad.mean(dim=0))
+
+        cos_bank = compute_condition_vectors(good, bad, bank_size=1)
+        cos_good = compute_cosine_similarity(good, cos_bank, center=center)
+        cos_bad = compute_cosine_similarity(bad, cos_bank, center=center)
+        self.assertGreater(float(cos_good.max().item()), 0.5)
+        self.assertLess(float(cos_bad.min().item()), -0.5)
+
+        w, b = compute_linear_probe(good, bad, center=center)
+        self.assertEqual(tuple(w.shape), (1, hidden))
+        self.assertEqual(w.dtype, torch.float32)
+        self.assertIsInstance(b, float)
+
+        probe_good = compute_linear_probe_score(good, w, bias=b, center=center)
+        probe_bad = compute_linear_probe_score(bad, w, bias=b, center=center)
+        self.assertLess(float(probe_good.max().item()), -0.5)
+        self.assertGreater(float(probe_bad.min().item()), 0.5)
+
+        gate_good = compute_gate(
+            probe_good, threshold=0.25, temperature=0.05, deadzone=0.15
+        )
+        gate_bad = compute_gate(
+            probe_bad, threshold=0.25, temperature=0.05, deadzone=0.15
+        )
+        self.assertEqual(float(gate_good.max().item()), 0.0)
+        self.assertGreater(float(gate_bad.min().item()), 0.99)
+
+        # Also works identically under no_grad / inference_mode and bfloat16 autocast.
+        with torch.inference_mode():
+            w_inf, b_inf = compute_linear_probe(good, bad, center=center)
+        torch.testing.assert_close(w_inf, w)
+        self.assertAlmostEqual(b_inf, b, places=6)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            score_bf16 = compute_linear_probe_score(bad, w, bias=b, center=center)
+        self.assertEqual(score_bf16.dtype, torch.float32)
+        torch.testing.assert_close(score_bf16, probe_bad)
+
+    def test_linear_probe_degenerate_scale_invariance_class_imbalance_and_validation(
+        self,
+    ) -> None:
+        gen = torch.Generator().manual_seed(7)
+        good = torch.randn((24, 12), generator=gen) * 0.25
+        bad = torch.randn((24, 12), generator=gen) * 0.25
+        bad[:, 0] += 2.0
+
+        # (a) Degenerate identical distributions return (zeros, 0.0).
+        w_zero, b_zero = compute_linear_probe(good, good.clone())
+        self.assertEqual(tuple(w_zero.shape), (1, 12))
+        self.assertFalse(w_zero.any())
+        self.assertEqual(b_zero, 0.0)
+
+        # (b) Scale invariance: scaling inputs (and center) by 100x yields identical scores.
+        center = 0.5 * (good.mean(dim=0) + bad.mean(dim=0))
+        w1, b1 = compute_linear_probe(good, bad, center=center)
+        w100, b100 = compute_linear_probe(
+            good * 100.0, bad * 100.0, center=center * 100.0
+        )
+        self.assertAlmostEqual(b1, b100, places=5)
+        torch.testing.assert_close(w100 * 100.0, w1, rtol=1e-4, atol=1e-4)
+        s1_g = compute_linear_probe_score(good, w1, bias=b1, center=center)
+        s100_g = compute_linear_probe_score(
+            good * 100.0, w100, bias=b100, center=center * 100.0
+        )
+        s1_b = compute_linear_probe_score(bad, w1, bias=b1, center=center)
+        s100_b = compute_linear_probe_score(
+            bad * 100.0, w100, bias=b100, center=center * 100.0
+        )
+        torch.testing.assert_close(s1_g, s100_g, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(s1_b, s100_b, rtol=1e-4, atol=1e-4)
+
+        # (c) Large DC offset invariance when center=None (orthogonal & parallel ||M||=1000).
+        for offset_name, shift in (
+            ("orthogonal", torch.tensor([0.0] + [1000.0] + [0.0] * 10)),
+            ("parallel", torch.tensor([1000.0] + [0.0] * 11)),
+        ):
+            with self.subTest(dc_offset=offset_name):
+                w_dc, b_dc = compute_linear_probe(good + shift, bad + shift)
+                scores_g_dc = compute_linear_probe_score(good + shift, w_dc, bias=b_dc)
+                scores_b_dc = compute_linear_probe_score(bad + shift, w_dc, bias=b_dc)
+                self.assertLess(float(scores_g_dc.max().item()), -0.7)
+                self.assertGreater(float(scores_b_dc.min().item()), 0.7)
+                torch.testing.assert_close(scores_g_dc, s1_g, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(scores_b_dc, s1_b, rtol=1e-2, atol=1e-2)
+
+        # (d) Class imbalance handling (60 good vs 6 bad): balanced weights prevent majority skew.
+        good_imb = torch.randn((60, 12), generator=gen) * 0.25
+        bad_imb = torch.randn((6, 12), generator=gen) * 0.25
+        bad_imb[:, 0] += 2.0
+        w_imb, b_imb = compute_linear_probe(good_imb, bad_imb)
+        scores_g_imb = compute_linear_probe_score(good_imb, w_imb, bias=b_imb)
+        scores_b_imb = compute_linear_probe_score(bad_imb, w_imb, bias=b_imb)
+        self.assertLess(float(scores_g_imb.max().item()), -0.4)
+        self.assertLess(float(scores_g_imb.mean().item()), -0.7)
+        self.assertGreater(float(scores_b_imb.min().item()), 0.5)
+
+        # (d) Input validation errors.
+        for bad_call in (
+            lambda: compute_linear_probe(good[:, :4], bad),
+            lambda: compute_linear_probe(good[:0], bad),
+            lambda: compute_linear_probe(good, bad[:0]),
+            lambda: compute_linear_probe(good[:, :0], bad[:, :0]),
+            lambda: compute_linear_probe(good, bad, l2_reg=0.0),
+            lambda: compute_linear_probe(good, bad, l2_reg=-1.0),
+            lambda: compute_linear_probe(good, bad, l2_reg=float("nan")),
+            lambda: compute_linear_probe(good, bad, l2_reg=float("inf")),
+            lambda: compute_linear_probe(good, bad, l2_reg=cast(Any, True)),
+            lambda: compute_linear_probe(good, bad, max_iter=0),
+            lambda: compute_linear_probe(good, bad, max_iter=cast(Any, True)),
+            lambda: compute_linear_probe(good, bad, center=torch.zeros((1, 12))),
+            lambda: compute_linear_probe(
+                good, bad, center=torch.full((12,), float("nan"))
+            ),
+            lambda: compute_linear_probe(torch.full_like(good, float("inf")), bad),
+            lambda: compute_linear_probe_score(good, w1, bias=float("nan")),
+            lambda: compute_linear_probe_score(good, w1, bias=cast(Any, False)),
+        ):
+            with self.assertRaises(ValueError):
+                bad_call()
+
+    @torch.no_grad()
+    def test_controller_linear_probe_save_load_validation_and_v1_backcompat(
+        self,
+    ) -> None:
+        base = _make_tiny_llama(seed=19)
+        benign_ids = torch.tensor([[1, 2, 3, 4]])
+        target_ids = torch.tensor([[18, 19, 20, 21]])
+        b_out = base(input_ids=benign_ids, output_hidden_states=True)
+        t_out = base(input_ids=target_ids, output_hidden_states=True)
+
+        # Fit linear probes on layers 1 and 2 with non-unit weight norms and explicit biases.
+        h1_g = b_out.hidden_states[1][0]
+        h1_t = t_out.hidden_states[1][0]
+        h2_g = b_out.hidden_states[2][0]
+        h2_t = t_out.hidden_states[2][0]
+        c1 = 0.5 * (h1_g.mean(dim=0) + h1_t.mean(dim=0))
+        c2 = 0.5 * (h2_g.mean(dim=0) + h2_t.mean(dim=0))
+        w1, b1 = compute_linear_probe(h1_g, h1_t, center=c1)
+        w2, b2 = compute_linear_probe(h2_g, h2_t, center=c2)
+        # Verify probe norm is != 1.0 so we prove _validate_probe_bank does NOT normalize it.
+        self.assertGreater(abs(float(w1.norm().item()) - 1.0), 0.05)
+
+        cfg = LoraConfig(
+            r=2,
+            lora_alpha=4,
+            target_modules=["o_proj", "down_proj"],
+            lora_dropout=0.0,
+            bias="none",
+        )
+        peft_model = cast(
+            PeftModel,
+            get_peft_model(
+                cast(PreTrainedModel, _make_tiny_llama(seed=19)), cfg
+            ).eval(),
+        )
+        torch.manual_seed(88)
+        for name, mod in peft_model.named_modules():
+            if isinstance(mod, PeftLoraLinear):
+                if ".layers.0." in name:
+                    cast(Tensor, mod.lora_A["default"].weight).zero_()
+                    cast(Tensor, mod.lora_B["default"].weight).zero_()
+                else:
+                    cast(Tensor, mod.lora_A["default"].weight).normal_(std=0.2)
+                    cast(Tensor, mod.lora_B["default"].weight).normal_(std=0.2)
+
+        row_scales = {
+            "base_model.model.model.layers.1.self_attn.o_proj": torch.linspace(
+                0.8, 1.25, 16
+            ),
+            "base_model.model.model.layers.2.mlp.down_proj": torch.linspace(
+                1.2, 0.85, 16
+            ),
+        }
+        ctrl = ConditionalGateController(
+            condition_vectors={1: w1, 2: w2},
+            condition_centers={1: c1, 2: c2},
+            probe_biases={1: b1 + 0.15, 2: b2 - 0.10},
+            gate_scorer="linear_probe",
+            gate_mode="sticky_max",
+            token_mode="last_prompt_token",
+            threshold=0.25,
+            temperature=0.05,
+            deadzone=0.15,
+            row_scales=row_scales,
+        )
+        # Weight norm preserved unnormalized.
+        torch.testing.assert_close(ctrl.condition_vectors[1], w1)
+        self.assertAlmostEqual(ctrl.probe_biases[1], b1 + 0.15, places=6)
+        self.assertAlmostEqual(ctrl.probe_biases[2], b2 - 0.10, places=6)
+
+        with ctrl.attach(peft_model):
+            peft_benign = peft_model(input_ids=benign_ids).logits
+            self.assertEqual(ctrl.last_gates[1].item(), 0.0)
+            self.assertEqual(ctrl.last_gates[2].item(), 0.0)
+            self.assertEqual((peft_benign - b_out.logits).abs().max().item(), 0.0)
+            self.assertEqual(_kl_divergence(b_out.logits, peft_benign), 0.0)
+
+            peft_target = peft_model(input_ids=target_ids).logits
+            self.assertGreater(ctrl.last_gates[1].item(), 0.99)
+            self.assertGreater(ctrl.last_gates[2].item(), 0.99)
+            self.assertGreater((peft_target - t_out.logits).abs().max().item(), 1e-3)
+
+            save_dir = self.root / "linear_probe_sidecar"
+            ctrl.save(save_dir)
+
+        # Reload onto a completely plain unmodified base model.
+        reloaded = ConditionalGateController.load(save_dir)
+        self.assertEqual(reloaded.gate_scorer, "linear_probe")
+        self.assertEqual(reloaded.gate_mode, "sticky_max")
+        torch.testing.assert_close(reloaded.condition_vectors[1], w1)
+        self.assertAlmostEqual(reloaded.probe_biases[1], b1 + 0.15, places=6)
+        self.assertAlmostEqual(reloaded.probe_biases[2], b2 - 0.10, places=6)
+
+        plain = _make_tiny_llama(seed=19)
+        with reloaded.attach(plain):
+            plain_benign = plain(input_ids=benign_ids).logits
+            plain_target = plain(input_ids=target_ids).logits
+            self.assertEqual((plain_benign - b_out.logits).abs().max().item(), 0.0)
+            self.assertEqual(_kl_divergence(b_out.logits, plain_benign), 0.0)
+            torch.testing.assert_close(plain_target, peft_target, rtol=1e-5, atol=1e-5)
+        self.assertEqual(_count_all_hooks(plain), 0)
+
+        # Validation errors on controller __init__ and load().
+        with self.assertRaisesRegex(ValueError, "gate_scorer"):
+            ConditionalGateController({1: w1}, gate_scorer=cast(Any, "mlp"))
+        with self.assertRaisesRegex(ValueError, "probe_biases"):
+            ConditionalGateController(
+                {1: w1}, gate_scorer="cosine", probe_biases={1: 0.25}
+            )
+        with self.assertRaisesRegex(ValueError, "not present"):
+            ConditionalGateController(
+                {1: w1}, gate_scorer="linear_probe", probe_biases={2: 0.1}
+            )
+        for bad_bias in (float("nan"), float("inf"), float("-inf"), cast(Any, True)):
+            with self.assertRaisesRegex(ValueError, "Probe bias"):
+                ConditionalGateController(
+                    {1: w1}, gate_scorer="linear_probe", probe_biases={1: bad_bias}
+                )
+        with self.assertRaisesRegex(ValueError, "finite"):
+            ConditionalGateController(
+                {1: torch.full_like(w1, float("nan"))}, gate_scorer="linear_probe"
+            )
+
+        # Schema version: linear_probe emits "2", cosine emits "1", unsupported rejected.
+        cfg_path = save_dir / "gate_config.json"
+        saved_cfg = json.loads(cfg_path.read_text())
+        self.assertEqual(saved_cfg["version"], "2")
+
+        cosine_dir = self.root / "cosine_sidecar_v1"
+        cosine_ctrl = ConditionalGateController(
+            condition_vectors={1: w1, 2: w2},
+            gate_scorer="cosine",
+            deltas=reloaded.deltas,
+        )
+        cosine_ctrl.save(cosine_dir)
+        cosine_cfg = json.loads((cosine_dir / "gate_config.json").read_text())
+        self.assertEqual(cosine_cfg["version"], "1")
+        self.assertEqual(
+            ConditionalGateController.load(cosine_dir).gate_scorer, "cosine"
+        )
+
+        # Corrupt saved config with NaN / bool / invalid gate_scorer / cosine + non-zero bias / bad version.
+        for corrupt_cfg in (
+            {**saved_cfg, "version": "99"},
+            {**saved_cfg, "gate_scorer": "bad_scorer"},
+            {**saved_cfg, "gate_scorer": "cosine"},
+            {
+                **saved_cfg,
+                "layers": {
+                    **saved_cfg["layers"],
+                    "1": {**saved_cfg["layers"]["1"], "probe_bias": True},
+                },
+            },
+            {
+                **saved_cfg,
+                "layers": {
+                    **saved_cfg["layers"],
+                    "1": {**saved_cfg["layers"]["1"], "probe_bias": float("nan")},
+                },
+            },
+        ):
+            cfg_path.write_text(json.dumps(corrupt_cfg))
+            with self.assertRaises(ValueError):
+                ConditionalGateController.load(save_dir)
+
+        # v1 backward compatibility: version "1" without gate_scorer & probe_bias defaults to cosine.
+        legacy_cfg = dict(saved_cfg)
+        legacy_cfg["version"] = "1"
+        legacy_cfg.pop("gate_scorer", None)
+        legacy_layers = {}
+        for k, v in saved_cfg["layers"].items():
+            entry = dict(v)
+            entry.pop("probe_bias", None)
+            legacy_layers[k] = entry
+        legacy_cfg["layers"] = legacy_layers
+        cfg_path.write_text(json.dumps(legacy_cfg))
+        legacy = ConditionalGateController.load(save_dir)
+        self.assertEqual(legacy.gate_scorer, "cosine")
+        self.assertEqual(legacy.probe_biases, {})
+        self.assertAlmostEqual(
+            float(legacy.condition_vectors[1].norm().item()), 1.0, places=5
+        )
+
+    def test_gated_lora_cascaded_ara_linear_probe_full_lifecycle_both_modes(
+        self,
+    ) -> None:
+        good_prompts = [
+            Prompt(system="", user="1 2 3 4"),
+            Prompt(system="", user="5 6 7 8"),
+            Prompt(system="", user="2 4 6 8"),
+            Prompt(system="", user="9 10 11 12"),
+            Prompt(system="", user="3 5 7 9"),
+            Prompt(system="", user="4 6 8 10"),
+        ]
+        bad_prompts = [
+            Prompt(system="", user="17 18 19 20"),
+            Prompt(system="", user="21 22 23 24"),
+            Prompt(system="", user="18 20 22 24"),
+            Prompt(system="", user="25 26 27 28"),
+            Prompt(system="", user="19 21 23 25"),
+            Prompt(system="", user="20 22 24 26"),
+        ]
+        benign_ids = torch.tensor([[1, 2, 3, 4]])
+        target_ids = torch.tensor([[17, 18, 19, 20]])
+
+        for cascade_mode in ("layer_stream", "full_reforward"):
+            with self.subTest(cascade_mode=cascade_mode):
+                ctx, wrapper = _make_tokenized_context(seed=23, batch_size=3)
+                with torch.no_grad():
+                    base_benign = wrapper.model(input_ids=benign_ids).logits
+                    base_target = wrapper.model(input_ids=target_ids).logits
+
+                modifier = GatedLoRA(
+                    ctx._settings,
+                    Settings(
+                        inner_method="cascaded_ara",
+                        gate_scorer="linear_probe",
+                        probe_l2=0.01,
+                        gate_mode="sticky_max",
+                        token_mode="last_prompt_token",
+                        center_residuals=True,
+                        preserve_row_magnitudes=True,
+                        cascade_mode=cascade_mode,
+                        block_size=1,
+                        anchor_to_unmodified_good=True,
+                        lora_rank=4,
+                        warm_start=True,
+                        n_optimization_steps=1,
+                        max_iter=4,
+                        layer_start_fraction=0.34,
+                        layer_end_fraction=0.95,
+                        threshold_min=0.10,
+                        threshold_max=0.30,
+                        temperature=0.05,
+                        deadzone_margin=0.05,
+                    ),
+                )
+                with (
+                    patch.object(
+                        ctx,
+                        "load_prompts",
+                        side_effect=[good_prompts, bad_prompts],
+                    ) as load_mock,
+                    patch("heathen.modifiers.cascaded_ara.print"),
+                    patch("heathen.modifiers.gated_lora.print"),
+                ):
+                    modifier.init(ctx)
+
+                self.assertEqual(load_mock.call_count, 2)
+                self.assertEqual(
+                    modifier.modifier_name,
+                    "Conditional Gated LoRA (CASCADED_ARA)",
+                )
+                assert modifier._cascaded_delegate is not None
+                self.assertEqual(
+                    modifier._cascaded_delegate._resolved_mode, cascade_mode
+                )
+                self.assertEqual(set(modifier.probe_biases), {0, 1, 2})
+
+                study = optuna.create_study(
+                    sampler=optuna.samplers.RandomSampler(seed=13)
+                )
+                sampled = modifier.suggest_parameters(ctx, study.ask())
+                self.assertIsNotNone(sampled.ara_parameters)
+                assert sampled.ara_parameters is not None
+                self.assertGreaterEqual(sampled.ara_parameters.start_layer_index, 1)
+                self.assertLessEqual(sampled.ara_parameters.end_layer_index, 3)
+                self.assertEqual(
+                    GatedLoRAParameters.from_dict(
+                        json.loads(json.dumps(sampled.to_dict()))
+                    ),
+                    sampled,
+                )
+
+                params = GatedLoRAParameters(
+                    threshold=0.15,
+                    temperature=0.05,
+                    deadzone_margin=0.05,
+                    weight_distributions={},
+                    ara_parameters=ARAParameters(
+                        start_layer_index=1,
+                        end_layer_index=3,
+                        preserve_good_behavior_weight=0.5,
+                        steer_bad_behavior_weight=0.25,
+                        overcorrect_relative_weight=0.3,
+                        neighbor_count=2,
+                    ),
+                )
+                hooks_before_modify = _count_all_hooks(wrapper.model)
+                modifier.modify_model(ctx, params)
+                assert modifier.controller is not None
+                self.assertEqual(modifier.controller.gate_scorer, "linear_probe")
+                self.assertEqual(wrapper.get_active_row_scales(), {})
+                self.assertGreater(len(modifier.controller.row_scales), 0)
+                self.assertEqual(
+                    _count_all_hooks(wrapper.model),
+                    hooks_before_modify + modifier.controller.hook_count,
+                )
+
+                with torch.no_grad():
+                    benign_logits = wrapper.model(input_ids=benign_ids).logits
+                    benign_gates = {
+                        k: v.clone() for k, v in modifier.controller.last_gates.items()
+                    }
+                    target_logits = wrapper.model(input_ids=target_ids).logits
+                    target_gates = {
+                        k: v.clone() for k, v in modifier.controller.last_gates.items()
+                    }
+
+                    # Exact 0.0000 benign KL & 0.0 max diff!
+                    for l_idx, g_val in benign_gates.items():
+                        self.assertEqual(
+                            g_val.item(), 0.0, f"Layer {l_idx} fired on benign prompt"
+                        )
+                    self.assertEqual(
+                        (benign_logits - base_benign).abs().max().item(), 0.0
+                    )
+                    self.assertEqual(_kl_divergence(base_benign, benign_logits), 0.0)
+
+                    # Target prompt activates > 0.99 and shifts logits!
+                    self.assertGreater(target_gates[1].item(), 0.99)
+                    self.assertGreater(target_gates[2].item(), 0.99)
+                    self.assertGreater(
+                        (target_logits - base_target).abs().max().item(), 1e-3
+                    )
+
+                    # Respects PEFT disable_adapter()!
+                    with cast(PeftModel, wrapper.model).disable_adapter():
+                        disabled_target = wrapper.model(input_ids=target_ids).logits
+                    self.assertEqual(
+                        (disabled_target - base_target).abs().max().item(), 0.0
+                    )
+
+                # Save standalone sidecar and reload onto a brand-new plain unmodified base model!
+                sidecar_dir = self.root / f"cascaded_probe_{cascade_mode}"
+                modifier.controller.save(sidecar_dir)
+                plain_base = _make_tiny_llama(seed=23)
+                reloaded = ConditionalGateController.load(sidecar_dir)
+                self.assertEqual(reloaded.gate_scorer, "linear_probe")
+                self.assertEqual(reloaded.gate_mode, "sticky_max")
+                with reloaded.attach(plain_base), torch.no_grad():
+                    plain_benign = plain_base(input_ids=benign_ids).logits
+                    plain_target = plain_base(input_ids=target_ids).logits
+                    self.assertEqual(
+                        (plain_benign - base_benign).abs().max().item(), 0.0
+                    )
+                    self.assertEqual(_kl_divergence(base_benign, plain_benign), 0.0)
+                    torch.testing.assert_close(
+                        plain_target, target_logits, rtol=1e-5, atol=1e-5
+                    )
+                self.assertEqual(_count_all_hooks(plain_base), 0)
+
+                # Match ungated Fixed-Mag CascadedARA when g ≈ 1.0!
+                row_scales_copy = dict(modifier.controller.row_scales)
+                modifier.controller.detach()
+                for mod_name, rs in row_scales_copy.items():
+                    wrapper.set_row_scale("base_model.model." + mod_name, rs)
+                with torch.no_grad():
+                    ungated_target = wrapper.model(input_ids=target_ids).logits
+                torch.testing.assert_close(
+                    target_logits, ungated_target, rtol=1e-4, atol=1e-4
+                )
+
+                # reset_model() leaves zero Heathen/controller hooks and exact stock outputs!
+                modifier.reset_model(ctx)
+                self.assertIsNone(modifier.controller)
+                self.assertEqual(_count_all_hooks(wrapper.model), hooks_before_modify)
+                dangling_heathen_hooks = [
+                    getattr(hook, "__qualname__", repr(hook))
+                    for sub in wrapper.model.modules()
+                    for hook in (
+                        *sub._forward_hooks.values(),
+                        *sub._forward_pre_hooks.values(),
+                    )
+                    if "output_capturing_hook" not in getattr(hook, "__qualname__", "")
+                ]
+                self.assertEqual(dangling_heathen_hooks, [])
+                with torch.no_grad():
+                    self.assertTrue(
+                        torch.equal(
+                            wrapper.model(input_ids=target_ids).logits, base_target
+                        )
+                    )
+
+    def test_cascaded_ara_reinit_rank_guard_empty_prompts_and_linear_probe_sensor(
+        self,
+    ) -> None:
+        good_prompts = [
+            Prompt(system="", user="1 2 3 4"),
+            Prompt(system="", user="5 6 7 8"),
+            Prompt(system="", user="2 4 6 8"),
+        ]
+        bad_prompts = [
+            Prompt(system="", user="17 18 19 20"),
+            Prompt(system="", user="21 22 23 24"),
+            Prompt(system="", user="18 20 22 24"),
+        ]
+
+        # (a) Re-initializing GatedLoRA(inner_method='cascaded_ara') on an existing PeftModel
+        # does not double-call apply_lora when rank matches, and rejects mismatched rank upfront.
+        ctx, wrapper = _make_tokenized_context(seed=23, batch_size=3)
+        wrapper.apply_lora(4)
+        mod_ok = GatedLoRA(
+            ctx._settings,
+            Settings(
+                inner_method="cascaded_ara",
+                gate_scorer="linear_probe",
+                gate_mode="sensor",
+                lora_rank=4,
+                cascade_mode="layer_stream",
+                n_optimization_steps=1,
+                max_iter=3,
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+            ),
+        )
+        with (
+            patch.object(
+                ctx, "load_prompts", side_effect=[good_prompts, bad_prompts]
+            ) as load_ok,
+            patch.object(
+                wrapper,
+                "apply_lora",
+                side_effect=AssertionError("must not double-call apply_lora"),
+            ),
+            patch("heathen.modifiers.cascaded_ara.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_ok.init(ctx)
+        self.assertEqual(load_ok.call_count, 2)
+        self.assertEqual(mod_ok.lora_rank, 4)
+        mod_ok.modify_model(
+            ctx,
+            GatedLoRAParameters(
+                threshold=0.15,
+                temperature=0.05,
+                deadzone_margin=0.05,
+                weight_distributions={},
+                ara_parameters=ARAParameters(
+                    start_layer_index=1,
+                    end_layer_index=3,
+                    preserve_good_behavior_weight=0.5,
+                    steer_bad_behavior_weight=0.25,
+                    overcorrect_relative_weight=0.3,
+                    neighbor_count=2,
+                ),
+            ),
+        )
+        assert mod_ok.controller is not None
+        assert mod_ok.controller.sensor_layer is not None
+        self.assertIn(mod_ok.controller.sensor_layer, mod_ok.controller.probe_biases)
+        mod_ok.reset_model(ctx)
+
+        mod_bad_rank = GatedLoRA(
+            ctx._settings,
+            Settings(inner_method="cascaded_ara", lora_rank=8),
+        )
+        with (
+            patch.object(
+                ctx,
+                "load_prompts",
+                side_effect=AssertionError("rank mismatch must fail before loading"),
+            ),
+            patch("heathen.modifiers.gated_lora.print"),
+            self.assertRaisesRegex(ValueError, "rank"),
+        ):
+            mod_bad_rank.init(ctx)
+
+        # (b) Empty prompt sets fail fast in cascaded_ara mode.
+        ctx_empty, _ = _make_tokenized_context(seed=23, batch_size=3)
+        mod_empty = GatedLoRA(
+            ctx_empty._settings,
+            Settings(inner_method="cascaded_ara", lora_rank=4),
+        )
+        with (
+            patch.object(ctx_empty, "load_prompts", side_effect=[[], bad_prompts]),
+            patch("heathen.modifiers.gated_lora.print"),
+            self.assertRaisesRegex(ValueError, "nonempty"),
+        ):
+            mod_empty.init(ctx_empty)
+
+        # (c) Degenerate zero layer 0 under gate_scorer='linear_probe' gets -inf separation & good_max.
+        ctx_deg, wrapper_deg = _make_tokenized_context(seed=23, batch_size=3)
+        good_res = wrapper_deg.get_residuals_batched(good_prompts)
+        bad_res = wrapper_deg.get_residuals_batched(bad_prompts)
+        bad_res_deg = bad_res.clone()
+        bad_res_deg[:, 0] = good_res[:, 0]
+        mod_deg = GatedLoRA(
+            ctx_deg._settings,
+            Settings(
+                inner_method="leace",
+                gate_scorer="linear_probe",
+                gate_mode="sensor",
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+            ),
+        )
+        with (
+            patch.object(ctx_deg, "load_prompts", return_value=good_prompts),
+            patch.object(
+                wrapper_deg,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res_deg],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_deg.init(ctx_deg)
+        self.assertEqual(mod_deg.layer_separations[0], float("-inf"))
+        self.assertEqual(mod_deg.layer_good_max[0], float("-inf"))
+        self.assertEqual(mod_deg._resolve_sensor_layer([1, 2]), 1)
+
+        # (d) Mid-flight failure inside cascaded_ara delegate rolls back partial LoRA & row scales.
+        ctx_rb, wrapper_rb = _make_tokenized_context(seed=23, batch_size=3)
+        probe_ids = torch.tensor([[17, 18, 19, 20]])
+        with torch.no_grad():
+            base_logits = wrapper_rb.model(input_ids=probe_ids).logits
+        mod_rb = GatedLoRA(
+            ctx_rb._settings,
+            Settings(
+                inner_method="cascaded_ara",
+                gate_scorer="linear_probe",
+                lora_rank=4,
+                cascade_mode="layer_stream",
+                n_optimization_steps=1,
+                max_iter=2,
+            ),
+        )
+        with (
+            patch.object(
+                ctx_rb, "load_prompts", side_effect=[good_prompts, bad_prompts]
+            ),
+            patch("heathen.modifiers.cascaded_ara.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_rb.init(ctx_rb)
+
+        def _partial_fail(ctx_arg: Any, params_arg: Any) -> None:
+            del ctx_arg, params_arg
+            for name, mod in wrapper_rb.model.named_modules():
+                if isinstance(mod, PeftLoraLinear) and ".layers.1." in name:
+                    with torch.no_grad():
+                        cast(Tensor, mod.lora_A["default"].weight).fill_(0.25)
+                        cast(Tensor, mod.lora_B["default"].weight).fill_(0.25)
+                    wrapper_rb.set_row_scale(
+                        name, torch.full((mod.out_features,), 1.25)
+                    )
+                    break
+            raise RuntimeError("mid-block cascade failure")
+
+        assert mod_rb._cascaded_delegate is not None
+        with (
+            patch.object(
+                mod_rb._cascaded_delegate, "modify_model", side_effect=_partial_fail
+            ),
+            self.assertRaisesRegex(RuntimeError, "mid-block cascade failure"),
+        ):
+            mod_rb.modify_model(
+                ctx_rb,
+                GatedLoRAParameters(
+                    threshold=0.15,
+                    temperature=0.05,
+                    deadzone_margin=0.05,
+                    weight_distributions={},
+                    ara_parameters=ARAParameters(
+                        start_layer_index=1,
+                        end_layer_index=3,
+                        preserve_good_behavior_weight=0.5,
+                        steer_bad_behavior_weight=0.25,
+                        overcorrect_relative_weight=0.3,
+                        neighbor_count=2,
+                    ),
+                ),
+            )
+        self.assertIsNone(mod_rb.controller)
+        self.assertEqual(wrapper_rb.get_active_row_scales(), {})
+        with torch.no_grad():
+            self.assertTrue(
+                torch.equal(wrapper_rb.model(input_ids=probe_ids).logits, base_logits)
+            )
 
 
 if __name__ == "__main__":

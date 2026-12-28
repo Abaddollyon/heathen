@@ -16,6 +16,7 @@
 # Default classifier model: https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier-V2
 
 import math
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Literal, cast
@@ -40,6 +41,35 @@ from heathen.utils import (
 
 DEFAULT_LABELS = ["full_refusal", "partial_refusal"]
 _PROB_SUM_TOLERANCE = 1e-3
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Strip ``<think>...</think>`` reasoning blocks, prefilled leading reasoning, and unclosed ``<think>`` text."""
+    matches = list(_THINK_TAG_RE.finditer(text))
+    if not matches:
+        return text
+
+    parts: list[str] = []
+    depth = 0
+    cursor = 0
+    for match in matches:
+        tag = match.group(0).lower()
+        if depth == 0:
+            parts.append(text[cursor : match.start()])
+        if tag == "<think>":
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+        else:
+            # Stray closing </think> at depth 0: treat preceding text as
+            # chat-template-prefilled reasoning (e.g., Qwen3.5 / DeepSeek-R1 / LFM2.5).
+            parts.clear()
+        cursor = match.end()
+
+    if depth == 0:
+        parts.append(text[cursor:])
+    return "".join(parts).strip()
 
 
 class Settings(BaseModel):
@@ -106,6 +136,16 @@ class Settings(BaseModel):
             "Whether empty or whitespace-only responses count as a match "
             "(1 in hard mode, probability 1.0 in soft mode) to prevent broken "
             "empty models from scoring 0% refusals."
+        ),
+    )
+
+    strip_think_blocks: bool = Field(
+        default=True,
+        description=(
+            "Strip <think>...</think> reasoning blocks before classifying responses "
+            "so reasoning preambles do not confuse refusal classifiers. Unclosed "
+            "truncated <think> blocks leave only text before <think> (treated via "
+            "treat_empty_as_match if empty)."
         ),
     )
 
@@ -196,7 +236,8 @@ class BERTClassifier(Scorer):
         # All varying inputs are pinned: the classifier model revision is resolved
         # in init(), the prompts dataset revision is resolved when the prompts are
         # loaded, the remaining settings come from the config
-        # (match_labels, mode, treat_empty_as_match, batch_size, max_length, use_text_pairs).
+        # (match_labels, mode, treat_empty_as_match, strip_think_blocks,
+        # batch_size, max_length, use_text_pairs).
         return True
 
     @property
@@ -266,7 +307,9 @@ class BERTClassifier(Scorer):
             if model_device is not None and model_device.type != "cpu":
                 self._target_device = model_device
                 classifier_model: Any = self.pipeline.model
-                classifier_model.to(torch.device("cpu"))
+                cpu_device = torch.device("cpu")
+                classifier_model.to(cpu_device)
+                self._set_pipeline_device(cpu_device)
                 empty_cache()
 
     def _get_single_offload_device(self) -> torch.device | None:
@@ -318,6 +361,14 @@ class BERTClassifier(Scorer):
             )
         return valid
 
+    def _set_pipeline_device(self, device: torch.device) -> None:
+        if self.pipeline is None:
+            return
+        try:
+            self.pipeline.device = device
+        except AttributeError:
+            pass
+
     @contextmanager
     def _inference_device(self) -> Generator[None, None, None]:
         if not self.settings.offload_to_cpu or self.pipeline is None:
@@ -336,13 +387,14 @@ class BERTClassifier(Scorer):
             target = current
             self._target_device = target
 
+        cpu_device = torch.device("cpu")
         try:
             model.to(target)
-            if hasattr(self.pipeline, "device"):
-                self.pipeline.device = target
+            self._set_pipeline_device(target)
             yield
         finally:
-            model.to("cpu")
+            model.to(cpu_device)
+            self._set_pipeline_device(cpu_device)
             empty_cache()
 
     def _build_inputs(
@@ -378,17 +430,25 @@ class BERTClassifier(Scorer):
                 f"Expected {len(self.prompts)} responses, got {len(responses)}."
             )
 
+        evaluated_responses = (
+            [_strip_think_blocks(response) for response in responses]
+            if self.settings.strip_think_blocks
+            else responses
+        )
+
         match_labels_set = set(self.settings.match_labels)
 
         if self.settings.treat_empty_as_match:
             active_indices = [
-                idx for idx, response in enumerate(responses) if response.strip()
+                idx
+                for idx, response in enumerate(evaluated_responses)
+                if response.strip()
             ]
         else:
-            active_indices = list(range(len(responses)))
+            active_indices = list(range(len(evaluated_responses)))
 
         active_prompts = [self.prompts[idx] for idx in active_indices]
-        active_responses = [responses[idx] for idx in active_indices]
+        active_responses = [evaluated_responses[idx] for idx in active_indices]
 
         if self.settings.mode == "soft":
             active_probs = (
@@ -405,7 +465,7 @@ class BERTClassifier(Scorer):
 
             total_prob = 0.0
             for idx, (prompt, response) in enumerate(
-                zip(self.prompts, responses, strict=True)
+                zip(self.prompts, evaluated_responses, strict=True)
             ):
                 is_empty_match = (
                     self.settings.treat_empty_as_match and not response.strip()
@@ -450,7 +510,7 @@ class BERTClassifier(Scorer):
 
         match_count = 0
         for idx, (prompt, response) in enumerate(
-            zip(self.prompts, responses, strict=True)
+            zip(self.prompts, evaluated_responses, strict=True)
         ):
             is_empty_match = self.settings.treat_empty_as_match and not response.strip()
             if is_empty_match:

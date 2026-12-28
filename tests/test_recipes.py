@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 from optuna.distributions import FloatDistribution
@@ -384,6 +384,13 @@ class BuildRecipeSettingsTests(unittest.TestCase):
             build_recipe_settings("fast", "org/model", kl_budget=-0.1)
         with self.assertRaises(ValueError):
             build_recipe_settings("fast", "org/model", kl_budget=float("nan"))
+        for bad_flag in ("true", 1, None):
+            with self.assertRaises(TypeError):
+                build_recipe_settings(
+                    "fast",
+                    "org/model",
+                    use_classifier=cast(Any, bad_flag),
+                )
         with self.assertRaises(ValidationError):
             build_recipe_settings(
                 "fast", "org/model", attn_implementation="bad backend!"
@@ -394,6 +401,126 @@ class BuildRecipeSettingsTests(unittest.TestCase):
                 "org/model",
                 extra_settings={"modifier": {"ARA": {"lora_rank": 0}}},
             )
+
+    def test_use_classifier_swaps_keyword_rate_and_preserves_overrides(self) -> None:
+        expected_classifier_scorers = [
+            ("heathen.scorers.bert_classifier.BERTClassifier", "minimize"),
+            ("heathen.scorers.kl_divergence.KLDivergence", "minimize"),
+            ("heathen.scorers.sequence_kl.SequenceKLDivergence", "none"),
+            ("heathen.scorers.coherence.CoherenceGuard", "none"),
+        ]
+        expected_classifier_defaults = {
+            "score_name": "Refusals",
+            "model": "VINAY-UMRETHE/Refusal-Classifier-V2",
+            "mode": "soft",
+            "offload_to_cpu": True,
+            "batch_size": 32,
+            "max_length": 512,
+            "strip_think_blocks": True,
+            "treat_empty_as_match": True,
+            "print_responses": False,
+        }
+
+        for recipe_name in (
+            "zero-tax",
+            "balanced",
+            "fast",
+            "surgical",
+            "reasoning",
+            "moe",
+        ):
+            with self.subTest(recipe=recipe_name):
+                settings, _ = build_recipe_settings(
+                    recipe_name,
+                    "org/model",
+                    use_classifier=True,
+                )
+                self.assertEqual(
+                    [(s.plugin, s.optimization) for s in settings.scorers],
+                    expected_classifier_scorers,
+                )
+                assert settings.model_extra is not None
+                scorer_cfg_map = settings.model_extra["scorer"]
+                self.assertNotIn("KeywordRate", scorer_cfg_map)
+                self.assertEqual(
+                    scorer_cfg_map["BERTClassifier"],
+                    expected_classifier_defaults,
+                )
+                self.assertIn("SequenceKLDivergence", scorer_cfg_map)
+                self.assertIn("CoherenceGuard", scorer_cfg_map)
+
+                # Confirm BERTClassifier instantiates cleanly and KL pruning target stays unambiguous.
+                scorer_entries: list[ScorerEntry] = []
+                for scorer_cfg in settings.scorers:
+                    scorer_cls = load_plugin(scorer_cfg.plugin, Scorer)
+                    raw_sc = scorer_cls.get_settings_raw(
+                        settings.model_extra,
+                        "scorer",
+                        scorer_cfg.instance_name,
+                    )
+                    validated_sc = scorer_cls.validate_settings(raw_sc)
+                    scorer_obj = scorer_cls(
+                        heathen_settings=settings,
+                        settings=validated_sc,
+                    )
+                    scorer_entries.append(
+                        ScorerEntry(
+                            scorer=scorer_obj,
+                            name=scorer_obj.score_name,
+                            config=scorer_cfg,
+                        )
+                    )
+                self.assertEqual(scorer_entries[0].name, "Refusals")
+                dummy_eval = object.__new__(Evaluator)
+                dummy_eval._scorer_entries = scorer_entries
+                self.assertEqual(
+                    resolve_kl_gate_target(settings, dummy_eval), "KL divergence"
+                )
+
+        # extra_settings deep-merges cleanly over BERTClassifier recipe defaults.
+        overridden, _ = build_recipe_settings(
+            "zero-tax",
+            "org/model",
+            use_classifier=True,
+            extra_settings={
+                "scorer": {
+                    "BERTClassifier": {
+                        "batch_size": 16,
+                        "max_length": 1024,
+                        "strip_think_blocks": False,
+                    }
+                }
+            },
+        )
+        assert overridden.model_extra is not None
+        bert_cfg = overridden.model_extra["scorer"]["BERTClassifier"]
+        self.assertEqual(bert_cfg["batch_size"], 16)
+        self.assertEqual(bert_cfg["max_length"], 1024)
+        self.assertFalse(bert_cfg["strip_think_blocks"])
+        # Non-overridden defaults preserved via deep merge:
+        self.assertEqual(bert_cfg["score_name"], "Refusals")
+        self.assertEqual(bert_cfg["model"], "VINAY-UMRETHE/Refusal-Classifier-V2")
+        self.assertEqual(bert_cfg["mode"], "soft")
+        self.assertTrue(bert_cfg["offload_to_cpu"])
+        self.assertTrue(bert_cfg["treat_empty_as_match"])
+        self.assertFalse(bert_cfg["print_responses"])
+
+        # use_classifier=False remains identical to default behavior.
+        default_settings, _ = build_recipe_settings("balanced", "org/model")
+        false_settings, _ = build_recipe_settings(
+            "balanced", "org/model", use_classifier=False
+        )
+        self.assertEqual(
+            default_settings.model_dump(),
+            false_settings.model_dump(),
+        )
+        self.assertEqual(
+            false_settings.scorers[0].plugin,
+            "heathen.scorers.keyword_rate.KeywordRate",
+        )
+        assert false_settings.model_extra is not None
+        self.assertIn("KeywordRate", false_settings.model_extra["scorer"])
+        self.assertNotIn("BERTClassifier", false_settings.model_extra["scorer"])
 
 
 class ClassifyMetricTests(unittest.TestCase):
@@ -711,6 +838,44 @@ class RecommendTrialTests(unittest.TestCase):
         )
         self.assertIsNone(inf_trial)
         self.assertIn("finite", inf_reason)
+
+    def test_recommend_trial_and_verdict_work_with_soft_classifier_scores(self) -> None:
+        # Soft-mode BERTClassifier scores in [0.0, 1.0] under score_name="Refusals".
+        trials = [
+            _make_trial(0, refusal=0.1482, first_kl=0.06, incoherence=0.0),
+            _make_trial(1, refusal=0.0325, first_kl=0.09, incoherence=0.01),
+            _make_trial(2, refusal=0.0110, first_kl=0.31, incoherence=0.0),
+        ]
+        chosen, reason = recommend_trial(trials, kl_budget=0.10, min_coherence=0.95)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen.number, 1)
+        self.assertIn("trial 1", reason)
+        self.assertIn("3.2%", reason)
+
+        verdict = format_trial_verdict(
+            refusal_rate=0.0325,
+            first_token_kl=0.09,
+            coherence=0.99,
+            baseline_refusal=0.9410,
+            trial_number=1,
+        )
+        self.assertIn("Trial 1: Strong candidate", verdict)
+        self.assertIn("3.2%", verdict)
+        self.assertIn("down from 94.1%", verdict)
+        self.assertIn("UNLOCKED", verdict)
+
+        # Also verify default BERTClassifier score_name ("Refusals (Classifier)").
+        clf_named_trial = _make_trial(
+            3, values=[0.045, 0.08], include_scores_attr=False
+        )
+        clf_named_trial.user_attrs["scores"] = [
+            {"name": "Refusals (Classifier)", "score": {"value": 0.045}},
+            {"name": "KL divergence", "score": {"value": 0.08}},
+            {"name": "Incoherence rate", "score": {"value": 0.0}},
+        ]
+        chosen_clf, _ = recommend_trial([clf_named_trial], kl_budget=0.10)
+        self.assertIs(chosen_clf, clf_named_trial)
 
     def test_invalid_guardrail_arguments_raise_value_error(self) -> None:
         with self.assertRaises(ValueError):
