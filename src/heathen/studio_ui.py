@@ -15,13 +15,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
-import ipaddress
 import json
 import math
 import os
 import re
 import secrets
-import socket
 import threading
 import time
 import urllib.parse
@@ -30,12 +28,16 @@ from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast
 
-from . import __version__, recipes
+from . import __version__, _http, recipes
+from ._http import HttpError as _StudioHttpError
+from ._http import is_loopback_host
+from ._http import json_text as _json_text
+from ._http import sanitize_json_value as _json_safe
 from .attention import detect_available_attention_backends, detect_gpu_sm_capability
 from .config import ExportStrategy, QuantizationMethod
 from .plugin import Context
@@ -55,14 +57,13 @@ JobStatus = Literal[
 GateScorer = Literal["cosine", "linear_probe"]
 _GATE_SCORERS: tuple[GateScorer, ...] = ("cosine", "linear_probe")
 
-_MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB
+_MAX_REQUESTS = _http.MAX_REQUESTS
+_SOCKET_TIMEOUT_SECONDS = _http.SOCKET_TIMEOUT_SECONDS
 _MAX_CONFIG_BYTES = 16 * 1024 * 1024  # 16 MiB
 _MAX_PROMPT_CHARS = 8000
 _MAX_LOG_ENTRIES = 200
 _MAX_EVENT_HISTORY = 500
 _SSE_HEARTBEAT_SECONDS = 15.0
-_SOCKET_TIMEOUT_SECONDS = 10.0
-_MAX_REQUESTS = 32
 _MAX_SSE = 8
 _LIVE_UNAVAILABLE = "Live session unavailable; run or complete a live study first"
 _NOT_MEASURED = "Not measured"
@@ -96,12 +97,10 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "short_name": "Fast",
         "badge": "Speed",
         "modifier": "LEACE",
-        "modifier_plugin": "heathen.modifiers.leace.LEACE",
         "description": (
             "Closed-form linear concept erasure with minimal compute — ideal for rapid "
             "first-pass sweeps and fast iteration."
         ),
-        "harvest_mode": "last_token",
     },
     "balanced": {
         "id": "balanced",
@@ -109,12 +108,10 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "short_name": "Balanced",
         "badge": "Recommended",
         "modifier": "Fixed-Mag ARA",
-        "modifier_plugin": "heathen.modifiers.ara.ARA",
         "description": (
             "Row-norm-preserving Adaptive Rank Abliteration that cuts refusals sharply "
             "while keeping reasoning, style, and perplexity intact."
         ),
-        "harvest_mode": "last_token",
     },
     "surgical": {
         "id": "surgical",
@@ -122,12 +119,10 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "short_name": "Surgical",
         "badge": "Precision",
         "modifier": "CascadedARA",
-        "modifier_plugin": "heathen.modifiers.cascaded_ara.CascadedARA",
         "description": (
             "Maps refusal circuits across layers and attention heads via tomography, "
             "then applies head-selective CascadedARA."
         ),
-        "harvest_mode": "last_token",
     },
     "reasoning": {
         "id": "reasoning",
@@ -135,12 +130,10 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "short_name": "Reasoning",
         "badge": "CoT",
         "modifier": "CascadedARA + Onset",
-        "modifier_plugin": "heathen.modifiers.cascaded_ara.CascadedARA",
         "description": (
             "Targets refusal onset inside chain-of-thought <think> traces so reasoning "
             "models stay analytical without self-censoring."
         ),
-        "harvest_mode": "cot_onset",
     },
     "zero-tax": {
         "id": "zero-tax",
@@ -148,12 +141,10 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "short_name": "Zero-Tax",
         "badge": "Zero Drift",
         "modifier": "GatedLoRA (ARA + sticky_max)",
-        "modifier_plugin": "heathen.modifiers.gated_lora.GatedLoRA",
         "description": (
             "Routes rank-16 Fixed-Mag ARA edits through a sticky-max activation gate "
             "so everyday benign prompts stay untouched at 0.0000 KL."
         ),
-        "harvest_mode": "last_token",
     },
     "moe": {
         "id": "moe",
@@ -161,17 +152,20 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "short_name": "MoE",
         "badge": "Fused 3D",
         "modifier": "LEACE + Tomography",
-        "modifier_plugin": "heathen.modifiers.leace.LEACE",
         "description": (
             "Uses layer tomography and closed-form LEACE with streaming merge "
             "for large local Mixture-of-Experts checkpoints."
         ),
-        "harvest_mode": "last_token",
     },
 }
 
-for _name, _spec in recipes.RECIPES.items():
+for _name, _blueprint in recipes._BLUEPRINTS.items():
+    _spec = _blueprint.spec
     STUDIO_RECIPES[_name].update(
+        modifier_plugin=_blueprint.modifier_plugin,
+        harvest_mode=_blueprint.surgical.harvest_mode
+        if _blueprint.surgical
+        else "last_token",
         default_n_trials=_spec.default_trials,
         default_kl_budget=_spec.default_kl_budget,
         uses_surgical=_spec.uses_surgical_pipeline,
@@ -210,54 +204,6 @@ EXPORT_OPTIONS: list[dict[str, str]] = [
         "description": "Lightweight standard PEFT adapter weights.",
     },
 ]
-
-
-class _StudioHttpError(Exception):
-    """Structured HTTP error converted into clean JSON responses."""
-
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.message = message
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return True only when ``host`` is a strict local loopback address or localhost."""
-    cleaned = host.strip()
-    if not cleaned:
-        return False
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1]
-    if cleaned.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(cleaned).is_loopback
-    except ValueError:
-        return False
-
-
-def _normalize_host(host: str) -> str:
-    cleaned = host.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1]
-    return cleaned.lower()
-
-
-def _is_ipv6_host(host: str) -> bool:
-    cleaned = _normalize_host(host)
-    try:
-        return isinstance(ipaddress.ip_address(cleaned), ipaddress.IPv6Address)
-    except ValueError:
-        return False
-
-
-def _format_url_host(host: str) -> str:
-    cleaned = host.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        return cleaned
-    if _is_ipv6_host(cleaned):
-        return f"[{cleaned}]"
-    return cleaned
 
 
 def validate_local_path(raw_path: str, *, field_name: str = "path") -> Path:
@@ -966,23 +912,6 @@ def _classify_coherence(coherence: float) -> str:
     if coherence >= 0.85:
         return "CAUTION"
     return "DEGRADED"
-
-
-def _json_safe(value: Any) -> Any:
-    """Keep arbitrary log messages, score metadata and nested snapshots valid JSON."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, str):
-        return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
-    if isinstance(value, Mapping):
-        return {_json_safe(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    return value
-
-
-def _json_text(value: Any, **kwargs: Any) -> str:
-    return json.dumps(_json_safe(value), ensure_ascii=False, allow_nan=False, **kwargs)
 
 
 def _quant_survival(verification: Any = None) -> dict[str, Any]:
@@ -4318,30 +4247,7 @@ def render_studio_html(
 """
 
 
-def _canonical_host(host: str) -> str:
-    """Parse a single DNS name or IP literal, never a URL or wildcard."""
-    if not isinstance(host, str) or not host or "%" in host:
-        raise ValueError("Invalid host")
-    if _is_ipv6_host(host):
-        return str(ipaddress.IPv6Address(_normalize_host(host)))
-    if len(host) > 253 or not all(
-        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
-        for label in host.split(".")
-    ):
-        raise ValueError("Invalid host")
-    return host.lower()
-
-
-def _authority(header: str, default_port: int) -> tuple[str, int]:
-    match = re.fullmatch(
-        r"(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?", header
-    )
-    if not match:
-        raise ValueError("Invalid authority")
-    return _canonical_host(match[1]), int(match[2]) if match[2] else default_port
-
-
-class _StudioHTTPServer(ThreadingHTTPServer):
+class _StudioHTTPServer(_http.BoundedHTTPServer):
     """Hardened ``ThreadingHTTPServer`` carrying shared ``StudioState`` and security policy."""
 
     allow_reuse_address = True
@@ -4356,52 +4262,19 @@ class _StudioHTTPServer(ThreadingHTTPServer):
         allow_remote: bool,
         remote_auth_token: str | None,
         allowed_hosts: set[str],
-        address_family: int = socket.AF_INET,
     ) -> None:
-        self.address_family = address_family
         self.studio_state = state
         self.bound_host = bound_host
         self.allow_remote = allow_remote
         self.remote_auth_token = remote_auth_token
         self.allowed_hosts = allowed_hosts
-        self._request_slots = threading.BoundedSemaphore(_MAX_REQUESTS)
         self.sse_slots = threading.BoundedSemaphore(_MAX_SSE)
-        super().__init__(server_address, _StudioRequestHandler)
-
-    def process_request(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
-    ) -> None:
-        assert isinstance(request, socket.socket)  # HTTPServer accepts TCP only.
-        request.settimeout(_SOCKET_TIMEOUT_SECONDS)
-        # Bound worker creation before reading even the first header.
-        if not self._request_slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._request_slots.release()
-            raise
-
-    def process_request_thread(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
-    ) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._request_slots.release()
-
-    def allowed_origin_hosts(self) -> set[str]:
-        if self.allow_remote:
-            return self.allowed_hosts
-        norm = _canonical_host(self.bound_host)
-        if norm == "127.0.0.1":
-            return {"127.0.0.1", "localhost"}
-        if norm == "::1":
-            return {"::1", "localhost"}
-        if norm == "localhost":
-            return {"localhost", "127.0.0.1", "::1"}
-        return {norm}
+        super().__init__(
+            server_address,
+            _StudioRequestHandler,
+            max_requests=_MAX_REQUESTS,
+            socket_timeout=_SOCKET_TIMEOUT_SECONDS,
+        )
 
 
 class _StudioRequestHandler(BaseHTTPRequestHandler):
@@ -4456,35 +4329,13 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _check_origin_and_host(self) -> None:
         srv = self._studio_server
-        if srv.allow_remote:
-            auth = self.headers.get_all("Authorization", [])
-            if len(auth) != 1 or not hmac.compare_digest(
-                auth[0].encode(), f"Bearer {srv.remote_auth_token}".encode()
-            ):
-                raise _StudioHttpError(401, "Bearer authentication required")
-
-        hosts = self.headers.get_all("Host", [])
-        origins = self.headers.get_all("Origin", [])
-        if len(hosts) != 1 or len(origins) > 1:
-            raise _StudioHttpError(403, "Missing or ambiguous Host or Origin header")
-        if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
-            raise _StudioHttpError(403, "Cross-site requests are not permitted")
-        try:
-            host, port = _authority(hosts[0], 80)
-            if host not in srv.allowed_origin_hosts() or port != int(
-                srv.server_address[1]
-            ):
-                raise ValueError("Forbidden Host")
-            if origins:
-                scheme, sep, authority = origins[0].partition("://")
-                schemes = {"http", "https"} if srv.allow_remote else {"http"}
-                if not sep or scheme.lower() not in schemes:
-                    raise ValueError("Invalid Origin")
-                origin = _authority(authority, 443 if scheme.lower() == "https" else 80)
-                if origin != (host, port):
-                    raise ValueError("Origin does not match Host")
-        except ValueError as error:
-            raise _StudioHttpError(403, "Forbidden Host or Origin header") from error
+        _http.check_loopback_request_origin(
+            self.headers,
+            srv.bound_host,
+            srv.server_port,
+            allowed_hosts=srv.allowed_hosts if srv.allow_remote else None,
+            bearer_token=srv.remote_auth_token if srv.allow_remote else None,
+        )
 
     def _check_csrf(self) -> None:
         provided = self.headers.get("X-Heathen-Token") or ""
@@ -4495,31 +4346,6 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             raise _StudioHttpError(
                 403, "Missing or invalid X-Heathen-Token CSRF header"
             )
-
-    def _read_json_body(self) -> dict[str, Any]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
-            return {}
-        try:
-            length = int(raw_len)
-        except ValueError as error:
-            raise _StudioHttpError(400, "Invalid Content-Length header") from error
-        if length < 0:
-            raise _StudioHttpError(400, "Negative Content-Length header")
-        if length > _MAX_REQUEST_BYTES:
-            raise _StudioHttpError(413, "Request payload exceeds maximum allowed size")
-        if length == 0:
-            return {}
-        raw = self.rfile.read(length)
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise _StudioHttpError(
-                400, "Request body must be valid UTF-8 JSON"
-            ) from error
-        if not isinstance(parsed, dict):
-            raise _StudioHttpError(400, "Request body must be a JSON object")
-        return parsed
 
     def _handle_sse(self) -> None:
         # A fresh snapshot supersedes Last-Event-ID and any legacy since cursor.
@@ -4538,12 +4364,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         def _write_event(
             event_id: int | None, name: str, data: Mapping[str, Any]
         ) -> None:
-            chunks: list[str] = []
-            if event_id is not None:
-                chunks.append(f"id: {event_id}\n")
-            chunks.append(f"event: {name}\n")
-            chunks.append(f"data: {_json_text(data)}\n\n")
-            self.wfile.write("".join(chunks).encode("utf-8"))
+            self.wfile.write(_http.format_sse_event(data, event_id=event_id, name=name))
             self.wfile.flush()
 
         try:
@@ -4602,7 +4423,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._check_csrf()
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
-            body = self._read_json_body()
+            body = _http.read_bounded_json_body(self, allow_empty=True)
             state = self._studio_server.studio_state
 
             if path == "/api/inspect":
@@ -4707,7 +4528,7 @@ class StudioServer:
                 )
             if not allowed_hosts or isinstance(allowed_hosts, (str, bytes)):
                 raise ValueError("allow_remote requires explicit allowed_hosts")
-            remote_hosts = {_canonical_host(item) for item in allowed_hosts}
+            remote_hosts = {_http.canonical_host(item) for item in allowed_hosts}
         self.host = host.strip()
         self.allow_remote = allow_remote
         self.state = state if state is not None else StudioState()
@@ -4715,8 +4536,7 @@ class StudioServer:
             raise ValueError(
                 "remote_auth_token must be distinct from the HTML CSRF token"
             )
-        bind_addr = _normalize_host(self.host)
-        family = socket.AF_INET6 if _is_ipv6_host(bind_addr) else socket.AF_INET
+        bind_addr = _http.canonical_host(self.host)
         self._httpd = _StudioHTTPServer(
             (bind_addr, port),
             state=self.state,
@@ -4724,7 +4544,6 @@ class StudioServer:
             allow_remote=allow_remote,
             remote_auth_token=remote_auth_token,
             allowed_hosts=remote_hosts,
-            address_family=family,
         )
         self._thread: threading.Thread | None = None
         self._serving = False
@@ -4736,7 +4555,7 @@ class StudioServer:
 
     @property
     def url(self) -> str:
-        return f"http://{_format_url_host(self.host)}:{self.port}/"
+        return f"http://{_http.format_url_host(self.host)}:{self.port}/"
 
     @property
     def csrf_token(self) -> str:

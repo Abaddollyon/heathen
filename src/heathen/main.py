@@ -28,12 +28,75 @@ from .config import Settings
 
 
 def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
-    """Handle lightweight subcommands (`studio`, `recipes`) without importing ML deps."""
+    """Handle lightweight subcommands (`studio`, `recipes`, `serve`) without importing ML deps."""
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         return False
 
     cmd = args[0]
+    if cmd == "serve":
+        import argparse
+
+        parser = argparse.ArgumentParser(
+            prog="heathen serve",
+            description="Serve a resident model via OpenAI-compatible text chat.",
+        )
+        parser.add_argument(
+            "model", help="Plain base model directory or Hugging Face ID."
+        )
+        parser.add_argument(
+            "--gate",
+            action="append",
+            default=[],
+            metavar="DIR",
+            help="Saved gate directory (repeatable).",
+        )
+        parser.add_argument("--host", default="127.0.0.1")
+        parser.add_argument("--port", type=int, default=8000)
+        parser.add_argument(
+            "--allow-remote",
+            action="store_true",
+            help="Allow remote binding. Requires Bearer authentication.",
+        )
+        parser.add_argument(
+            "--api-key-env",
+            help="Read the Bearer key from this variable (default for remote: HEATHEN_API_KEY).",
+        )
+        parser.add_argument(
+            "--quantization", choices=("auto", "none", "bnb_4bit"), default="auto"
+        )
+        parser.add_argument("--model-id", help="Model ID advertised to clients.")
+        parsed = parser.parse_args(args[1:])
+
+        from .serve import ServeConfig, launch_server
+
+        try:
+            server = launch_server(
+                ServeConfig(
+                    model=parsed.model,
+                    gates=tuple(parsed.gate),
+                    host=parsed.host,
+                    port=parsed.port,
+                    allow_remote=parsed.allow_remote,
+                    api_key_env=parsed.api_key_env,
+                    quantization=parsed.quantization,
+                    model_id=parsed.model_id,
+                )
+            )
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        try:
+            sys.stdout.write(
+                f"Heathen serving {server.model_id} at {server.url}v1 (Press Ctrl+C to stop)\n"
+            )
+            sys.stdout.flush()
+            server.wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
+        return True
+
     if cmd == "studio":
         import argparse
         import threading
@@ -104,7 +167,7 @@ def _is_help_invocation() -> bool:
 
 
 # Parse lightweight subcommands or CLI help before importing heavyweight ML/runtime dependencies.
-if len(sys.argv) > 1 and sys.argv[1] in ("studio", "recipes"):
+if len(sys.argv) > 1 and sys.argv[1] in ("studio", "recipes", "serve"):
     if _dispatch_fast_subcommand():
         raise SystemExit(0)
 elif _is_help_invocation():

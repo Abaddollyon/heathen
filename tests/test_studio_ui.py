@@ -1214,6 +1214,30 @@ setImmediate(async () => {
         self.assertEqual(recipe_ids, set(STUDIO_RECIPES.keys()))
         self.assertTrue(data["version"])
 
+    def test_recipe_plugins_and_harvest_modes_match_blueprints(self) -> None:
+        recipes_by_name = {r["id"]: r for r in self._status()["recipes"]}
+        self.assertEqual(set(recipes_by_name), set(recipes._BLUEPRINTS))
+        for name, blueprint in recipes._BLUEPRINTS.items():
+            item = recipes_by_name[name]
+            self.assertEqual(item["modifier_plugin"], blueprint.modifier_plugin)
+            expected = (
+                blueprint.surgical.harvest_mode if blueprint.surgical else "last_token"
+            )
+            self.assertEqual(item["harvest_mode"], expected)
+
+    def test_duplicate_lengths_rejected_with_valid_csrf(self) -> None:
+        with socket.create_connection(
+            ("127.0.0.1", self.server.port), timeout=2
+        ) as client:
+            client.sendall(
+                (
+                    f"POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1:{self.server.port}\r\n"
+                    f"X-Heathen-Token: {self.server.csrf_token}\r\n"
+                    "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+                ).encode()
+            )
+            self.assertIn(b" 400 ", client.recv(256))
+
     def test_csrf_and_origin_enforcement(self) -> None:
         # Missing CSRF token -> 403
         status, _, body = _http_request(
