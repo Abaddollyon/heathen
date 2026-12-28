@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -1183,7 +1184,31 @@ class RankAndSerializationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unsafe relative path"):
                 FisherProfile.load(evil_dir)
 
-            # 5. Symlink rejection
+            # 5. Existing empty directories are filled, other files in place are kept,
+            # and failed writes leave neither partial output nor temporary files.
+            existing = root / "existing"
+            existing.mkdir()
+            profile.save(existing)
+            (existing / "notes.txt").write_text("keep", encoding="utf-8")
+            profile.save(existing)
+            self.assertEqual(
+                {path.name for path in existing.iterdir()},
+                {"fisher.json", "fisher.safetensors", "notes.txt"},
+            )
+            before = {path: path.read_bytes() for path in existing.iterdir()}
+            for target in (existing, root / "failed", root / "failed.safetensors"):
+                names = {path.name for path in root.iterdir()}
+                with (
+                    patch("heathen.fisher.save_file", side_effect=OSError("disk full")),
+                    self.assertRaisesRegex(OSError, "disk full"),
+                ):
+                    profile.save(target)
+                self.assertEqual({path.name for path in root.iterdir()}, names)
+            self.assertEqual(
+                {path: path.read_bytes() for path in existing.iterdir()}, before
+            )
+
+            # 6. Symlink rejection
             sym_path = root / "link_dir"
             sym_path.symlink_to(dir_path)
             with self.assertRaisesRegex(ValueError, "symbolic link"):

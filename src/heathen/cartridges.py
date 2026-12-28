@@ -8,15 +8,12 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import re
-import shutil
-import uuid
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-from typing import Any, TypeVar, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 import torch.linalg as LA
@@ -25,16 +22,27 @@ from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
+from ._safe_io import (
+    atomic_write_bundle,
+    reject_duplicate_keys,
+    validate_relative_child,
+    validate_safe_path,
+)
 from .nullspace import CapabilityBasis
+
+if TYPE_CHECKING:
+    from .modifiers.gated_lora import GatedDeltaSpec
 
 __all__ = [
     "CARTRIDGE_FORMAT_VERSION",
     "CartridgeLayer",
     "TraitCartridge",
     "apply_cartridge_to_model",
+    "cartridge_layer_from_gated_delta",
     "clear_cartridge_row_scales",
     "compose_cartridges",
     "extract_cartridge_from_model",
+    "gated_delta_from_cartridge_layer",
     "measure_crosstalk",
     "orthogonalize_cartridges",
 ]
@@ -46,6 +54,7 @@ CARTRIDGE_FORMAT_VERSION = "1"
 _MANIFEST_NAME = "cartridge.json"
 _WEIGHTS_NAME = "cartridge.safetensors"
 _PREFIX_RE = re.compile(r"^l[0-9]+$")
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)(?:\.|$)")
 _SINGULAR_ROW_SCALE_EPS = 1e-6
 
 
@@ -66,13 +75,6 @@ class CartridgeLayer:
     @property
     def rank(self) -> int:
         return int(self.lora_A.shape[0])
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in JSON object")
-    return result
 
 
 def _validate_layer(layer: CartridgeLayer) -> None:
@@ -122,6 +124,59 @@ def _canonical_module_name(name: str) -> str:
     while name.startswith("base_model.model."):
         name = name.removeprefix("base_model.model.")
     return name
+
+
+def _clone_tensor(tensor: Tensor) -> Tensor:
+    return tensor.detach().clone()
+
+
+def cartridge_layer_from_gated_delta(spec: GatedDeltaSpec) -> CartridgeLayer:
+    """Convert a gated delta into the cartridge layer for its fully open gate (``g == 1``).
+
+    Factors, scaling, and row scale are copied bit-exactly. Only ``layer_index``
+    has no counterpart, so ``gated_delta_from_cartridge_layer`` recovers it from the
+    module name or takes it as an argument.
+    """
+    layer = CartridgeLayer(
+        module_name=spec.module_name,
+        lora_A=_clone_tensor(spec.lora_a),
+        lora_B=_clone_tensor(spec.lora_b),
+        scaling=spec.scaling,
+        row_scale=None if spec.row_scale is None else _clone_tensor(spec.row_scale),
+    )
+    _validate_layer(layer)
+    return layer
+
+
+def gated_delta_from_cartridge_layer(
+    layer: CartridgeLayer, *, layer_index: int | None = None
+) -> GatedDeltaSpec:
+    """Convert a cartridge layer into a gated delta, copying every tensor bit-exactly.
+
+    ``layer_index`` defaults to the decoder block index in ``layer.module_name``.
+    """
+    from .modifiers.gated_lora import GatedDeltaSpec
+
+    _validate_layer(layer)
+    if layer_index is None:
+        match = _LAYER_INDEX_RE.search(layer.module_name)
+        if match is None:
+            raise ValueError(
+                f"Cannot infer a layer index from {layer.module_name!r}; pass layer_index"
+            )
+        layer_index = int(match.group(1))
+    elif isinstance(layer_index, bool) or layer_index < 0:
+        raise ValueError(
+            f"layer_index must be a non-negative integer, got {layer_index!r}"
+        )
+    return GatedDeltaSpec(
+        module_name=layer.module_name,
+        layer_index=layer_index,
+        lora_a=_clone_tensor(layer.lora_A),
+        lora_b=_clone_tensor(layer.lora_B),
+        scaling=layer.scaling,
+        row_scale=None if layer.row_scale is None else _clone_tensor(layer.row_scale),
+    )
 
 
 def _normalize_module_mapping(
@@ -201,31 +256,6 @@ def _layer_effective_delta_cpu_f64(
         return raw_delta
     rs = layer.row_scale.detach().to(device="cpu", dtype=torch.float64)
     return (rs.unsqueeze(1) - 1.0) * W_f64 + rs.unsqueeze(1) * raw_delta
-
-
-def _validate_safe_directory(path: Path) -> None:
-    if "\x00" in str(path):
-        raise ValueError("Path must not contain null bytes")
-    if path.is_symlink():
-        raise ValueError(f"Refusing to operate on symbolic link {path}")
-
-
-def _validate_relative_child(filename: str, base_dir: Path) -> Path:
-    if not isinstance(filename, str) or not filename or "\x00" in filename:
-        raise ValueError(f"Invalid filename {filename!r}")
-    if "\\" in filename:
-        raise ValueError(f"Filename {filename!r} must not contain backslashes")
-    rel = PurePosixPath(filename)
-    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) != 1:
-        raise ValueError(f"Path traversal rejected for {filename!r}")
-    target = base_dir / rel.name
-    if target.is_symlink():
-        raise ValueError(f"Refusing to follow symbolic link {target}")
-    resolved_base = base_dir.resolve()
-    resolved_target = target.resolve()
-    if not resolved_target.is_relative_to(resolved_base):
-        raise ValueError(f"Resolved path {filename!r} escapes {base_dir}")
-    return target
 
 
 def _row_scaled_factors_f64(layer: CartridgeLayer) -> tuple[Tensor, Tensor]:
@@ -535,13 +565,8 @@ class TraitCartridge:
     def save(self, directory: str | Path) -> Path:
         """Atomically save cartridge tensors (``.safetensors``) and ``cartridge.json`` manifest."""
         out_dir = Path(directory)
-        _validate_safe_directory(out_dir)
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("TraitCartridge.name must be a non-empty string")
-        if out_dir.exists() and not out_dir.is_dir():
-            raise FileExistsError(
-                f"Output path {out_dir} exists and is not a directory"
-            )
 
         tensors: dict[str, Tensor] = {}
         layer_entries: list[dict[str, Any]] = []
@@ -596,67 +621,38 @@ class TraitCartridge:
         }
         manifest_text = json.dumps(manifest, indent=2) + "\n"
 
-        out_dir.parent.mkdir(parents=True, exist_ok=True)
-        can_stage_dir = (not out_dir.exists()) or (not any(out_dir.iterdir()))
-        if can_stage_dir:
-            staging_dir = out_dir.parent / f".{out_dir.name}.tmp-{uuid.uuid4().hex}"
-            staging_dir.mkdir()
-            try:
-                save_file(
+        return atomic_write_bundle(
+            out_dir,
+            {
+                _WEIGHTS_NAME: lambda path: save_file(
                     tensors,
-                    str(staging_dir / _WEIGHTS_NAME),
+                    str(path),
                     metadata={
                         "format_version": CARTRIDGE_FORMAT_VERSION,
                         "name": self.name,
                     },
-                )
-                (staging_dir / _MANIFEST_NAME).write_text(
+                ),
+                _MANIFEST_NAME: lambda path: path.write_text(
                     manifest_text, encoding="utf-8"
-                )
-                if out_dir.exists():
-                    out_dir.rmdir()
-                staging_dir.rename(out_dir)
-            except BaseException:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                raise
-            return out_dir
-
-        weights_target = _validate_relative_child(_WEIGHTS_NAME, out_dir)
-        manifest_target = _validate_relative_child(_MANIFEST_NAME, out_dir)
-        tmp_weights = out_dir / f".{_WEIGHTS_NAME}.tmp-{uuid.uuid4().hex}"
-        tmp_manifest = out_dir / f".{_MANIFEST_NAME}.tmp-{uuid.uuid4().hex}"
-        try:
-            save_file(
-                tensors,
-                str(tmp_weights),
-                metadata={
-                    "format_version": CARTRIDGE_FORMAT_VERSION,
-                    "name": self.name,
-                },
-            )
-            tmp_manifest.write_text(manifest_text, encoding="utf-8")
-            os.replace(tmp_weights, weights_target)
-            os.replace(tmp_manifest, manifest_target)
-        finally:
-            tmp_weights.unlink(missing_ok=True)
-            tmp_manifest.unlink(missing_ok=True)
-        return out_dir
+                ),
+            },
+        )
 
     @classmethod
     def load(cls, directory: str | Path) -> TraitCartridge:
         """Load and strictly validate a ``TraitCartridge`` from ``directory``."""
         in_dir = Path(directory)
-        _validate_safe_directory(in_dir)
+        validate_safe_path(in_dir)
         if not in_dir.is_dir():
             raise FileNotFoundError(f"Cartridge directory {in_dir} does not exist")
 
-        manifest_path = _validate_relative_child(_MANIFEST_NAME, in_dir)
+        manifest_path = validate_relative_child(_MANIFEST_NAME, in_dir)
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Missing cartridge manifest {manifest_path}")
 
         raw = json.loads(
             manifest_path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
+            object_pairs_hook=reject_duplicate_keys,
         )
         if not isinstance(raw, dict):
             raise TypeError("Cartridge manifest must be a JSON object")
@@ -678,7 +674,7 @@ class TraitCartridge:
             raise TypeError("Cartridge metadata must be a JSON object")
 
         weights_name = raw.get("weights_file", _WEIGHTS_NAME)
-        weights_path = _validate_relative_child(weights_name, in_dir)
+        weights_path = validate_relative_child(weights_name, in_dir)
         if not weights_path.is_file():
             raise FileNotFoundError(f"Missing cartridge weights {weights_path}")
 
@@ -1764,6 +1760,61 @@ def clear_cartridge_row_scales(model: Any) -> None:
         _clear_module_standalone_row_scale(mod)
 
 
+def _attached_gate_controllers(nn_model: nn.Module) -> list[Any]:
+    """Find gate controllers that own hooks (or a marker attribute) on ``nn_model``."""
+    found: dict[int, Any] = {}
+    for mod in nn_model.modules():
+        owners = [vars(mod).get("_heathen_gate_controller")]
+        for hook in (*mod._forward_pre_hooks.values(), *mod._forward_hooks.values()):
+            owners.append(getattr(hook, "__self__", None))
+            # Most controller hooks are closures over the controller.
+            code = getattr(hook, "__code__", None)
+            if code is not None and "self" in code.co_freevars:
+                cells = getattr(hook, "__closure__", None) or ()
+                owners.append(cells[code.co_freevars.index("self")].cell_contents)
+        for owner in owners:
+            if hasattr(owner, "row_scales") and hasattr(owner, "condition_vectors"):
+                found[id(owner)] = owner
+    return list(found.values())
+
+
+class GateOwnedEdits:
+    """Row scales and standalone deltas that a gate controller applies to a model.
+
+    These live in the controller's hooks, so neither the PEFT weights nor the model's
+    own ``get_active_row_scales()`` reflect them. ``controller`` takes precedence over
+    any other controllers found attached to the model.
+    """
+
+    def __init__(self, nn_model: nn.Module, controller: Any | None = None) -> None:
+        self.controller = controller
+        self.attached = _attached_gate_controllers(nn_model)
+
+    def _lookup(self, attribute: str, module_name: str) -> Any | None:
+        name = _canonical_module_name(module_name)
+        preferred = getattr(self.controller, attribute, None) or {}
+        if name in preferred:
+            return preferred[name]
+        tables = [getattr(owner, attribute, None) or {} for owner in self.attached]
+        matches = [table[name] for table in tables if name in table]
+        if len(matches) > 1:
+            raise ValueError(
+                f"Multiple gate controllers edit {name!r}; pass gate_controller to select one"
+            )
+        return matches[0] if matches else None
+
+    def row_scale(self, module_name: str) -> Tensor | None:
+        return self._lookup("row_scales", module_name)
+
+    def standalone_delta(
+        self, module_name: str, lora_A: Tensor, lora_B: Tensor, scaling: float
+    ) -> GatedDeltaSpec | None:
+        """Return the saved delta that runs in place of an all-zero PEFT adapter."""
+        if scaling != 0.0 and bool(lora_A.any()) and bool(lora_B.any()):
+            return None
+        return self._lookup("deltas", module_name)
+
+
 @torch.no_grad()
 def extract_cartridge_from_model(
     model: Any,
@@ -1771,12 +1822,16 @@ def extract_cartridge_from_model(
     name: str,
     description: str = "",
     include_row_scales: bool = True,
+    gate_controller: Any | None = None,
 ) -> TraitCartridge:
     """Extract a ``TraitCartridge`` from a PEFT-wrapped LoRA model or Heathen ``Model``.
 
     Emits canonical module names (stripping PEFT ``base_model.model.`` prefixes)
     so extracted cartridges interoperate seamlessly with ``capability_bases``,
     ``base_weights``, ``orthogonalize_cartridges``, and ``apply_cartridge_to_model``.
+
+    Gated edits are extracted as if their gate were fully open, including the row scales
+    owned by ``gate_controller`` and by any controllers attached to the model.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("Cartridge name must be a non-empty string")
@@ -1803,6 +1858,7 @@ def extract_cartridge_from_model(
         for k, v in wrapper_scales.items():
             wrapper_scales_canon[_canonical_module_name(k)] = v
 
+    gate_edits = GateOwnedEdits(nn_model, gate_controller)
     layers: dict[str, CartridgeLayer] = {}
     for module_name, mod in nn_model.named_modules():
         adapter = _resolve_active_adapter(mod)
@@ -1810,9 +1866,12 @@ def extract_cartridge_from_model(
             continue
         canonical_name = _canonical_module_name(module_name)
         raw_A, raw_B = _get_lora_weight_pair(mod, adapter)
+        scaling = _get_module_scaling(mod, adapter)
+        gated = gate_edits.standalone_delta(module_name, raw_A, raw_B, scaling)
+        if gated is not None:
+            raw_A, raw_B, scaling = gated.lora_a, gated.lora_b, gated.scaling
         lora_A = raw_A.detach().to(device="cpu", dtype=torch.float32, copy=True)
         lora_B = raw_B.detach().to(device="cpu", dtype=torch.float32, copy=True)
-        scaling = _get_module_scaling(mod, adapter)
 
         rs: Tensor | None = None
         if include_row_scales:
@@ -1821,6 +1880,8 @@ def extract_cartridge_from_model(
                 rs = wrapper_scales_canon.get(canonical_name)
             if rs is None:
                 rs = _get_module_standalone_row_scale(mod)
+            if rs is None:
+                rs = gate_edits.row_scale(module_name)
             if rs is not None:
                 rs = (
                     rs.detach()

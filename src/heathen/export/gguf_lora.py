@@ -34,61 +34,43 @@ from torch import Tensor
 
 import heathen
 
+from ..cartridges import GateOwnedEdits
 from ..contracts import TargetEdit
+from ._gguf import (
+    GGML_TYPE_F16,
+    GGML_TYPE_F32,
+    GGUF_ALIGNMENT,
+    GGUF_MAGIC,
+    GGUF_TYPE_BOOL,
+    GGUF_TYPE_FLOAT32,
+    GGUF_TYPE_STRING,
+    GGUF_TYPE_UINT32,
+    GGUF_VERSION,
+    KEY_ALIGNMENT,
+    KEY_ARCHITECTURE,
+    GGUFReader,
+    align,
+    pack_kv,
+    pack_string,
+)
 from .dora_export import _pad_rank, _truncated_svd
 
-GGUF_MAGIC = b"GGUF"
-GGUF_VERSION = 3
-GGUF_ALIGNMENT = 32
-
-KEY_ARCHITECTURE = "general.architecture"
 KEY_TYPE = "general.type"
 KEY_NAME = "general.name"
-KEY_ALIGNMENT = "general.alignment"
 KEY_ADAPTER_TYPE = "adapter.type"
 KEY_LORA_ALPHA = "adapter.lora.alpha"
 KEY_HEATHEN_VERSION = "heathen.version"
 KEY_SOURCE_MODEL = "heathen.source_model"
 KEY_FIXED_MAGNITUDE_REFIT = "heathen.fixed_magnitude_refit"
-
-_GGML_TYPE_F32 = 0
-_GGML_TYPE_F16 = 1
+GATE_METADATA_PREFIX = "heathen.gate."
 
 _DTYPE_TO_GGML: dict[str, tuple[int, str, torch.dtype, int]] = {
-    "f32": (_GGML_TYPE_F32, "<f4", torch.float32, 4),
-    "f16": (_GGML_TYPE_F16, "<f2", torch.float16, 2),
+    "f32": (GGML_TYPE_F32, "<f4", torch.float32, 4),
+    "f16": (GGML_TYPE_F16, "<f2", torch.float16, 2),
 }
 _GGML_TO_NUMPY: dict[int, tuple[str, int]] = {
-    _GGML_TYPE_F32: ("<f4", 4),
-    _GGML_TYPE_F16: ("<f2", 2),
-}
-
-_GGUF_TYPE_UINT8 = 0
-_GGUF_TYPE_INT8 = 1
-_GGUF_TYPE_UINT16 = 2
-_GGUF_TYPE_INT16 = 3
-_GGUF_TYPE_UINT32 = 4
-_GGUF_TYPE_INT32 = 5
-_GGUF_TYPE_FLOAT32 = 6
-_GGUF_TYPE_BOOL = 7
-_GGUF_TYPE_STRING = 8
-_GGUF_TYPE_ARRAY = 9
-_GGUF_TYPE_UINT64 = 10
-_GGUF_TYPE_INT64 = 11
-_GGUF_TYPE_FLOAT64 = 12
-
-_GGUF_SCALAR_FORMATS: dict[int, str] = {
-    _GGUF_TYPE_UINT8: "<B",
-    _GGUF_TYPE_INT8: "<b",
-    _GGUF_TYPE_UINT16: "<H",
-    _GGUF_TYPE_INT16: "<h",
-    _GGUF_TYPE_UINT32: "<I",
-    _GGUF_TYPE_INT32: "<i",
-    _GGUF_TYPE_FLOAT32: "<f",
-    _GGUF_TYPE_BOOL: "<?",
-    _GGUF_TYPE_UINT64: "<Q",
-    _GGUF_TYPE_INT64: "<q",
-    _GGUF_TYPE_FLOAT64: "<d",
+    GGML_TYPE_F32: ("<f4", 4),
+    GGML_TYPE_F16: ("<f2", 2),
 }
 
 _ARCH_ALIASES: dict[str, str] = {
@@ -349,106 +331,6 @@ def hf_module_to_gguf_tensor_name(
 
     leaf = canonical.rsplit(".", 1)[-1]
     return _TOP_LEVEL_TO_GGUF.get(leaf)
-
-
-def _align(offset: int, alignment: int) -> int:
-    return offset + (-offset % alignment)
-
-
-def _pack_string(value: str) -> bytes:
-    encoded = value.encode("utf-8")
-    return struct.pack("<Q", len(encoded)) + encoded
-
-
-def _pack_kv_entry(key: str, value: Any, *, force_type: int | None = None) -> bytes:
-    if not key:
-        raise ValueError("GGUF metadata key must not be empty")
-
-    if force_type is not None:
-        if force_type == _GGUF_TYPE_STRING:
-            return (
-                _pack_string(key)
-                + struct.pack("<I", _GGUF_TYPE_STRING)
-                + _pack_string(str(value))
-            )
-        if force_type == _GGUF_TYPE_FLOAT32:
-            fval = float(value)
-            if not math.isfinite(fval):
-                raise ValueError(f"GGUF metadata {key!r} must be finite, got {value!r}")
-            return _pack_string(key) + struct.pack("<If", _GGUF_TYPE_FLOAT32, fval)
-        if force_type == _GGUF_TYPE_BOOL:
-            return _pack_string(key) + struct.pack("<I?", _GGUF_TYPE_BOOL, bool(value))
-        fmt = _GGUF_SCALAR_FORMATS.get(force_type)
-        if fmt is None:
-            raise ValueError(f"Unsupported forced GGUF type {force_type} for {key!r}")
-        return (
-            _pack_string(key) + struct.pack("<I", force_type) + struct.pack(fmt, value)
-        )
-
-    if isinstance(value, bool):
-        return _pack_string(key) + struct.pack("<I?", _GGUF_TYPE_BOOL, value)
-    if isinstance(value, str):
-        return (
-            _pack_string(key)
-            + struct.pack("<I", _GGUF_TYPE_STRING)
-            + _pack_string(value)
-        )
-    if isinstance(value, int):
-        if -(2**31) <= value < 2**31:
-            return _pack_string(key) + struct.pack("<Ii", _GGUF_TYPE_INT32, value)
-        if -(2**63) <= value < 2**63:
-            return _pack_string(key) + struct.pack("<Iq", _GGUF_TYPE_INT64, value)
-        raise ValueError(f"Integer metadata {key!r} out of signed 64-bit range")
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Float metadata {key!r} must be finite, got {value!r}")
-        return _pack_string(key) + struct.pack("<If", _GGUF_TYPE_FLOAT32, value)
-    if isinstance(value, (list, tuple)):
-        if not value:
-            return _pack_string(key) + struct.pack(
-                "<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_STRING, 0
-            )
-        first = value[0]
-        if isinstance(first, bool):
-            elem_type, elem_fmt = _GGUF_TYPE_BOOL, "<?"
-        elif isinstance(first, str):
-            elem_type, elem_fmt = _GGUF_TYPE_STRING, ""
-        elif isinstance(first, int):
-            elem_type, elem_fmt = _GGUF_TYPE_INT64, "<q"
-        elif isinstance(first, float):
-            elem_type, elem_fmt = _GGUF_TYPE_FLOAT32, "<f"
-        else:
-            raise TypeError(
-                f"Unsupported GGUF array element type {type(first).__name__} for {key!r}"
-            )
-        body = bytearray(
-            _pack_string(key)
-            + struct.pack("<IIQ", _GGUF_TYPE_ARRAY, elem_type, len(value))
-        )
-        for item in value:
-            if elem_type == _GGUF_TYPE_STRING:
-                if not isinstance(item, str):
-                    raise TypeError(f"Mixed array element types for metadata {key!r}")
-                body += _pack_string(item)
-            elif elem_type == _GGUF_TYPE_BOOL:
-                if not isinstance(item, bool):
-                    raise TypeError(f"Mixed array element types for metadata {key!r}")
-                body += struct.pack(elem_fmt, item)
-            elif elem_type == _GGUF_TYPE_INT64:
-                if isinstance(item, bool) or not isinstance(item, int):
-                    raise TypeError(f"Mixed array element types for metadata {key!r}")
-                body += struct.pack(elem_fmt, item)
-            else:
-                if isinstance(item, bool) or not isinstance(item, (int, float)):
-                    raise TypeError(f"Mixed array element types for metadata {key!r}")
-                if not math.isfinite(float(item)):
-                    raise ValueError(f"Non-finite array element for metadata {key!r}")
-                body += struct.pack(elem_fmt, float(item))
-        return bytes(body)
-
-    raise TypeError(
-        f"Unsupported GGUF metadata value type {type(value).__name__} for {key!r}"
-    )
 
 
 def _coerce_layer_specs(
@@ -808,18 +690,16 @@ def write_gguf_lora(
     general_name = str(extra_meta.pop(KEY_NAME, out_path.stem or "heathen-lora"))
 
     kv_entries: list[bytes] = [
-        _pack_kv_entry(KEY_ARCHITECTURE, arch, force_type=_GGUF_TYPE_STRING),
-        _pack_kv_entry(KEY_TYPE, "adapter", force_type=_GGUF_TYPE_STRING),
-        _pack_kv_entry(KEY_ALIGNMENT, GGUF_ALIGNMENT, force_type=_GGUF_TYPE_UINT32),
-        _pack_kv_entry(KEY_ADAPTER_TYPE, "lora", force_type=_GGUF_TYPE_STRING),
-        _pack_kv_entry(KEY_LORA_ALPHA, resolved_alpha, force_type=_GGUF_TYPE_FLOAT32),
-        _pack_kv_entry(KEY_NAME, general_name, force_type=_GGUF_TYPE_STRING),
-        _pack_kv_entry(
-            KEY_HEATHEN_VERSION, str(heathen.__version__), force_type=_GGUF_TYPE_STRING
+        pack_kv(KEY_ARCHITECTURE, arch, force_type=GGUF_TYPE_STRING),
+        pack_kv(KEY_TYPE, "adapter", force_type=GGUF_TYPE_STRING),
+        pack_kv(KEY_ALIGNMENT, GGUF_ALIGNMENT, force_type=GGUF_TYPE_UINT32),
+        pack_kv(KEY_ADAPTER_TYPE, "lora", force_type=GGUF_TYPE_STRING),
+        pack_kv(KEY_LORA_ALPHA, resolved_alpha, force_type=GGUF_TYPE_FLOAT32),
+        pack_kv(KEY_NAME, general_name, force_type=GGUF_TYPE_STRING),
+        pack_kv(
+            KEY_HEATHEN_VERSION, str(heathen.__version__), force_type=GGUF_TYPE_STRING
         ),
-        _pack_kv_entry(
-            KEY_FIXED_MAGNITUDE_REFIT, any_refit, force_type=_GGUF_TYPE_BOOL
-        ),
+        pack_kv(KEY_FIXED_MAGNITUDE_REFIT, any_refit, force_type=GGUF_TYPE_BOOL),
     ]
 
     for key in sorted(extra_meta):
@@ -830,7 +710,7 @@ def write_gguf_lora(
         val = extra_meta[key]
         if val is None:
             continue
-        kv_entries.append(_pack_kv_entry(key, val))
+        kv_entries.append(pack_kv(key, val))
 
     # Lay out descriptors first, then stream each pair into its final offsets.
     # A new zero-filled file also supplies untouched expert slices and padding.
@@ -843,12 +723,12 @@ def write_gguf_lora(
         for suffix, ne in zip(("lora_a", "lora_b"), group.dimensions(base)):
             name = f"{base}.{suffix}"
             offsets[name] = running_offset
-            header += _pack_string(name)
+            header += pack_string(name)
             header += struct.pack(
                 f"<I{len(ne)}QIQ", len(ne), *ne, ggml_type, running_offset
             )
-            running_offset += _align(math.prod(ne) * elem_size, GGUF_ALIGNMENT)
-    data_start = _align(len(header), GGUF_ALIGNMENT)
+            running_offset += align(math.prod(ne) * elem_size, GGUF_ALIGNMENT)
+    data_start = align(len(header), GGUF_ALIGNMENT)
     file_size = data_start + running_offset
     max_refit_rel_error = 0.0
     serialization_errors: dict[str, float] = {}
@@ -898,10 +778,18 @@ def write_gguf_lora(
     )
 
 
-def _lookup_row_scale(
-    module_name: str, row_scales: Mapping[str, Tensor] | None
+def resolve_gguf_lora_output_path(path: Path | str) -> Path:
+    """Resolve a directory or explicit ``.gguf`` file path for GGUF LoRA export."""
+    out_path = Path(path)
+    if out_path.suffix.lower() == ".gguf" and not out_path.is_dir():
+        return out_path
+    return out_path / "adapter.gguf"
+
+
+def _lookup_module_tensor(
+    module_name: str, tensors: Mapping[str, Tensor] | None
 ) -> Tensor | None:
-    if not row_scales:
+    if not tensors:
         return None
     canonical = _strip_peft_and_weight(module_name)
     for candidate in (
@@ -910,8 +798,8 @@ def _lookup_row_scale(
         f"{canonical}.weight",
         f"base_model.model.{canonical}",
     ):
-        if candidate in row_scales:
-            return row_scales[candidate]
+        if candidate in tensors:
+            return tensors[candidate]
     return None
 
 
@@ -949,6 +837,7 @@ def export_peft_to_gguf_lora(
     dtype: Literal["f32", "f16"] = "f16",
     architecture: str | None = None,
     row_scales: Mapping[str, Tensor] | None = None,
+    gate_controller: Any | None = None,
     name_overrides: Mapping[str, str] | None = None,
     skip_unmapped: bool = False,
     adapter_name: str = "default",
@@ -960,7 +849,13 @@ def export_peft_to_gguf_lora(
     refit_rank: int | None = None,
     allow_unknown_architecture: bool = False,
 ) -> GGUFLoRAManifest:
-    """Export an attached PEFT LoRA adapter (or Heathen ``Model``) directly to GGUF v3."""
+    """Export an attached PEFT LoRA adapter (or Heathen ``Model``) directly to GGUF v3.
+
+    Fixed-magnitude row scales are SVD-refitted into the LoRA factors. They come from
+    ``row_scales`` if given, otherwise from the Heathen ``Model`` and then from
+    ``gate_controller`` and any gate controllers attached to the model. Gated edits are
+    exported as if their gate were fully open.
+    """
     source_model: str | None = None
     effective_row_scales = row_scales
 
@@ -1012,6 +907,7 @@ def export_peft_to_gguf_lora(
             if expert_count is not None:
                 break
 
+    gate_edits = GateOwnedEdits(inner_model, gate_controller)
     layers: list[LoRALayerSpec] = []
     for module_name, module in inner_model.named_modules():
         linear_a, linear_b = (
@@ -1046,7 +942,13 @@ def export_peft_to_gguf_lora(
             else scaling_attr
         )
 
-        row_scale = _lookup_row_scale(module_name, effective_row_scales)
+        gated = gate_edits.standalone_delta(module_name, lora_a, lora_b, scaling)
+        if gated is not None:
+            lora_a, lora_b, scaling = gated.lora_a, gated.lora_b, gated.scaling
+
+        row_scale = _lookup_module_tensor(module_name, effective_row_scales)
+        if row_scale is None and row_scales is None:
+            row_scale = gate_edits.row_scale(module_name)
         base_weight = None
         if row_scale is not None:
             base_layer = getattr(module, "base_layer", None)
@@ -1092,43 +994,132 @@ def export_peft_to_gguf_lora(
     )
 
 
-class _GGUFReader:
-    """Bounds-checked little-endian cursor for GGUF v3 parsing."""
+def _load_gate_controller(source: Any) -> Any:
+    if not isinstance(source, (str, Path)):
+        return source
+    from ..modifiers.gated_lora import ConditionalGateController
 
-    def __init__(self, data: bytes) -> None:
-        self.data = data
-        self.offset = 0
+    directory = Path(source)
+    sidecar = directory / "gate_controller"
+    if sidecar.is_dir() and not (directory / "gate_config.json").is_file():
+        directory = sidecar
+    return ConditionalGateController.load(directory)
 
-    def read(self, size: int) -> bytes:
-        if size < 0 or size > len(self.data) - self.offset:
-            raise ValueError("Truncated GGUF file")
-        chunk = self.data[self.offset : self.offset + size]
-        self.offset += size
-        return chunk
 
-    def scalar(self, fmt: str) -> Any:
-        return struct.unpack(fmt, self.read(struct.calcsize(fmt)))[0]
+def _gate_metadata(controller: Any, row_scale_mode: str) -> dict[str, Any]:
+    """Describe the runtime gate, which llama.cpp ignores and can't evaluate."""
+    configs = sorted(controller.layer_configs.items())
+    fields: dict[str, Any] = {
+        "always_on": True,
+        "row_scales": row_scale_mode,
+        "gate_mode": str(controller.gate_mode),
+        "token_mode": str(controller.token_mode),
+        "scorer": str(controller.gate_scorer),
+        "threshold": float(controller.threshold),
+        "temperature": float(controller.temperature),
+        "deadzone": float(controller.deadzone),
+        "sensor_layer": controller.sensor_layer,
+        "layers": [index for index, _ in configs],
+        "layer_thresholds": [float(config.threshold) for _, config in configs],
+        "layer_temperatures": [float(config.temperature) for _, config in configs],
+        "layer_deadzones": [float(config.deadzone) for _, config in configs],
+    }
+    if controller.gate_scorer == "linear_probe":
+        fields["probe_biases"] = [
+            float(controller.probe_biases.get(index, 0.0)) for index, _ in configs
+        ]
+    return {f"{GATE_METADATA_PREFIX}{name}": value for name, value in fields.items()}
 
-    def string(self) -> str:
-        raw = self.read(self.scalar("<Q"))
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise ValueError("Invalid UTF-8 string in GGUF header") from error
 
-    def value(self, value_type: int) -> Any:
-        if value_type == _GGUF_TYPE_STRING:
-            return self.string()
-        if value_type == _GGUF_TYPE_ARRAY:
-            elem_type = self.scalar("<I")
-            if elem_type == _GGUF_TYPE_ARRAY:
-                raise ValueError("Nested GGUF arrays are not supported")
-            count = self.scalar("<Q")
-            return [self.value(elem_type) for _ in range(count)]
-        fmt = _GGUF_SCALAR_FORMATS.get(value_type)
-        if fmt is None:
-            raise ValueError(f"Unknown GGUF metadata value type {value_type}")
-        return self.scalar(fmt)
+@torch.no_grad()
+def export_gate_controller_to_gguf_lora(
+    controller_or_dir: Any,
+    output_path: Path | str,
+    *,
+    architecture: str,
+    base_weights: Mapping[str, Tensor] | None = None,
+    drop_row_scales: bool = False,
+    refit_rank: int | None = None,
+    dtype: Literal["f32", "f16"] = "f16",
+    alpha: float | None = None,
+    name_overrides: Mapping[str, str] | None = None,
+    skip_unmapped: bool = False,
+    metadata: Mapping[str, Any] | None = None,
+    n_head: int | None = None,
+    n_kv_head: int | None = None,
+    expert_count: int | None = None,
+    allow_unknown_architecture: bool = False,
+) -> GGUFLoRAManifest:
+    """Export a ``ConditionalGateController`` as a standard llama.cpp GGUF LoRA adapter.
+
+    llama.cpp can't evaluate the gate, so the adapter is always on. The file contains
+    only ``*.lora_a`` / ``*.lora_b`` tensors. The gate configuration is recorded as
+    ``heathen.gate.*`` metadata, without the condition vectors.
+
+    Args:
+        controller_or_dir: Controller, its saved directory, or an adapter directory
+            containing a ``gate_controller`` sidecar.
+        output_path: ``.gguf`` file, or directory to write ``adapter.gguf`` into.
+        base_weights: Module name -> unedited base weight. Required for modules with
+            fixed-magnitude row scales, which are SVD-refitted into the LoRA factors.
+        drop_row_scales: Export the additive factors alone, ignoring row scales.
+        refit_rank: Rank of the refitted factors. Defaults to the rank of each delta.
+    """
+    controller = _load_gate_controller(controller_or_dir)
+    # Like ConditionalGateController.save(), prefer what was attached most recently.
+    deltas = list(
+        getattr(controller, "_snapshots", None) or (controller.deltas or {}).values()
+    )
+    if not deltas:
+        raise ValueError("Cannot export a gate controller without deltas")
+
+    row_scale_mode = "none"
+    layers: list[LoRALayerSpec] = []
+    for delta in deltas:
+        row_scale = delta.row_scale
+        base_weight = None
+        if not _is_nontrivial_row_scale(row_scale):
+            row_scale = None
+        elif drop_row_scales:
+            row_scale, row_scale_mode = None, "dropped"
+        else:
+            row_scale_mode = "refit"
+            base_weight = _lookup_module_tensor(delta.module_name, base_weights)
+            if base_weight is None:
+                raise ValueError(
+                    f"{delta.module_name!r} has fixed-magnitude row scales, so its weight is "
+                    "required in base_weights (or pass drop_row_scales=True)"
+                )
+        layers.append(
+            LoRALayerSpec(
+                module_name=delta.module_name,
+                lora_a=delta.lora_a,
+                lora_b=delta.lora_b,
+                scaling=delta.scaling,
+                row_scale=row_scale,
+                base_weight=base_weight,
+            )
+        )
+
+    extra_metadata = dict(metadata or {})
+    for key in extra_metadata:
+        if key.startswith(GATE_METADATA_PREFIX):
+            raise ValueError(f"Cannot override reserved gate metadata key {key!r}")
+    return write_gguf_lora(
+        layers,
+        resolve_gguf_lora_output_path(output_path),
+        architecture=architecture,
+        alpha=alpha,
+        dtype=dtype,
+        name_overrides=name_overrides,
+        skip_unmapped=skip_unmapped,
+        metadata={**extra_metadata, **_gate_metadata(controller, row_scale_mode)},
+        n_head=n_head,
+        n_kv_head=n_kv_head,
+        expert_count=expert_count,
+        refit_rank=refit_rank,
+        allow_unknown_architecture=allow_unknown_architecture,
+    )
 
 
 def read_gguf_lora(
@@ -1142,26 +1133,9 @@ def read_gguf_lora(
     shapes (vocab, r) and (r, hidden).
     """
     file_path = Path(path)
-    reader = _GGUFReader(file_path.read_bytes())
+    reader = GGUFReader(file_path.read_bytes())
 
-    if reader.read(4) != GGUF_MAGIC:
-        raise ValueError(f"{file_path} is not a GGUF file")
-    version = reader.scalar("<I")
-    if version != GGUF_VERSION:
-        raise ValueError(f"Unsupported GGUF version {version}; expected {GGUF_VERSION}")
-
-    n_tensors = reader.scalar("<Q")
-    n_kv = reader.scalar("<Q")
-
-    metadata: dict[str, Any] = {}
-    value_types: dict[str, int] = {}
-    for _ in range(n_kv):
-        key = reader.string()
-        if key in metadata:
-            raise ValueError(f"Duplicate GGUF metadata key {key!r}")
-        vtype = reader.scalar("<I")
-        value_types[key] = vtype
-        metadata[key] = reader.value(vtype)
+    n_tensors, metadata, value_types = reader.header(file_path)
 
     if metadata.get(KEY_TYPE) != "adapter":
         raise ValueError(
@@ -1173,7 +1147,7 @@ def read_gguf_lora(
         )
     arch = metadata.get(KEY_ARCHITECTURE)
     if (
-        value_types.get(KEY_ARCHITECTURE) != _GGUF_TYPE_STRING
+        value_types.get(KEY_ARCHITECTURE) != GGUF_TYPE_STRING
         or not isinstance(arch, str)
         or not arch
     ):
@@ -1185,7 +1159,7 @@ def read_gguf_lora(
 
     alpha_val = metadata.get(KEY_LORA_ALPHA)
     if (
-        value_types.get(KEY_LORA_ALPHA) != _GGUF_TYPE_FLOAT32
+        value_types.get(KEY_LORA_ALPHA) != GGUF_TYPE_FLOAT32
         or not isinstance(alpha_val, float)
         or not math.isfinite(alpha_val)
         or alpha_val <= 0
@@ -1197,7 +1171,7 @@ def read_gguf_lora(
     alignment = metadata.get(KEY_ALIGNMENT, GGUF_ALIGNMENT)
     if (
         alignment != GGUF_ALIGNMENT
-        or value_types.get(KEY_ALIGNMENT, _GGUF_TYPE_UINT32) != _GGUF_TYPE_UINT32
+        or value_types.get(KEY_ALIGNMENT, GGUF_TYPE_UINT32) != GGUF_TYPE_UINT32
     ):
         raise ValueError(f"Invalid GGUF alignment {alignment!r}, expected UINT32 32")
 
@@ -1268,7 +1242,7 @@ def read_gguf_lora(
                 f"LoRA rank mismatch for {base_name!r}: {a_rank} != {b_rank}"
             )
 
-    data_start = _align(reader.offset, alignment)
+    data_start = align(reader.offset, alignment)
     if data_start > len(reader.data):
         raise ValueError("Truncated GGUF tensor data section")
 
@@ -1281,7 +1255,7 @@ def read_gguf_lora(
             raise ValueError(
                 f"Invalid GGUF tensor offset for {name!r}: {rel_offset} != {cursor}"
             )
-        padded_end = rel_offset + _align(nbytes, alignment)
+        padded_end = rel_offset + align(nbytes, alignment)
         if data_start + rel_offset + nbytes > len(reader.data):
             raise ValueError(f"Truncated GGUF tensor data for {name!r}")
         if data_start + padded_end > len(reader.data):
@@ -1312,9 +1286,11 @@ __all__ = [
     "GGUF_VERSION",
     "GGUFLoRAManifest",
     "LoRALayerSpec",
+    "export_gate_controller_to_gguf_lora",
     "export_peft_to_gguf_lora",
     "hf_module_to_gguf_tensor_name",
     "normalize_gguf_architecture",
     "read_gguf_lora",
+    "resolve_gguf_lora_output_path",
     "write_gguf_lora",
 ]

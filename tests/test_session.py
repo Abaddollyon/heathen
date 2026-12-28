@@ -561,6 +561,9 @@ class HeathenSessionTests(unittest.TestCase):
             threshold=0.3,
             temperature=0.05,
             deadzone=0.2,
+            row_scales={
+                "model.layers.0.self_attn.o_proj": torch.linspace(0.9, 1.1, 16)
+            },
         )
         controller.attach(peft_model)
 
@@ -617,8 +620,14 @@ class HeathenSessionTests(unittest.TestCase):
             gguf_session = HeathenSession(
                 settings, model=_PeftHolder(peft_model), modifier=modifier
             )
-            with self.assertWarnsRegex(UserWarning, "conditional zero-tax gating"):
+            with self.assertWarnsRegex(
+                UserWarning, "conditional zero-tax gating"
+            ) as caught:
                 gguf_session.export(root / "gated.gguf", ExportStrategy.GGUF_LORA)
+            # The controller's row scales are refit into the factors, not omitted.
+            self.assertNotIn("omit", str(caught.warning))
+            meta, _ = read_gguf_lora(root / "gated.gguf")
+            self.assertIs(meta["heathen.fixed_magnitude_refit"], True)
             controller.detach()
 
 

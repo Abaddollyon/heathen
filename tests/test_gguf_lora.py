@@ -30,13 +30,16 @@ from heathen.export.gguf_lora import (
     GGUF_MAGIC,
     GGUF_VERSION,
     LoRALayerSpec,
+    export_gate_controller_to_gguf_lora,
     export_peft_to_gguf_lora,
     hf_module_to_gguf_tensor_name,
     normalize_gguf_architecture,
     read_gguf_lora,
+    resolve_gguf_lora_output_path,
     write_gguf_lora,
 )
 from heathen.model import Model
+from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
 
 
 def _make_tiny_llama() -> LlamaForCausalLM:
@@ -816,6 +819,184 @@ class GGUFLoRAExportTests(unittest.TestCase):
                 architecture="llama",
                 dtype="f16",
             )
+
+    def test_resolve_output_path(self) -> None:
+        directory = self.root / "dir.gguf"
+        directory.mkdir()
+        for path, expected in (
+            (self.root / "new", self.root / "new" / "adapter.gguf"),
+            (self.root / "x.GGUF", self.root / "x.GGUF"),
+            (directory, directory / "adapter.gguf"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(resolve_gguf_lora_output_path(path), expected)
+
+    def _controller(self, *, row_scale: bool) -> ConditionalGateController:
+        return ConditionalGateController(
+            {0: torch.randn(16), 1: torch.randn(16)},
+            threshold=0.4,
+            temperature=0.05,
+            deadzone=0.3,
+            gate_scorer="linear_probe",
+            probe_biases={1: -0.5},
+            deltas={
+                name: GatedDeltaSpec(
+                    name,
+                    index,
+                    torch.randn(2, 16),
+                    torch.randn(16, 2),
+                    0.5,
+                    row_scale=torch.linspace(0.9, 1.1, 16) if row_scale else None,
+                )
+                for index in range(2)
+                for name in (f"model.layers.{index}.self_attn.o_proj",)
+            },
+        )
+
+    def test_gate_controller_export_is_a_standard_adapter(self) -> None:
+        controller = self._controller(row_scale=False)
+        controller.save(self.root / "adapter" / "gate_controller")
+        for source in (
+            controller,
+            self.root / "adapter",
+            str(self.root / "adapter" / "gate_controller"),
+        ):
+            with self.subTest(source=type(source).__name__):
+                manifest = export_gate_controller_to_gguf_lora(
+                    source,
+                    self.root / "out",
+                    architecture="qwen3",
+                    dtype="f32",
+                    metadata={"custom": "kept"},
+                )
+                self.assertEqual(manifest.path, self.root / "out" / "adapter.gguf")
+                meta, tensors = read_gguf_lora(manifest.path)
+                self.assertEqual(
+                    set(tensors),
+                    {
+                        f"blk.{index}.attn_output.weight.lora_{factor}"
+                        for index in range(2)
+                        for factor in "ab"
+                    },
+                )
+                self.assertNotIn(b"cond.", manifest.path.read_bytes())
+                assert controller.deltas is not None
+                for index, spec in enumerate(controller.deltas.values()):
+                    base = f"blk.{index}.attn_output.weight"
+                    b, a = tensors[f"{base}.lora_b"], tensors[f"{base}.lora_a"]
+                    torch.testing.assert_close(
+                        (meta["adapter.lora.alpha"] / a.shape[0]) * (b @ a),
+                        spec.scaling * (spec.lora_b @ spec.lora_a),
+                    )
+                self.assertEqual(meta["custom"], "kept")
+                self.assertIs(meta["heathen.gate.always_on"], True)
+                self.assertEqual(meta["heathen.gate.row_scales"], "none")
+                self.assertEqual(meta["heathen.gate.gate_mode"], "per_layer")
+                self.assertEqual(meta["heathen.gate.scorer"], "linear_probe")
+                self.assertEqual(meta["heathen.gate.layers"], [0, 1])
+                self.assertEqual(meta["heathen.gate.probe_biases"], [0.0, -0.5])
+                self.assertAlmostEqual(meta["heathen.gate.threshold"], 0.4, places=6)
+                self.assertNotIn("heathen.gate.sensor_layer", meta)
+
+        with self.assertRaisesRegex(ValueError, "heathen.gate.layers"):
+            export_gate_controller_to_gguf_lora(
+                controller,
+                self.path,
+                architecture="qwen3",
+                metadata={"heathen.gate.layers": [9]},
+            )
+        with self.assertRaisesRegex(ValueError, "without deltas"):
+            export_gate_controller_to_gguf_lora(
+                ConditionalGateController({0: torch.ones(16)}),
+                self.path,
+                architecture="qwen3",
+            )
+
+    def test_gate_controller_row_scales_are_refit_or_dropped(self) -> None:
+        controller = self._controller(row_scale=True)
+        assert controller.deltas is not None
+        weights = {f"{name}.weight": torch.randn(16, 16) for name in controller.deltas}
+        with self.assertRaisesRegex(ValueError, "base_weights"):
+            export_gate_controller_to_gguf_lora(
+                controller, self.path, architecture="qwen3"
+            )
+        self.assertFalse(self.path.exists())
+
+        for drop in (False, True):
+            with self.subTest(drop=drop):
+                manifest = export_gate_controller_to_gguf_lora(
+                    controller,
+                    self.path,
+                    architecture="qwen3",
+                    dtype="f32",
+                    base_weights=None if drop else weights,
+                    drop_row_scales=drop,
+                    refit_rank=16,
+                )
+                meta, tensors = read_gguf_lora(manifest.path)
+                self.assertIs(meta["heathen.fixed_magnitude_refit"], not drop)
+                self.assertEqual(
+                    meta["heathen.gate.row_scales"], "dropped" if drop else "refit"
+                )
+                for index, (name, spec) in enumerate(controller.deltas.items()):
+                    base = f"blk.{index}.attn_output.weight"
+                    b, a = tensors[f"{base}.lora_b"], tensors[f"{base}.lora_a"]
+                    expected = spec.scaling * (spec.lora_b @ spec.lora_a)
+                    if not drop:
+                        assert spec.row_scale is not None
+                        W = weights[f"{name}.weight"]
+                        expected = spec.row_scale[:, None] * (W + expected) - W
+                    torch.testing.assert_close(
+                        (meta["adapter.lora.alpha"] / a.shape[0]) * (b @ a),
+                        expected,
+                        rtol=1e-4,
+                        atol=1e-5,
+                    )
+
+    def test_peft_export_forwards_controller_row_scales(self) -> None:
+        name = "model.layers.0.self_attn.o_proj"
+        peft_model = get_peft_model(
+            cast(PreTrainedModel, _make_tiny_llama()),
+            LoraConfig(r=2, lora_alpha=4, target_modules=["o_proj"]),
+        ).eval()
+        module = cast(Any, peft_model.get_submodule(f"base_model.model.{name}"))
+        with torch.no_grad():
+            for _name, mod in peft_model.named_modules():
+                if isinstance(mod, PeftLoraLinear):
+                    cast(Tensor, mod.lora_B["default"].weight).normal_(std=0.1)
+        A, B = (module.lora_A["default"].weight, module.lora_B["default"].weight)
+        W = module.base_layer.weight.detach()
+        s = torch.linspace(0.8, 1.2, 16)
+        controller = ConditionalGateController(
+            {0: torch.ones(16)}, row_scales={name: s}
+        )
+
+        def exported(**kwargs: Any) -> tuple[bool, Tensor]:
+            export_peft_to_gguf_lora(
+                peft_model, self.path, dtype="f32", refit_rank=16, **kwargs
+            )
+            meta, tensors = read_gguf_lora(self.path)
+            a = tensors["blk.0.attn_output.weight.lora_a"]
+            b = tensors["blk.0.attn_output.weight.lora_b"]
+            return (
+                meta["heathen.fixed_magnitude_refit"],
+                (meta["adapter.lora.alpha"] / a.shape[0]) * (b @ a),
+            )
+
+        additive = 2.0 * (B @ A).detach()
+        scaled = s[:, None] * (W + additive) - W
+        with controller.attach(cast(Any, peft_model)):
+            attached = exported()
+            # An explicit mapping replaces every other source.
+            overridden = exported(row_scales={})
+        for (refit, delta), (expected_refit, expected) in (
+            (attached, (True, scaled)),
+            (overridden, (False, additive)),
+            (exported(), (False, additive)),
+            (exported(gate_controller=controller), (True, scaled)),
+        ):
+            self.assertIs(refit, expected_refit)
+            torch.testing.assert_close(delta, expected, rtol=1e-4, atol=1e-5)
 
 
 if __name__ == "__main__":

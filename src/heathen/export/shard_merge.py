@@ -17,7 +17,6 @@ import os
 import re
 import shutil
 import struct
-import uuid
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -29,6 +28,7 @@ import torch.linalg as LA
 from safetensors import safe_open
 from torch import Tensor
 
+from .._safe_io import reject_duplicate_keys, staged_directory
 from ..contracts import EditMode, EditPlan, TargetEdit
 
 SUPPORTED_PLAN_VERSIONS = ("1",)
@@ -149,20 +149,8 @@ def staged_output_dir(output_dir: Path) -> Generator[Path, None, None]:
         if any(output_dir.iterdir()):
             raise FileExistsError(f"Output directory {output_dir} is not empty")
 
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = output_dir.parent / f".{output_dir.name}.tmp-{uuid.uuid4().hex}"
-    # Not using tempfile.mkdtemp here because its restrictive permissions
-    # would carry over to the final directory.
-    staging_dir.mkdir()
-    try:
+    with staged_directory(output_dir) as staging_dir:
         yield staging_dir
-        if output_dir.exists():
-            # Fails if something was written there in the meantime.
-            output_dir.rmdir()
-        staging_dir.rename(output_dir)
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
 
 
 def validate_plan(edit_plan: EditPlan) -> None:
@@ -245,13 +233,6 @@ def fixed_magnitude_scale(
     return torch.where(is_zero_row, 1.0, original_norms / denominator)
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in JSON object")
-    return result
-
-
 def _read_shard_header(path: Path) -> list[_SourceTensor]:
     # Let the reference implementation validate the file structure, offsets and sizes.
     with safe_open(path, framework="pt"):
@@ -261,7 +242,7 @@ def _read_shard_header(path: Path) -> list[_SourceTensor]:
         (header_size,) = struct.unpack("<Q", file.read(8))
         header = json.loads(
             file.read(header_size),
-            object_pairs_hook=_reject_duplicate_keys,
+            object_pairs_hook=reject_duplicate_keys,
         )
 
     return [
@@ -292,7 +273,7 @@ def _read_snapshot(snapshot_dir: Path) -> dict[str, _SourceTensor]:
     if index_path.is_file():
         index = json.loads(
             index_path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
+            object_pairs_hook=reject_duplicate_keys,
         )
         weight_map = index.get("weight_map")
         if not isinstance(weight_map, dict) or not weight_map:
