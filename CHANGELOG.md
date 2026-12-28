@@ -8,7 +8,9 @@ Heathen is derived from archived upstream [p-e-w/heretic](https://github.com/p-e
 preserved verbatim on branch `archived-upstream`). See [NOTICE](NOTICE) for full
 AGPL-3.0 Section 5(a) modification attribution.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-28
+
+**Zero-Tax `GatedLoRA(ARA)` release** — pairs rank-16 Fixed-Magnitude ARA deltas with cross-layer `sticky_max` activation gating and gated row-magnitude scaling for ARA-level OOD generalization at `0.0000` benign KL and `Δ 0.0000` across `lm-eval` benchmarks.
 
 ### Added
 - **Zero-Tax `GatedLoRA(inner_method="ara")`** (`heathen.modifiers.gated_lora`): Feeds rank-16 Procrustes-warm-started `ARA` deltas and gated fixed-magnitude row scaling `s(g) = 1 + g * (s - 1)` into `ConditionalGateController` so `g == 0.0` remains bit-for-bit identical to the stock model (`0.0000` KL) while `g == 1.0` matches ungated Fixed-Magnitude ARA across both PEFT-attached and standalone reloaded `gate_controller/` sidecars (with full v1 sidecar backward compatibility and `Linear4bit` support).

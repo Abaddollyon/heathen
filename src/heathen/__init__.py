@@ -155,7 +155,7 @@ def _get_version() -> str:
         return version("heathen-llm")
     except PackageNotFoundError:
         # Running from a source tree without an installed distribution.
-        return "0.1.0"
+        return "0.2.0"
 
 
 def __getattr__(name: str) -> object:

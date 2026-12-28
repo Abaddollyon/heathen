@@ -22,7 +22,7 @@ Heathen (`heathen-llm`) is an AGPL-3.0-or-later fork of [Heretic](https://github
 
 ## Why Heathen
 
-| Feature | Archived Heretic v2.2 | Heathen v0.1 |
+| Feature | Archived Heretic v2.2 | Heathen v0.2 |
 | --- | --- | --- |
 | Fixed-magnitude ARA | Arbitrary-Rank Ablation rescales rows inside the optimization loss only. | Live evaluation, merged weights and PEFT DoRA use the same row scaling when `preserve_row_magnitudes = true`. |
 | Deployment | In-memory merge or LoRA adapter. | Merge safetensors shard by shard, save fixed-magnitude DoRA, refit plain LoRA, write `llama.cpp` GGUF v3 LoRA adapters (`"gguf_lora"`) or GGUF control vectors (`"cvector"`), and compose orthogonal [Trait Cartridges](src/heathen/cartridges.py). |
