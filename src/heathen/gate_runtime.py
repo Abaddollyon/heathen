@@ -147,25 +147,53 @@ def _ids(values: Sequence[int] | None) -> tuple[int, ...]:
     return ids
 
 
+def gate_row_peaks(gate: Tensor, mask: Tensor | None = None) -> Tensor:
+    """Reduce a gate to one value per row, excluding masked prefill columns."""
+    if mask is not None and gate.shape[:2] == mask.shape:
+        valid = mask.to(device=gate.device, dtype=torch.bool)
+        if gate.ndim == 3:
+            valid = valid.unsqueeze(-1)
+        gate = gate.masked_fill(~valid, 0)
+    return gate.reshape(len(gate), -1).amax(-1)
+
+
+# Raw Qwen token streams can arrive without a tokenizer (tab, LF, space, double LF).
+_QWEN_WHITESPACE = (197, 198, 220, 271)
+
+
 class _Phase:
     """A bounded suffix matcher. Never scan quoted tags in the chat history."""
 
-    def __init__(self, ids: Tensor, opening: tuple[int, ...], closing: tuple[int, ...]):
+    def __init__(
+        self,
+        ids: Tensor,
+        opening: tuple[int, ...],
+        closing: tuple[int, ...],
+        whitespace: tuple[int, ...] = _QWEN_WHITESPACE,
+        mask: Tensor | None = None,
+    ):
         self.open = ids.new_tensor(opening)
         self.close = ids.new_tensor(closing)
         self.tail = ids.new_full((len(ids), max(len(opening), len(closing))), -1)
-        self.depth = ids.new_zeros(len(ids), dtype=torch.long)
-        # A template may end the prompt with an assistant opener.
-        if ids.size(1) >= len(opening):
-            self.depth = (ids[:, -len(opening) :] == self.open).all(-1).long()
+        # Match only the final non-whitespace suffix, never an earlier opener.
+        whitespace = tuple(t for t in whitespace if t not in (opening[-1], closing[-1]))
+        valid = ~torch.isin(ids, ids.new_tensor(whitespace))
+        if mask is not None:
+            valid &= mask.bool()
+        positions = torch.arange(ids.size(1), device=ids.device)
+        end = torch.where(valid, positions + 1, 0).amax(-1, keepdim=True)
+        indices = end + torch.arange(-len(opening), 0, device=ids.device)
+        columns = indices.clamp_min(0)
+        matches = ids.gather(1, columns) == self.open
+        if mask is not None:
+            matches &= mask.bool().gather(1, columns)
+        self.active = ((indices >= 0) & matches).all(-1)
 
     def consume(self, token: Tensor, live: Tensor) -> None:
         self.tail = torch.cat((self.tail[:, 1:], token[:, None]), dim=1)
         opened = (self.tail[:, -len(self.open) :] == self.open).all(-1)
         closed = (self.tail[:, -len(self.close) :] == self.close).all(-1)
-        self.depth = torch.where(
-            live, (self.depth + opened.long() - closed.long()).clamp_min(0), 0
-        )
+        self.active = live & (self.active | opened) & ~closed
         # A completed delimiter cannot also be the prefix of the next one.
         self.tail = torch.where((opened | closed | ~live)[:, None], -1, self.tail)
 
@@ -185,6 +213,7 @@ class _Scratch:
         self.running: dict[str, Tensor] = {}
         self.current: dict[str, Tensor] = {}
         self.maxima: dict[str, Tensor] = {}
+        self.fired_rows: Tensor | None = None
 
     def end_forward(self) -> None:
         self.mask = self.decode = None
@@ -193,7 +222,14 @@ class _Scratch:
         self.maxima.clear()
 
     def commit(self) -> None:
-        for name, peak in self.maxima.items():
+        self.fired_rows = None
+        for name, rows in self.maxima.items():
+            fired_rows = rows > 0
+            if self.fired_rows is None:
+                self.fired_rows = fired_rows
+            else:
+                self.fired_rows |= fired_rows.to(self.fired_rows.device)
+            peak = rows.amax()
             fired = peak != 0
             if name in self.stats:
                 high, first, count = self.stats[name]
@@ -218,6 +254,7 @@ class GateRun:
         prompt_lengths: Sequence[int] | None,
         opening: tuple[int, ...],
         closing: tuple[int, ...],
+        whitespace: tuple[int, ...] = _QWEN_WHITESPACE,
     ):
         self.request_id = request_id if request_id is not None else uuid4().hex
         self._stack = stack
@@ -228,30 +265,34 @@ class GateRun:
         ):
             raise ValueError("prompt_lengths must be positive for every row")
         self._open, self._close = opening, closing
+        self._whitespace = whitespace
         self._token: Token[GateRun | None] | None = None
         self._scratch: _Scratch | None = None
         self._summary: GateSummary | None = None
         self._failed = False
 
     def __enter__(self) -> Self:
-        if self._token is not None or self._summary is not None:
-            raise RuntimeError("GateRun is single use")
-        if self._stack._bound.get() is not None:
-            raise RuntimeError("Nested gate requests on one model are not supported")
-        plan = self._stack._plan
-        if plan is None:
-            raise RuntimeError("Attach GateStack before entering a request")
-        if not self._open and not self._close:
-            self._open, self._close = plan.phase_open_ids, plan.phase_close_ids
-        if plan.inside_think and (
-            not self._open or not self._close or self._open == self._close
-        ):
-            raise ValueError(
-                "inside_think requires distinct phase_open_ids and phase_close_ids"
-            )
-        self._scratch = _Scratch()
-        self._token = self._stack._bound.set(self)
-        self._stack._active += 1
+        with self._stack._lock:
+            if self._token is not None or self._summary is not None:
+                raise RuntimeError("GateRun is single use")
+            if self._stack._bound.get() is not None:
+                raise RuntimeError(
+                    "Nested gate requests on one model are not supported"
+                )
+            plan = self._stack._plan
+            if plan is None:
+                raise RuntimeError("Attach GateStack before entering a request")
+            if not self._open and not self._close:
+                self._open, self._close = plan.phase_open_ids, plan.phase_close_ids
+            if plan.inside_think and (
+                not self._open or not self._close or self._open == self._close
+            ):
+                raise ValueError(
+                    "inside_think requires distinct phase_open_ids and phase_close_ids"
+                )
+            self._scratch = _Scratch()
+            self._token = self._stack._bound.set(self)
+            self._stack._active += 1
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -264,7 +305,13 @@ class GateRun:
             self._open = self._close = ()
             self._stack._bound.reset(self._token)
             self._token = None
-            self._stack._active -= 1
+            with self._stack._lock:
+                self._stack._active -= 1
+
+    @property
+    def fired_rows(self) -> Tensor | None:
+        """Device-side firing flags for the last completed forward of this run."""
+        return self._scratch.fired_rows if self._scratch is not None else None
 
     def summary(self) -> GateSummary:
         if self._summary is not None:
@@ -329,7 +376,9 @@ class GateRun:
                     raise ValueError("prompt_lengths disagree with attention mask")
             state.finished = ids.new_zeros(len(ids), dtype=torch.bool)
             if inside_think:
-                state.phase = _Phase(ids, self._open, self._close)
+                state.phase = _Phase(
+                    ids, self._open, self._close, self._whitespace, mask
+                )
         else:
             assert state.finished is not None
             if ids.shape != (len(state.finished), 1) or state.decode is False:
@@ -353,13 +402,16 @@ class GateRun:
 
 
 def _controller_dir(path: Path) -> Path:
-    child = path / "gate_controller"
-    direct = (path / "gate_config.json").is_file()
-    if direct and (child / "gate_config.json").is_file():
-        raise ValueError(f"Ambiguous gate controller path {path}")
     if path.is_symlink():
         raise ValueError(f"Gate controller path is a symbolic link: {path}")
-    return path if direct or not child.is_dir() else child
+    child = path / "gate_controller"
+    if not child.is_dir():
+        return path
+    if (path / "gate_config.json").is_file():
+        raise ValueError(f"Ambiguous gate controller path {path}")
+    if child.is_symlink():
+        raise ValueError(f"Gate controller path is a symbolic link: {child}")
+    return child
 
 
 def _device(module: nn.Module) -> torch.device:
@@ -421,6 +473,7 @@ class GateStack:
             json.dumps(identity, sort_keys=True, allow_nan=False).encode()
         ).hexdigest()[:16]
         self._bound: ContextVar[GateRun | None] = ContextVar("gate_run", default=None)
+        self._lock = threading.Lock()
         self._active = 0
         self._plan: _Plan | None = None
         self._handles: list[RemovableHandle] = []
@@ -443,7 +496,7 @@ class GateStack:
             paths.items() if isinstance(paths, Mapping) else ((None, p) for p in paths)
         )
         for name, raw in entries:
-            path = _controller_dir(Path(raw))
+            path = Path(raw)
             controller = ConditionalGateController.load(path)
             if name is None:
                 base = path.parent if path.name == "gate_controller" else path
@@ -474,6 +527,20 @@ class GateStack:
     def hook_count(self) -> int:
         return len(self._handles)
 
+    @property
+    def has_phase_markers(self) -> bool:
+        plan = self._plan
+        return bool(plan and plan.phase_open_ids and plan.phase_close_ids)
+
+    @property
+    def streaming(self) -> bool:
+        plan = self._plan
+        return plan is not None and plan.streaming
+
+    @property
+    def current_run(self) -> GateRun | None:
+        return self._bound.get()
+
     def set_weight(self, name: str, weight: float) -> None:
         if name not in self._controllers:
             raise KeyError(name)
@@ -493,13 +560,44 @@ class GateStack:
         prompt_lengths: Sequence[int] | None = None,
         phase_open_ids: Sequence[int] | None = None,
         phase_close_ids: Sequence[int] | None = None,
+        phase_whitespace_ids: Sequence[int] | None = None,
+        tokenizer: Any = None,
     ) -> GateRun:
+        """Bind one stream, preferring explicit or saved markers over tokenizer defaults.
+
+        For ID-only calls, pass phase_whitespace_ids for non-Qwen vocabularies.
+        """
+        plan = self._plan
+        if (
+            plan is not None
+            and plan.inside_think
+            and callable(getattr(tokenizer, "encode", None))
+        ):
+            if (
+                phase_open_ids is None
+                and phase_close_ids is None
+                and not self.has_phase_markers
+            ):
+                phase_open_ids = tokenizer.encode("<think>", add_special_tokens=False)
+                phase_close_ids = tokenizer.encode("</think>", add_special_tokens=False)
+            if phase_whitespace_ids is None:
+                phase_whitespace_ids = sorted(
+                    {
+                        token
+                        for text in (" ", "  ", "\t", "\n", "\n\n", "\r\n")
+                        for token in tokenizer.encode(text, add_special_tokens=False)
+                        if token != getattr(tokenizer, "unk_token_id", None)
+                    }
+                )
         return GateRun(
             self,
             request_id,
             prompt_lengths,
             _ids(phase_open_ids),
             _ids(phase_close_ids),
+            _ids(phase_whitespace_ids)
+            if phase_whitespace_ids is not None
+            else _QWEN_WHITESPACE,
         )
 
     def make_stopping_criteria(
@@ -700,19 +798,20 @@ class GateStack:
         return plan, snapshots
 
     def detach(self) -> None:
-        if self._active:
-            raise RuntimeError("Cannot detach during a gate request")
-        for handle in self._handles:
-            handle.remove()
-        self._handles.clear()
-        if self._plan is not None:
-            root = self._plan.root
-            if getattr(root, "_heathen_gate_controller", None) is (
-                self._direct or self
-            ):
-                delattr(root, "_heathen_gate_controller")
-        self._plan = self._direct = None
-        self._legacy = _Scratch()
+        with self._lock:
+            if self._active:
+                raise RuntimeError("Cannot detach during a gate request")
+            for handle in self._handles:
+                handle.remove()
+            self._handles.clear()
+            if self._plan is not None:
+                root = self._plan.root
+                if getattr(root, "_heathen_gate_controller", None) is (
+                    self._direct or self
+                ):
+                    delattr(root, "_heathen_gate_controller")
+            self._plan = self._direct = None
+            self._legacy = _Scratch()
 
     def __enter__(self) -> Self:
         return self
@@ -792,7 +891,7 @@ class GateStack:
             eligible = ~state.finished
             if probe.policy.phase_mode == "inside_think":
                 assert state.phase is not None
-                eligible = eligible & (state.phase.depth > 0)
+                eligible = eligible & state.phase.active
             score = probe.score(hidden[:, 0])
             updated = advance_streaming(
                 score,
@@ -883,7 +982,14 @@ class GateStack:
                 if weight != 0 and not (probe.tokens == "streaming" and not state.step):
                     state.current[name] = gate.expand(*hidden.shape[:-1], 1)
                 if self._bound.get() is not None:
-                    peak = gate.amax()
+                    mask = (
+                        state.mask
+                        if probe.tokens == "per_token" and not state.step
+                        else None
+                    )
+                    peak = gate_row_peaks(
+                        gate if hidden.ndim == 3 else gate.unsqueeze(0), mask
+                    )
                     previous = state.maxima.get(name)
                     if previous is not None:
                         peak = torch.maximum(previous, peak.to(previous.device))

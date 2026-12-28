@@ -33,12 +33,15 @@ class HttpError(Exception):
 
 def canonical_host(host: str) -> str:
     """Parse a single DNS name or IP literal, never a URL or wildcard."""
-    if not isinstance(host, str) or not host or "%" in host:
+    if not isinstance(host, str) or not host:
         raise ValueError("Invalid host")
     if ":" in host:
         if host.startswith("[") and host.endswith("]"):
             host = host[1:-1]
-        return str(ipaddress.IPv6Address(host))
+        address = ipaddress.IPv6Address(host)
+        if address.scope_id and not re.fullmatch(r"[a-zA-Z0-9._~-]+", address.scope_id):
+            raise ValueError("Invalid IPv6 scope")
+        return str(address.ipv4_mapped or address)
     if len(host) > 253 or not all(
         re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
         for label in host.split(".")
@@ -60,14 +63,15 @@ def format_url_host(host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
-def authority(header: str, default_port: int) -> tuple[str, int]:
+def authority(header: str, default_port: int | None) -> tuple[str, int | None]:
     match = re.fullmatch(
-        r"(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?", header
+        r"(\[[a-fA-F0-9:.]+(?:%[a-zA-Z0-9._~-]+)?\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?",
+        header,
     )
     if not match:
         raise ValueError("Invalid authority")
     port = int(match[2]) if match[2] else default_port
-    if not 0 < port <= 65535:
+    if port is not None and not 0 < port <= 65535:
         raise ValueError("Invalid port")
     return canonical_host(match[1]), port
 
@@ -78,6 +82,7 @@ def check_loopback_request_origin(
     bound_port: int,
     *,
     allowed_hosts: set[str] | None = None,
+    extra_authorities: frozenset[tuple[str, int | None]] = frozenset(),
     bearer_token: str | None = None,
 ) -> None:
     """Enforce Host and same-origin browser requests, including on authenticated binds."""
@@ -107,19 +112,25 @@ def check_loopback_request_origin(
     ):
         raise HttpError(403, "Cross-site requests are not permitted")
     try:
-        host, port = authority(hosts[0], 80)
-        if host not in allowed_hosts or port != bound_port:
-            raise ValueError("Forbidden Host")
+        default_port = 80
+        origin_authority = None
         if origins:
             scheme, sep, origin = origins[0].partition("://")
             schemes = {"http", "https"} if bearer_token is not None else {"http"}
             if not sep or scheme.lower() not in schemes:
                 raise ValueError("Invalid Origin")
-            if authority(origin, 443 if scheme.lower() == "https" else 80) != (
-                host,
-                port,
-            ):
-                raise ValueError("Origin does not match Host")
+            if scheme.lower() == "https":
+                default_port = 443
+            origin_authority = authority(origin, default_port)
+        host, port = authority(hosts[0], default_port)
+        if (
+            (host not in allowed_hosts or port != bound_port)
+            and (host, None) not in extra_authorities
+            and (host, port) not in extra_authorities
+        ):
+            raise ValueError("Forbidden Host")
+        if origin_authority is not None and origin_authority != (host, port):
+            raise ValueError("Origin does not match Host")
     except ValueError as error:
         raise HttpError(403, "Forbidden Host or Origin header") from error
 
@@ -145,6 +156,8 @@ def read_bounded_json_body(
     max_bytes: int = MAX_REQUEST_BYTES,
 ) -> dict[str, Any]:
     lengths = handler.headers.get_all("Content-Length", [])
+    if allow_empty and not lengths:
+        lengths = ["0"]
     if (
         "Transfer-Encoding" in handler.headers
         or "Content-Encoding" in handler.headers

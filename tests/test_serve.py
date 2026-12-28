@@ -15,9 +15,11 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -54,11 +56,13 @@ _VOCAB = {
             "fail",
             "partial",
             "device",
+            "fault",
             "café",
             "猫",
             "🌍",
             "prefix",
-            "2026",
+            "2031-03-19",
+            "2031-03-20",
             "<think>",
             "</think>",
         ]
@@ -157,6 +161,7 @@ class _Model:
         self.calls: list[list[int]] = []
         self.threads: set[int] = set()
         self.options: dict[str, Any] = {}
+        self.seed: int | None = None
 
     def eval(self) -> None:
         self.threads.add(threading.get_ident())
@@ -172,10 +177,14 @@ class _Model:
         ids = input_ids[0].tolist()
         self.calls.append(ids)
         self.options = kw
+        self.seed = torch.initial_seed()
         if _VOCAB["fail"] in ids:
             raise RuntimeError("private prompt and traceback")
         if _VOCAB["device"] in ids:
+            self.failed_input = weakref.ref(input_ids)
             raise torch.cuda.OutOfMemoryError("private device state")
+        if _VOCAB["fault"] in ids:
+            raise RuntimeError("CUDA error: device-side assert triggered")
         first = "target" if _VOCAB["target"] in ids else "plain"
         tokens = [first, "café", "猫", "🌍", "[EOS]"]
         if _VOCAB["flood"] in ids:
@@ -209,6 +218,7 @@ class _Stack:
 
     def __init__(self) -> None:
         self.active = None
+        self._controllers: dict[str, Any] = {}
         self.requests: list[str] = []
         self.detached = False
         self.summaries = 0
@@ -348,6 +358,7 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(_json(server, _body())[0], 200)
 
     def test_concurrent_alternating_clients_and_gate_runtime(self) -> None:
+        self.tokenizer.add_tokens(["<think>", "</think>"], special_tokens=True)
         stack = self._stack()
         server = self._start(gates=(Path("tests"), Path("src")))
         self.load_stack.assert_called_once_with(
@@ -399,6 +410,41 @@ class ServeTests(unittest.TestCase):
         self.loader.assert_called_once()
         self.assertEqual(self.model.threads, {server._worker.ident})
         server.stop()
+        self.assertTrue(stack.detached)
+
+    def test_saved_phase_markers_win_even_with_added_think_tags(self) -> None:
+        self.tokenizer.add_tokens(["<think>", "</think>"], special_tokens=True)
+        stack = self._stack()
+        stack._controllers = {
+            "other": SimpleNamespace(metadata={}),
+            "channel": SimpleNamespace(
+                metadata={"phase_open_ids": [1, 2], "phase_close_ids": [3, 4]}
+            ),
+        }
+        server = self._start(gates=(Path("tests"),))
+        self.assertEqual(stack.phase, {})
+        self.assertEqual(_json(server, _body())[0], 200)
+        self.assertEqual(stack.phase, {})
+
+    def test_no_phase_override_for_ordinary_split_or_aliased_tokens(self) -> None:
+        stack = self._stack()
+        config = ServeConfig("base", gates=(Path("tests"),))
+        with closing(serve._Inference(config)) as engine:
+            # The tags exist in the ordinary vocabulary but are not added tokens.
+            self.assertEqual(engine.phase, {})
+        self.tokenizer.add_tokens(["<think>", "</think>"], special_tokens=True)
+        opening, closing_id = _VOCAB["<think>"], _VOCAB["</think>"]
+        for ids in (
+            ([opening, 1], [closing_id]),
+            ([opening], [opening]),
+            ([opening], [2]),
+        ):
+            with (
+                self.subTest(ids=ids),
+                patch.object(self.tokenizer, "encode", side_effect=ids),
+                closing(serve._Inference(config)) as engine,
+            ):
+                self.assertEqual(engine.phase, {})
         self.assertTrue(stack.detached)
 
     def _wait_depth(self, server: HeathenServer, depth: int) -> None:
@@ -487,15 +533,33 @@ class ServeTests(unittest.TestCase):
         self.assertIsNone(stack.active)
         self.assertEqual(_json(server, _body())[0], 200)
         self.assertEqual(stack.summaries, 0)
-        self.assertEqual(_json(server, _body("device"))[0], 503)
+        self.assertEqual(_json(server, _body("fault"))[0], 503)
         self.assertEqual(
             _json(server, path="/health"),
             (503, {"status": "faulted", "queue_depth": 0}),
         )
         self.assertEqual(_json(server, _body())[0], 503)
 
+    def test_oom_releases_failed_inputs_and_only_fails_one_request(self) -> None:
+        stack = self._stack()
+        server = self._start(gates=(Path("tests"),))
+        freed = []
+        with patch.object(
+            torch.cuda,
+            "empty_cache",
+            side_effect=lambda: freed.append(self.model.failed_input() is None),
+        ):
+            status, error = _json(server, _body("device", stream=True))
+            self.assertEqual(status, 503)
+            self.assertNotIn("private", str(error))
+            self.assertIsNone(stack.active)
+            self.assertEqual(freed, [True])
+            self.assertEqual(_json(server, path="/health")[1]["status"], "ready")
+            self.assertEqual(_json(server, _body())[0], 200)
+            self.assertTrue(server._worker.is_alive())
+
     def test_stalled_stream_writer_cannot_hold_worker_or_block_teardown(self) -> None:
-        server = self._start()
+        server = self._start(request_timeout=1.5)
         resume = threading.Event()
         send = serve._Handler._event
 
@@ -517,6 +581,25 @@ class ServeTests(unittest.TestCase):
             self.assertIn(b'"error"', wire)
             self.assertNotIn(b"[DONE]", wire)
 
+    def test_slow_reader_can_resume_after_more_than_one_second(self) -> None:
+        server = self._start()
+        resume = threading.Event()
+        send = serve._Handler._event
+
+        def delayed(handler: Any, event: Any) -> None:
+            resume.wait(3)
+            send(handler, event)
+
+        with (
+            patch.object(serve._Handler, "_event", delayed),
+            _open(server, body=_body("flood", max_tokens=100, stream=True)) as response,
+        ):
+            try:
+                self.assertFalse(self.model.aborted.wait(1.2))
+            finally:
+                resume.set()
+            self.assertEqual(_text(_events(response)).split(), ["plain"] * 100)
+
     def test_implicit_completion_limit_fits_remaining_context(self) -> None:
         self.tokenizer.model_max_length = 5
         server = self._start()
@@ -526,6 +609,61 @@ class ServeTests(unittest.TestCase):
         self.assertEqual((status, result["usage"]["completion_tokens"]), (200, 2))
         self.assertEqual(self.model.options["max_new_tokens"], 2)
 
+    def test_text_parts_no_op_fields_limit_and_request_local_seed(self) -> None:
+        server = self._start(max_tokens=4)
+        previous_seed = torch.initial_seed()
+        parts = [{"type": "text", "text": t} for t in ("tar", "get")]
+        body = _body(
+            messages=[{"role": "user", "content": parts}],
+            user="session",
+            presence_penalty=0,
+            frequency_penalty=0.0,
+            logit_bias=None,
+            temperature=0.8,
+            seed=0,
+            stop=None,
+            max_tokens=9999,
+        )
+        status, result = _json(server, body)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(
+            result["choices"][0]["message"]["content"], "target café 猫 🌍"
+        )
+        self.assertEqual(self.model.options["max_new_tokens"], 4)
+        self.assertEqual(self.model.seed, 0)
+        self.assertEqual(torch.initial_seed(), previous_seed)
+        status, result = _json(
+            server, _body(max_tokens=None, seed=None, presence_penalty=None)
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.model.options["max_new_tokens"], 4)
+        self.assertEqual(self.model.seed, previous_seed)
+
+    def test_stop_trims_cross_chunk_matches_and_stops_decode(self) -> None:
+        server = self._start()
+        for stop, expected, count, reason in (
+            ("ain ca", "pl", 2, "stop"),
+            (["猫", "fé 猫"], "plain ca", 3, "stop"),
+            ("café", "plain ", 2, "stop"),
+            ("plain", "", 1, "stop"),
+            ("🌍!", "plain café 猫 🌍", 4, "length"),
+            ("🌍", "plain café 猫 ", 4, "stop"),
+            ("assistant", "plain café 猫 🌍", 4, "length"),
+        ):
+            with self.subTest(stop=stop):
+                body = _body(stop=stop, max_tokens=4)
+                status, result = _json(server, body)
+                self.assertEqual(status, 200, result)
+                choice = result["choices"][0]
+                self.assertEqual(choice["message"]["content"], expected)
+                self.assertEqual(choice["finish_reason"], reason)
+                self.assertEqual(result["usage"]["completion_tokens"], count)
+                with _open(server, body={**body, "stream": True}) as response:
+                    self.assertEqual(response.status, 200)
+                    chunks = _events(response)
+                self.assertEqual(_text(chunks), expected)
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], reason)
+
     def test_deadline_releases_worker(self) -> None:
         server = self._start(request_timeout=0.2)
         self.assertEqual(_json(server, _body("slow"))[0], 503)
@@ -534,7 +672,7 @@ class ServeTests(unittest.TestCase):
 
     def test_calibration_template_system_fallback_and_context_limit(self) -> None:
         self.tokenizer.chat_template = (
-            "{{ strftime_now('%Y') }} {% for m in messages if m.role != 'system' %}{{ m.role }} {{ m.content }} {% endfor %}"
+            "{{ strftime_now('%Y-%m-%d') }} {% for m in messages if m.role != 'system' %}{{ m.role }} {{ m.content }} {% endfor %}"
             "{% if add_generation_prompt %}assistant{% endif %}"
         )
         server = self._start(response_prefix=" prefix", max_prompt_tokens=8)
@@ -544,20 +682,31 @@ class ServeTests(unittest.TestCase):
                 {"role": "user", "content": "target"},
             ]
         )
-        self.assertEqual(_json(server, body)[0], 200)
-        self.assertEqual(
-            self.model.calls[-1],
-            [
-                _VOCAB[t]
-                for t in ("2026", "user", "plain", "target", "assistant", "prefix")
-            ],
-        )
+        with patch.object(serve, "datetime") as clock:
+            for day in (19, 20):
+                clock.now.return_value = datetime(2031, 3, day, tzinfo=UTC)
+                self.assertEqual(_json(server, body)[0], 200)
+                self.assertEqual(
+                    self.model.calls[-1],
+                    [
+                        _VOCAB[t]
+                        for t in (
+                            f"2031-03-{day}",
+                            "user",
+                            "plain",
+                            "target",
+                            "assistant",
+                            "prefix",
+                        )
+                    ],
+                )
+                clock.now.assert_called_with(UTC)
         for payload in (
             _body("plain " * 9, stream=True),
             _body(max_tokens=510, stream=True),
         ):
             self.assertEqual(_json(server, payload)[0], 413)
-        self.assertEqual(len(self.model.calls), 2)
+        self.assertEqual(len(self.model.calls), 3)
 
     def test_strict_chat_schema_before_stream_headers(self) -> None:
         server = self._start()
@@ -570,8 +719,14 @@ class ServeTests(unittest.TestCase):
             {"temperature": -1},
             {"top_p": 0},
             {"max_tokens": 0},
-            {"max_tokens": None},
-            {"max_tokens": 2049},
+            {"stop": [""]},
+            {"stop": [1]},
+            {"stop": 1},
+            {"seed": True},
+            {"seed": 2**64},
+            {"logit_bias": {"1": 10}},
+            {"presence_penalty": 1},
+            {"frequency_penalty": -1},
             {"max_tokens": True},
             {"max_completion_tokens": 3},
             {"tools": []},
@@ -579,6 +734,7 @@ class ServeTests(unittest.TestCase):
             {"messages": []},
             {"messages": [{"role": "tool", "content": "x"}]},
             {"messages": [{"role": "user", "content": []}]},
+            {"messages": [{"role": "user", "content": [{"type": "image"}]}]},
         ):
             with self.subTest(fields=fields):
                 status, error = _json(server, {**_body(stream=True), **fields})
@@ -648,6 +804,111 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(post(b"{}", ["Content-Length: 2", f"Host: {host}"]), 403)
         self.assertEqual(post(b"{}", [f"Origin: http://{host}"] * 2), 403)
 
+    def test_half_closed_client_receives_complete_response(self) -> None:
+        server = self._start()
+        for stream in (False, True):
+            with (
+                self.subTest(stream=stream),
+                socket.create_connection(
+                    ("127.0.0.1", server.port), timeout=3
+                ) as client,
+            ):
+                body = json.dumps(_body(stream=stream)).encode()
+                client.sendall(
+                    (
+                        f"POST {_CHAT} HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n"
+                        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+                    ).encode()
+                    + body
+                )
+                client.shutdown(socket.SHUT_WR)
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    if stream:
+                        text = _text(_events(response))
+                    else:
+                        text = json.loads(response.read())["choices"][0]["message"][
+                            "content"
+                        ]
+                    self.assertEqual(text, "plain café 猫 🌍")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX descriptor duplication")
+    def test_high_socket_descriptor_does_not_break_delivery(self) -> None:
+        import fcntl
+        import resource
+
+        if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
+            self.skipTest("descriptor limit too low")
+        job = serve._Job("id", [], 1, time.monotonic() + 2)
+        job.emit("answer")
+        job.finish()
+        sock, peer = socket.socketpair()
+        with sock, peer:
+            fd = fcntl.fcntl(sock, fcntl.F_DUPFD, 1024)
+            with socket.socket(fileno=fd) as connection:
+                handler = object.__new__(serve._Handler)
+                handler.connection = connection
+                self.assertEqual(list(handler._deltas(job)), ["answer"])
+
+    def test_remote_proxy_authorities_and_wildcard_localhost(self) -> None:
+        with patch.dict(os.environ, {"HEATHEN_TEST_KEY": "test-key"}):
+            server = self._start(
+                host="0.0.0.0",
+                allow_remote=True,
+                api_key_env="HEATHEN_TEST_KEY",
+                allowed_hosts=("LLM.example", "myhost.lan:8443", "[2001:db8::4]:443"),
+            )
+        for host, origin, expected in (
+            (f"localhost:{server.port}", None, 200),
+            ("llm.example", "https://llm.example", 200),
+            (f"llm.example:{server.port}", None, 200),
+            ("myhost.lan:8443", "https://myhost.lan:8443", 200),
+            ("myhost.lan:8443", "https://myhost.lan", 403),
+            ("myhost.lan:8443", "https://llm.example:8443", 403),
+            ("myhost.lan:8000", None, 403),
+            ("[2001:db8::4]:443", None, 200),
+            (f"[::ffff:127.0.0.1]:{server.port}", None, 200),
+            (f"evil.example:{server.port}", None, 403),
+        ):
+            with self.subTest(host=host, origin=origin):
+                headers = {"Host": host, "Authorization": "Bearer test-key"}
+                if origin:
+                    headers["Origin"] = origin
+                self.assertEqual(
+                    _json(server, path="/health", headers=headers)[0], expected
+                )
+        for host in ("*", "host:0", "host:70000", "https://host", "bad@host", "a/path"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                ServeConfig("base", allow_remote=True, allowed_hosts=(host,))
+
+    def test_dual_stack_and_scoped_socket_hosts(self) -> None:
+        with patch.dict(os.environ, {"HEATHEN_TEST_KEY": "test-key"}):
+            server = self._start(allow_remote=True, api_key_env="HEATHEN_TEST_KEY")
+        server.host = "::"
+        for local, host, expected in (
+            ("::ffff:192.0.2.1", "192.0.2.1", 200),
+            ("::ffff:192.0.2.1", "localhost", 200),
+            ("fe80::1%eth0", "[fe80::1]", 200),
+            ("fe80::1%eth0", "[fe80::1%eth0]", 200),
+            ("fe80::1%eth0", "[fe80::2]", 403),
+        ):
+            with (
+                self.subTest(local=local, host=host),
+                patch.object(
+                    socket.socket,
+                    "getsockname",
+                    return_value=(local, server.port, 0, 0),
+                ),
+            ):
+                headers = {
+                    "Authorization": "Bearer test-key",
+                    "Host": f"{host}:{server.port}",
+                }
+                self.assertEqual(
+                    _json(server, path="/health", headers=headers)[0], expected
+                )
+
     def test_remote_requires_constant_time_bearer_on_all_routes(self) -> None:
         with self.assertRaises(ValueError):
             ServeConfig("demo", host="0.0.0.0")
@@ -662,7 +923,11 @@ class ServeTests(unittest.TestCase):
         auth = {"Authorization": "Bearer test-key"}
         for path, body in (("/health", None), ("/v1/models", None), (_CHAT, _body())):
             with self.subTest(path=path):
-                self.assertEqual(_json(server, body, path=path)[0], 401)
+                with _open(server, path, body) as response:
+                    self.assertEqual(response.status, 401)
+                    self.assertNotIn("X-Heathen-Gate-Fingerprint", response.headers)
+                    self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+                    self.assertEqual(json.loads(response.read())["error"]["code"], 401)
                 self.assertEqual(
                     _json(
                         server,
@@ -735,6 +1000,32 @@ class ServeTests(unittest.TestCase):
                 ServeConfig("base", gates=(Path("definitely-missing-gate-dir"),))
             )
 
+    def test_cli_passes_proxy_hosts_limits_and_exact_response_prefix(self) -> None:
+        from heathen.main import _dispatch_fast_subcommand
+
+        with patch.object(serve, "launch_server") as launch, patch("sys.stdout"):
+            self.assertTrue(
+                _dispatch_fast_subcommand(
+                    [
+                        "serve",
+                        "base",
+                        "--allow-remote",
+                        "--allowed-host",
+                        "one.lan",
+                        "--allowed-host",
+                        "two.lan:443",
+                        "--max-tokens",
+                        "37",
+                        "--response-prefix",
+                        " </think>\n",
+                    ]
+                )
+            )
+        config = launch.call_args.args[0]
+        self.assertEqual(config.allowed_hosts, ("one.lan", "two.lan:443"))
+        self.assertEqual(config.max_tokens, 37)
+        self.assertEqual(config.response_prefix, " </think>\n")
+
     def test_cli_help_before_ml_imports(self) -> None:
         console = Path(sys.executable).with_name("heathen")
         target = [str(console)] if console.is_file() else ["-m", "heathen.main"]
@@ -751,6 +1042,9 @@ class ServeTests(unittest.TestCase):
             "--port",
             "--gate",
             "--allow-remote",
+            "--allowed-host",
+            "--max-tokens",
+            "--response-prefix",
             "--api-key-env",
             "--model-id",
             "--quantization",
@@ -763,6 +1057,27 @@ class ServeTests(unittest.TestCase):
 
 
 class RealModelTests(unittest.TestCase):
+    def test_auto_quantization_inspects_resolved_local_path_and_unchanged_hub_id(
+        self,
+    ) -> None:
+        with (
+            patch("transformers.utils.find_adapter_config_file", return_value=None),
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "heathen.studio_ui.inspect_model",
+                return_value={"recommended_quantization": "none"},
+            ) as inspect,
+            patch("transformers.AutoTokenizer.from_pretrained"),
+            patch(
+                "transformers.AutoModelForCausalLM.from_pretrained",
+                return_value=object(),
+            ),
+        ):
+            serve._load_model(ServeConfig("./tests"))
+            inspect.assert_called_once_with(str(Path("tests").resolve()))
+            serve._load_model(ServeConfig("org/remote-model"))
+            inspect.assert_called_with("org/remote-model")
+
     def test_offline_tiny_llama_saved_gate_changes_the_served_token(self) -> None:
         # Set the two output rows to distinguish the gated and base hidden states.
         # This verifies the actual saved correction reaches generate, even when
@@ -833,6 +1148,42 @@ class RealModelTests(unittest.TestCase):
                     ],
                     "plain",
                 )
+                status, result = _json(server, _body(stop="ain"))
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result["choices"][0]["message"]["content"], "pl")
+                self.assertEqual(result["usage"]["completion_tokens"], 1)
+                sample = _body(temperature=1.0, seed=23)
+                status, result = _json(server, sample)
+                self.assertEqual(status, 200, result)
+                self.assertEqual(_json(server, sample)[1]["choices"], result["choices"])
+
+            # The first generated token is "plain". Its sensor should fire on
+            # decode only if the saved assistant opener survives serve's fallback.
+            tokenizer.add_tokens(["<think>", "</think>"], special_tokens=True)
+            tokenizer.save_pretrained(base)
+            phase_gate = ConditionalGateController(
+                {0: model.get_input_embeddings()(ids)[0, 1].detach()},
+                token_mode="streaming",
+                gate_mode="sensor",
+                sensor_layer=0,
+                phase_mode="inside_think",
+                ema_alpha=1.0,
+                trigger_hits=1,
+                metadata={
+                    "phase_open_ids": [_VOCAB["assistant"]],
+                    "phase_close_ids": [_VOCAB["prefix"]],
+                },
+                deltas={name: spec},
+            ).save(Path(tmp) / "channel")
+            with launch(phase_gate) as server:
+                status, result = _json(
+                    server, _body(max_tokens=2, heathen={"include_gate_summary": True})
+                )
+                self.assertEqual(status, 200, result)
+                self.assertEqual(
+                    result["heathen"]["gate_summary"]["fired_gates"], ["channel"]
+                )
+
             for path in (gate, adapter):
                 with self.subTest(path=path.name), launch(path) as server:
                     self.assertRegex(server.fingerprint, "^[0-9a-f]{16}$")

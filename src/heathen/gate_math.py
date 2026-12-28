@@ -522,6 +522,8 @@ def advance_streaming(
 ) -> StreamingState:
     """Advance exactly one consumed token per row. Ineligible rows reset."""
     score = score.float()
+    eligible = eligible & torch.isfinite(score)
+    score = torch.where(eligible, score, 0.0)
     if state is None:
         zeros = torch.zeros_like(score)
         counts = torch.zeros_like(score, dtype=torch.long)

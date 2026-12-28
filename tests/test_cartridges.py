@@ -1244,8 +1244,12 @@ class GatedDeltaInteropTests(unittest.TestCase):
         layer = _make_layer("proj", 4, 4)
         with self.assertRaisesRegex(ValueError, "layer_index"):
             gated_delta_from_cartridge_layer(layer)
-        with self.assertRaisesRegex(ValueError, "layer_index"):
-            gated_delta_from_cartridge_layer(layer, layer_index=-1)
+        for invalid in (-1, True, 0.5, 3.0):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "layer_index"),
+            ):
+                gated_delta_from_cartridge_layer(layer, layer_index=cast(Any, invalid))
         self.assertEqual(
             gated_delta_from_cartridge_layer(layer, layer_index=3).layer_index, 3
         )

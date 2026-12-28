@@ -165,7 +165,7 @@ def gated_delta_from_cartridge_layer(
                 f"Cannot infer a layer index from {layer.module_name!r}; pass layer_index"
             )
         layer_index = int(match.group(1))
-    elif isinstance(layer_index, bool) or layer_index < 0:
+    elif type(layer_index) is not int or layer_index < 0:
         raise ValueError(
             f"layer_index must be a non-negative integer, got {layer_index!r}"
         )

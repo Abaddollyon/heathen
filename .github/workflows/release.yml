@@ -161,6 +161,83 @@ jobs:
             sha256sum -c SHA256SUMS.txt
           )
 
+      - name: Verify release tag matches package and wheel version
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="$INPUT_TAG"
+          fi
+
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "Release tag is empty; skipping version parity check."
+            exit 0
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid release tag '$RELEASE_TAG': expected format starting with 'v' followed by a version number."
+            exit 1
+          fi
+
+          shopt -s nullglob
+          wheels=(dist/heathen_llm-*.whl)
+          sdists=(dist/heathen_llm-*.tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "Expected 1 wheel and 1 sdist in dist/, found ${#wheels[@]} wheels and ${#sdists[@]} sdists."
+            exit 1
+          fi
+
+          expected_version="${RELEASE_TAG#v}"
+          python3 -B - "${wheels[0]}" "${sdists[0]}" "$expected_version" <<'PY'
+          import sys
+          import tarfile
+          import tomllib
+          import zipfile
+
+          wheel_path, sdist_path, expected = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(wheel_path) as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1, f"Expected 1 METADATA file, found {meta_names}"
+              wheel_version = None
+              for line in zf.read(meta_names[0]).decode("utf-8").splitlines():
+                  if line.startswith("Version: "):
+                      wheel_version = line.split("Version: ", 1)[1].strip()
+                      break
+          assert wheel_version == expected, (
+              f"Release tag 'v{expected}' does not match wheel METADATA Version '{wheel_version}'"
+          )
+
+          with tarfile.open(sdist_path, "r:gz") as tf:
+              pyproject_members = [
+                  m
+                  for m in tf.getmembers()
+                  if m.isfile()
+                  and m.name.count("/") == 1
+                  and m.name.endswith("/pyproject.toml")
+              ]
+              assert len(pyproject_members) == 1, (
+                  f"Expected 1 top-level pyproject.toml in sdist, found {[m.name for m in pyproject_members]}"
+              )
+              extracted = tf.extractfile(pyproject_members[0])
+              assert extracted is not None, "Failed to read pyproject.toml from sdist"
+              pyproject = tomllib.loads(extracted.read().decode("utf-8"))
+              pyproject_version = pyproject.get("project", {}).get("version")
+          assert pyproject_version == expected, (
+              f"Release tag 'v{expected}' does not match sdist pyproject.toml version '{pyproject_version}'"
+          )
+          print(
+              f"Verified wheel METADATA ({wheel_version}) and pyproject.toml "
+              f"({pyproject_version}) match release tag v{expected}"
+          )
+          PY
+
       - name: Create draft GitHub Release
         shell: bash
         env:
@@ -210,8 +287,8 @@ jobs:
 
   publish-pypi:
     name: Publish distributions to PyPI
-    needs: build-and-verify
-    if: vars.PYPI_PUBLISH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-and-verify, draft-release]
+    if: github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: pypi

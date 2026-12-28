@@ -1225,6 +1225,29 @@ setImmediate(async () => {
             )
             self.assertEqual(item["harvest_mode"], expected)
 
+    def test_bodyless_cancel_without_length_still_rejects_encodings(self) -> None:
+        for header, status in (
+            ("", 200),
+            ("Transfer-Encoding: chunked\r\n", 400),
+            ("Content-Encoding: gzip\r\n", 400),
+        ):
+            with (
+                self.subTest(header=header),
+                socket.create_connection(
+                    ("127.0.0.1", self.server.port), timeout=2
+                ) as client,
+            ):
+                client.sendall(
+                    (
+                        f"POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1:{self.server.port}\r\n"
+                        f"X-Heathen-Token: {self.server.csrf_token}\r\n{header}\r\n"
+                    ).encode()
+                )
+                with client.makefile("rb") as response:
+                    self.assertIn(
+                        f" {status} ".encode(), response.read().splitlines()[0]
+                    )
+
     def test_duplicate_lengths_rejected_with_valid_csrf(self) -> None:
         with socket.create_connection(
             ("127.0.0.1", self.server.port), timeout=2
@@ -1236,7 +1259,8 @@ setImmediate(async () => {
                     "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
                 ).encode()
             )
-            self.assertIn(b" 400 ", client.recv(256))
+            with client.makefile("rb") as response:
+                self.assertIn(b" 400 ", response.read().splitlines()[0])
 
     def test_csrf_and_origin_enforcement(self) -> None:
         # Missing CSRF token -> 403

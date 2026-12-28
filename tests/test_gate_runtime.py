@@ -18,7 +18,7 @@ import torch
 from torch import Tensor, nn
 from transformers import Qwen3Config, Qwen3ForCausalLM, StoppingCriteriaList
 
-from heathen.gate_math import compose_gated_deltas
+from heathen.gate_math import advance_streaming, compose_gated_deltas
 from heathen.gate_runtime import GateStack
 from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
 
@@ -311,6 +311,66 @@ class CompositionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected tensors"):
                 GateStack.load([early])
 
+    def test_hub_snapshot_links_digest_and_ambiguous_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blobs = _stream().save(root / "blobs")
+            snapshot = root / "snapshots" / "rev"
+            child = snapshot / "gate_controller"
+            child.mkdir(parents=True)
+            for blob in blobs.iterdir():
+                (child / blob.name).symlink_to(f"../../../blobs/{blob.name}")
+            self.assertEqual(GateStack.load([snapshot]).gate_names, ("rev",))
+            (blobs / "gate_tensors.safetensors").write_bytes(b"torn")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                GateStack.load([child])
+            (snapshot / "gate_config.json").symlink_to("../../blobs/gate_config.json")
+            (child / "gate_config.json").unlink()
+            for loader in (GateStack.load, ConditionalGateController.load):
+                with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                    loader(cast(Any, snapshot))
+
+    def test_detach_and_request_entry_are_mutually_exclusive(self) -> None:
+        model = _Decoder()
+        stack = GateStack({"solo": _gate()}).attach(model)
+        run = stack.request()
+        with run:
+            with self.assertRaisesRegex(RuntimeError, "during"):
+                stack.detach()
+        # Pause teardown after its active-count check. A new request must not
+        # enter against a partially unhooked model.
+        started = threading.Event()
+        attempted = threading.Event()
+        entered = threading.Event()
+        errors: list[str] = []
+        handle = stack._handles[0]
+        remove = handle.remove
+
+        def delayed_remove() -> None:
+            started.set()
+            attempted.wait(timeout=2)
+            entered.wait(timeout=0.1)
+            remove()
+
+        def request() -> None:
+            started.wait(timeout=2)
+            attempted.set()
+            try:
+                with stack.request():
+                    entered.set()
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        thread = threading.Thread(target=request)
+        thread.start()
+        with patch.object(handle, "remove", delayed_remove):
+            stack.detach()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(entered.is_set())
+        self.assertEqual(errors, ["Attach GateStack before entering a request"])
+        self.assertEqual(_hooks(model), 0)
+
 
 class CachedQwenTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -459,7 +519,9 @@ class CachedQwenTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.TestCase):
-    def test_split_open_nested_close_and_template_prefill(self) -> None:
+    def test_split_open_duplicate_opener_single_close_and_template_prefill(
+        self,
+    ) -> None:
         model = _Decoder(depth=2)
         stack = GateStack(
             {"late": _stream(phase_mode="inside_think", sensor_layer=0, writer=1)}
@@ -480,8 +542,8 @@ class StreamingTests(unittest.TestCase):
                     (3, [1, 2]),
                     (1, [2, 2]),
                     (4, [2, 2]),
-                    (5, [1, 2]),
-                    (4, [1, 2]),
+                    (5, [1, 1]),
+                    (4, [1, 1]),
                     (5, [1, 1]),
                     (1, [1, 1]),
                     (2, [1, 1]),
@@ -494,7 +556,7 @@ class StreamingTests(unittest.TestCase):
                         actual.flatten().tolist(), expected, f"decode step {i}"
                     )
             self.assertEqual(run.summary().first_fire_step, {"late": 2})
-            self.assertEqual(run.summary().active_steps, {"late": 8})
+            self.assertEqual(run.summary().active_steps, {"late": 6})
             self.assertIsNone(run._scratch)
             self.assertEqual(
                 json.loads(json.dumps(run.summary().to_dict()))["fired_gates"], ["late"]
@@ -514,7 +576,11 @@ class StreamingTests(unittest.TestCase):
                 Path(tmp) / "prompt"
             )
             stack = GateStack.load([prompt, late])
+            self.assertFalse(stack.has_phase_markers)
             with stack.attach(model), stack.request() as run:
+                self.assertTrue(stack.has_phase_markers)
+                with self.assertRaises(AttributeError):
+                    cast(Any, stack).has_phase_markers = False
                 self.assertEqual(_hooks(model), 5)
                 self.assertEqual(model(torch.tensor([[2]])).item(), 2)
                 self.assertEqual(
@@ -530,6 +596,49 @@ class StreamingTests(unittest.TestCase):
                     run.summary().first_fire_step, {"late": 2, "prompt": 0}
                 )
                 self.assertEqual(run.summary().active_steps, {"late": 1, "prompt": 4})
+            self.assertFalse(stack.has_phase_markers)
+
+    def test_thought_suffix_ignores_only_trailing_whitespace(self) -> None:
+        model = _Decoder()
+        gate = _stream(phase_mode="inside_think", trigger_hits=1)
+        stack = GateStack({"late": gate})
+        ids = torch.tensor(
+            [
+                [1, 2, 3, 198, 220],  # opener, newline, space
+                [1, 2, 3, 1, 198],  # quoted opener followed by content
+                [1, 2, 3, 4, 198],  # closed in the prompt
+                [1, 1, 2, 3, 271],  # opener, double newline
+            ]
+        )
+        with (
+            stack.attach(model),
+            stack.request(phase_open_ids=[2, 3], phase_close_ids=[4]),
+        ):
+            self.assertFalse(stack.has_phase_markers)
+            model(ids)
+            out = model(torch.ones(4, 1, dtype=torch.long), cache_position=[5])
+            self.assertEqual(out.flatten().tolist(), [2, 1, 1, 2])
+
+    def test_nonfinite_scores_reset_only_affected_rows_and_recover(self) -> None:
+        gate = _stream()
+        eligible = torch.ones(4, dtype=torch.bool)
+        valid = torch.ones(4)
+        state = None
+        for scores, expected in (
+            (valid, [0, 0, 0, 0]),
+            (valid, [1, 1, 1, 1]),
+            (
+                torch.tensor([float("nan"), float("inf"), -float("inf"), 1]),
+                [0, 0, 0, 1],
+            ),
+            (valid, [0, 0, 0, 1]),
+            (valid, [1, 1, 1, 1]),
+        ):
+            state = advance_streaming(
+                scores, eligible, state, gate.streaming_policy, gate.layer_configs[0]
+            )
+            self.assertTrue(torch.isfinite(state.ema).all())
+            self.assertEqual(state.held.tolist(), expected)
 
     def test_ema_release_after_four_consecutive_lows_and_new_turn(self) -> None:
         model = _Decoder()

@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -804,9 +808,10 @@ class VLLMGateBridgeTests(unittest.TestCase):
             ctrl.save(gate_dir)
 
             # Attach from parent directory (auto-resolves gate_controller/ child).
-            status = worker.attach_heathen_gate(
-                parent_dir, name="refusal", graph_safe=True
-            )
+            with self.assertWarns(RuntimeWarning):
+                status = worker.attach_heathen_gate(
+                    parent_dir, name="refusal", graph_safe=True
+                )
             self.assertTrue(status["attached"])
             self.assertEqual(status["name"], "refusal")
             self.assertEqual(status["target_count"], 6)
@@ -831,7 +836,8 @@ class VLLMGateBridgeTests(unittest.TestCase):
 
             # Replace=True cleanly swaps without leaking hooks.
             hooks_before = _count_hooks(vllm_mod)
-            worker.attach_heathen_gate(gate_dir, name="refusal", replace=True)
+            with self.assertWarns(RuntimeWarning):
+                worker.attach_heathen_gate(gate_dir, name="refusal", replace=True)
             self.assertEqual(_count_hooks(vllm_mod), hooks_before)
 
             # Detach removes every hook and restores bit-exact stock outputs.
@@ -898,6 +904,299 @@ class VLLMGateBridgeTests(unittest.TestCase):
             attach_gate_to_vllm_model(wrapped, base_ctrl)
         self.assertEqual(_count_hooks(wrapped), 0)
         self.assertFalse(hasattr(wrapped, "_heathen_gate_controller"))
+
+    def test_rejects_second_concurrent_bridge_and_keeps_first_bridge_intact(
+        self,
+    ) -> None:
+        hf_ref = FakeHFModel(num_layers=3, bias=True, seed=107).eval()
+        vllm_mod = FakeVLLMModel(hf_ref, return_bias=True, skip_bias_add=True).eval()
+        positions, x_flat, benign_idx, firing_idx = _make_mixed_inputs()
+        with torch.no_grad():
+            stock_out = vllm_mod(positions, x_flat).clone()
+
+        ctrl1 = _make_controller(gate_mode="sticky_max", with_row_scale=True, seed=109)
+        ctrl2 = _make_controller(gate_mode="sticky_max", with_row_scale=True, seed=113)
+
+        bridge1 = VLLMGateBridge(ctrl1).attach(vllm_mod)
+        try:
+            hooks_after_first = _count_hooks(vllm_mod)
+            with torch.no_grad():
+                first_out = vllm_mod(positions, x_flat).clone()
+
+            # Direct second bridge attach must raise ValueError and leave bridge1 intact.
+            bridge2 = VLLMGateBridge(ctrl2)
+            with self.assertRaisesRegex(
+                ValueError,
+                "Model already has an attached gate controller; detach or replace=True",
+            ):
+                bridge2.attach(vllm_mod)
+
+            self.assertFalse(bridge2.is_attached)
+            self.assertEqual(bridge2.hook_count, 0)
+            self.assertIs(getattr(vllm_mod, "_heathen_gate_controller", None), bridge1)
+            self.assertEqual(_count_hooks(vllm_mod), hooks_after_first)
+            with torch.no_grad():
+                after_reject_out = vllm_mod(positions, x_flat)
+            self.assertTrue(torch.equal(after_reject_out, first_out))
+            for row_i in benign_idx:
+                self.assertTrue(torch.equal(after_reject_out[row_i], stock_out[row_i]))
+            for row_i in firing_idx:
+                self.assertGreater(
+                    (after_reject_out[row_i] - stock_out[row_i]).abs().max().item(),
+                    1e-3,
+                )
+        finally:
+            bridge1.detach()
+        self.assertEqual(_count_hooks(vllm_mod), 0)
+
+        # Worker extension must also reject a second distinct bridge name on the same model.
+        class _FakeWorker(HeathenVLLMWorkerExtension):
+            def __init__(self, mod: nn.Module) -> None:
+                self.model = mod
+
+        worker = _FakeWorker(vllm_mod)
+        with self.assertWarns(RuntimeWarning):
+            worker.attach_heathen_gate(ctrl1, name="first")
+        try:
+            hooks_worker = _count_hooks(vllm_mod)
+            with torch.no_grad():
+                worker_first_out = vllm_mod(positions, x_flat).clone()
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "Model already has an attached gate controller; detach or replace=True",
+            ):
+                worker.attach_heathen_gate(ctrl2, name="second", replace=True)
+
+            self.assertEqual(_count_hooks(vllm_mod), hooks_worker)
+            agg = worker.heathen_gate_status()
+            self.assertEqual(agg["active_count"], 1)
+            self.assertEqual(list(agg["bridges"]), ["first"])
+            with torch.no_grad():
+                self.assertTrue(
+                    torch.equal(vllm_mod(positions, x_flat), worker_first_out)
+                )
+        finally:
+            worker.detach_heathen_gate()
+        self.assertEqual(_count_hooks(vllm_mod), 0)
+
+    def test_worker_extension_failed_replace_keeps_working_gate_attached_and_firing(
+        self,
+    ) -> None:
+        hf_ref = FakeHFModel(num_layers=3, bias=True, seed=127).eval()
+        vllm_mod = FakeVLLMModel(hf_ref, return_bias=True, skip_bias_add=True).eval()
+        positions, x_flat, benign_idx, firing_idx = _make_mixed_inputs()
+        with torch.no_grad():
+            stock_out = vllm_mod(positions, x_flat).clone()
+
+        class _FakeWorker(HeathenVLLMWorkerExtension):
+            def __init__(self, mod: nn.Module) -> None:
+                self.model = mod
+
+        worker = _FakeWorker(vllm_mod)
+        good_ctrl = _make_controller(
+            gate_mode="sticky_max", with_row_scale=True, seed=131
+        )
+        # Incompatible controller targeting wrong hidden_size (32 != 16).
+        bad_model_ctrl = _make_controller(
+            hidden_size=32, intermediate_size=48, gate_mode="sticky_max", seed=137
+        )
+        replacement_ctrl = _make_controller(
+            gate_mode="per_layer", with_row_scale=False, seed=139
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            good_dir = Path(tmp) / "good_gate"
+            good_ctrl.save(good_dir)
+
+            with self.assertWarns(RuntimeWarning):
+                worker.attach_heathen_gate(good_dir, name="active", graph_safe=True)
+            orig_bridge = getattr(vllm_mod, "_heathen_gate_controller", None)
+            assert isinstance(orig_bridge, VLLMGateBridge)
+            hooks_before = _count_hooks(vllm_mod)
+            with torch.no_grad():
+                expected_gated_out = vllm_mod(positions, x_flat).clone()
+
+            # 1) Failed replace=True with nonexistent bad path preserves active bridge.
+            with self.assertRaises(FileNotFoundError):
+                worker.attach_heathen_gate(
+                    Path(tmp) / "does_not_exist", name="active", replace=True
+                )
+            self.assertIs(
+                getattr(vllm_mod, "_heathen_gate_controller", None), orig_bridge
+            )
+            self.assertEqual(_count_hooks(vllm_mod), hooks_before)
+            self.assertEqual(worker.heathen_gate_status()["active_count"], 1)
+            with torch.no_grad():
+                self.assertTrue(
+                    torch.equal(vllm_mod(positions, x_flat), expected_gated_out)
+                )
+
+            # 2) Failed replace=True with model-incompatible controller preserves active bridge.
+            with self.assertRaisesRegex(ValueError, "hidden_size|width|mismatch"):
+                worker.attach_heathen_gate(bad_model_ctrl, name="active", replace=True)
+            self.assertIs(
+                getattr(vllm_mod, "_heathen_gate_controller", None), orig_bridge
+            )
+            self.assertEqual(_count_hooks(vllm_mod), hooks_before)
+            self.assertEqual(worker.heathen_gate_status()["active_count"], 1)
+            with torch.no_grad():
+                self.assertTrue(
+                    torch.equal(vllm_mod(positions, x_flat), expected_gated_out)
+                )
+
+            # 3) Failed replace=True when new_bridge.attach(model) raises mid-swap restores
+            #    the previous bridge cleanly so the worker never serves ungated output.
+            orig_attach = VLLMGateBridge.attach
+
+            def _fail_only_replacement(
+                bridge_self: VLLMGateBridge, model: nn.Module
+            ) -> VLLMGateBridge:
+                if bridge_self is not orig_bridge:
+                    raise RuntimeError("simulated attach failure during swap")
+                return orig_attach(bridge_self, model)
+
+            with (
+                patch.object(VLLMGateBridge, "attach", _fail_only_replacement),
+                self.assertRaisesRegex(RuntimeError, "simulated attach failure"),
+            ):
+                worker.attach_heathen_gate(
+                    replacement_ctrl, name="active", replace=True
+                )
+
+            self.assertTrue(orig_bridge.is_attached)
+            self.assertIs(
+                getattr(vllm_mod, "_heathen_gate_controller", None), orig_bridge
+            )
+            self.assertEqual(_count_hooks(vllm_mod), hooks_before)
+            self.assertEqual(worker.heathen_gate_status()["active_count"], 1)
+            with torch.no_grad():
+                restored_gated_out = vllm_mod(positions, x_flat)
+            self.assertTrue(torch.equal(restored_gated_out, expected_gated_out))
+            for row_i in benign_idx:
+                self.assertTrue(
+                    torch.equal(restored_gated_out[row_i], stock_out[row_i])
+                )
+            for row_i in firing_idx:
+                self.assertGreater(
+                    (restored_gated_out[row_i] - stock_out[row_i]).abs().max().item(),
+                    1e-3,
+                )
+
+            worker.detach_heathen_gate()
+            self.assertEqual(_count_hooks(vllm_mod), 0)
+
+    def test_ambiguous_gate_dir_rejected_and_hf_cache_symlinks_load_cleanly(
+        self,
+    ) -> None:
+        hf_ref = FakeHFModel(num_layers=3, bias=True, seed=149).eval()
+        vllm_mod = FakeVLLMModel(hf_ref, return_bias=True, skip_bias_add=True).eval()
+        positions, x_flat, benign_idx, firing_idx = _make_mixed_inputs()
+        with torch.no_grad():
+            stock_out = vllm_mod(positions, x_flat).clone()
+
+        ctrl = _make_controller(gate_mode="sticky_max", with_row_scale=True, seed=151)
+        with attach_gate_to_vllm_model(vllm_mod, ctrl):
+            with torch.no_grad():
+                expected_gated_out = vllm_mod(positions, x_flat).clone()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Ambiguous directory containing BOTH gate_config.json and gate_controller/gate_config.json.
+            ambiguous = root / "ambiguous_bundle"
+            ctrl.save(ambiguous)
+            ctrl.save(ambiguous / "gate_controller")
+            with self.assertRaisesRegex(ValueError, "Ambiguous gate directory"):
+                VLLMGateBridge.from_path(ambiguous)
+
+            # Hugging Face Hub cache layout: snapshots/<rev>/... symlinked to blobs/<sha256>.
+            src_gate = root / "saved_gate"
+            ctrl.save(src_gate)
+            blobs = root / "blobs"
+            blobs.mkdir()
+            cfg_blob = blobs / ("a" * 64)
+            tensors_blob = blobs / ("b" * 64)
+            shutil.copyfile(src_gate / "gate_config.json", cfg_blob)
+            shutil.copyfile(src_gate / "gate_tensors.safetensors", tensors_blob)
+
+            direct_snapshot = root / "snapshots" / "rev_direct"
+            direct_snapshot.mkdir(parents=True)
+            (direct_snapshot / "gate_config.json").symlink_to(cfg_blob)
+            (direct_snapshot / "gate_tensors.safetensors").symlink_to(tensors_blob)
+
+            sidecar_snapshot = root / "snapshots" / "rev_sidecar"
+            sidecar_dir = sidecar_snapshot / "gate_controller"
+            sidecar_dir.mkdir(parents=True)
+            (sidecar_dir / "gate_config.json").symlink_to(cfg_blob)
+            (sidecar_dir / "gate_tensors.safetensors").symlink_to(tensors_blob)
+
+            for label, snap_path in (
+                ("direct_hf_snapshot", direct_snapshot),
+                ("sidecar_hf_snapshot", sidecar_snapshot),
+            ):
+                with self.subTest(layout=label):
+                    bridge = VLLMGateBridge.from_path(snap_path, graph_safe=True)
+                    with bridge.attach(vllm_mod):
+                        with torch.no_grad():
+                            out = vllm_mod(positions, x_flat)
+                        self.assertTrue(torch.equal(out, expected_gated_out))
+                        for row_i in benign_idx:
+                            self.assertTrue(torch.equal(out[row_i], stock_out[row_i]))
+                        for row_i in firing_idx:
+                            self.assertGreater(
+                                (out[row_i] - stock_out[row_i]).abs().max().item(),
+                                1e-3,
+                            )
+                    self.assertEqual(_count_hooks(vllm_mod), 0)
+
+    def test_worker_extension_runtime_warnings_cover_enforce_eager_and_prefix_cache(
+        self,
+    ) -> None:
+        hf_ref = FakeHFModel(num_layers=3, bias=False, seed=157).eval()
+        vllm_mod = FakeVLLMModel(hf_ref, return_bias=False).eval()
+        ctrl = _make_controller(gate_mode="per_layer", seed=163)
+
+        class _DefaultWorker(HeathenVLLMWorkerExtension):
+            def __init__(self, mod: nn.Module) -> None:
+                self.model = mod
+
+        class _EagerWorker(HeathenVLLMWorkerExtension):
+            def __init__(self, mod: nn.Module) -> None:
+                self.model = mod
+                self.vllm_config = SimpleNamespace(
+                    model_config=SimpleNamespace(enforce_eager=True)
+                )
+
+        default_worker = _DefaultWorker(vllm_mod)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            status = default_worker.attach_heathen_gate(ctrl, name="g")
+        default_worker.detach_heathen_gate()
+
+        self.assertTrue(
+            any(issubclass(w.category, RuntimeWarning) for w in caught),
+            "Expected RuntimeWarning on attach_heathen_gate",
+        )
+        msg = " ".join(str(w.message) for w in caught)
+        self.assertIn("enforce_eager=True", msg)
+        self.assertIn("llm.reset_prefix_cache()", msg)
+        notes = " ".join(status["runtime_notes"])
+        self.assertIn("enforce_eager=True", notes)
+        self.assertIn("llm.reset_prefix_cache()", notes)
+
+        eager_worker = _EagerWorker(vllm_mod)
+        with warnings.catch_warnings(record=True) as eager_caught:
+            warnings.simplefilter("always")
+            eager_status = eager_worker.attach_heathen_gate(ctrl, name="g")
+        eager_worker.detach_heathen_gate()
+
+        eager_msg = " ".join(str(w.message) for w in eager_caught)
+        self.assertNotIn("enforce_eager=True", eager_msg)
+        self.assertIn("llm.reset_prefix_cache()", eager_msg)
+        eager_notes = " ".join(eager_status["runtime_notes"])
+        self.assertNotIn("enforce_eager=True", eager_notes)
+        self.assertIn("llm.reset_prefix_cache()", eager_notes)
 
 
 if __name__ == "__main__":

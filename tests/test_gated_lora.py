@@ -24,6 +24,7 @@ from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM, PreTraine
 
 from heathen.composite import _DeferredLoraModelProxy
 from heathen.config import ExportStrategy, InitOnlySettings
+from heathen.contracts import CompletionRecord
 from heathen.export.gguf_lora import export_peft_to_gguf_lora, read_gguf_lora
 from heathen.model import Model
 from heathen.modifier import Modifier
@@ -693,6 +694,68 @@ class ConditionalGateControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "merged"):
                 gate.attach(model)
         self.assertEqual(_count_all_hooks(model), 0)
+
+    def test_load_snapshot_files_and_replace_links_without_touching_blobs(self) -> None:
+        controller = ConditionalGateController({1: self.c1})
+        controller.attach(self._make_fitted_peft()).detach()
+        blobs = controller.save(self.root / "blobs")
+        snapshot = self.root / "snapshots" / "rev"
+        snapshot.mkdir(parents=True)
+        originals = {p.name: p.read_bytes() for p in blobs.iterdir()}
+        for name in originals:
+            (snapshot / name).symlink_to(f"../../blobs/{name}")
+        restored = ConditionalGateController.load(snapshot)
+        regular = ConditionalGateController.load(blobs)
+        self.assertTrue(
+            torch.equal(restored.condition_vectors[1], regular.condition_vectors[1])
+        )
+        restored.threshold += 0.1
+        restored.save(snapshot)
+        for name, original in originals.items():
+            self.assertFalse((snapshot / name).is_symlink())
+            self.assertEqual((blobs / name).read_bytes(), original)
+        link = self.root / "linked"
+        link.symlink_to(snapshot, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            ConditionalGateController.load(link)
+        with self.assertRaisesRegex(FileExistsError, "symbolic link"):
+            controller.save(link)
+        config = snapshot / "gate_config.json"
+        config.unlink()
+        config.symlink_to(blobs, target_is_directory=True)
+        with self.assertRaises(FileNotFoundError):
+            ConditionalGateController.load(snapshot)
+
+    def test_streaming_peft_model_uses_tokenizer_thought_suffix(self) -> None:
+        _, wrapper = _make_tokenized_context()
+        wrapper.model = self._make_fitted_peft()
+        embedding = cast(Any, wrapper.model).get_input_embeddings().weight
+        gate = ConditionalGateController(
+            {0: embedding[21]},
+            token_mode="streaming",
+            gate_mode="sensor",
+            phase_mode="inside_think",
+            trigger_hits=1,
+        )
+
+        def encode(text: str, *, add_special_tokens: bool) -> list[int]:
+            self.assertFalse(add_special_tokens)
+            return [4] if text.isspace() else [{"<think>": 2, "</think>": 3}[text]]
+
+        records = [
+            CompletionRecord(0, [1, 2, 4], [21, 21], "max_new_tokens"),
+            CompletionRecord(1, [2, 1, 4], [21, 21], "max_new_tokens"),
+        ]
+        with (
+            patch.object(wrapper.tokenizer, "encode", encode, create=True),
+            gate.attach(wrapper),
+        ):
+            logits = wrapper.get_logits([Prompt("", "1 2 4"), Prompt("", "2 1 4")])
+            replay = wrapper.score_completions_cached(records, top_k=None)
+            self.assertEqual([row.first_fire_step for row in replay], [1, None])
+            torch.testing.assert_close(
+                logits.log_softmax(-1), torch.stack([row.logprobs[0] for row in replay])
+            )
 
     def test_reject_invalid_saved_deltas_and_condition_layers(self) -> None:
         model = self._make_fitted_peft()

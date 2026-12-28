@@ -59,6 +59,13 @@ def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
             help="Allow remote binding. Requires Bearer authentication.",
         )
         parser.add_argument(
+            "--allowed-host",
+            action="append",
+            default=[],
+            metavar="HOST[:PORT]",
+            help="Allow an additional Host header (repeatable). Omit the port to allow any port on this host.",
+        )
+        parser.add_argument(
             "--api-key-env",
             help="Read the Bearer key from this variable (default for remote: HEATHEN_API_KEY).",
         )
@@ -66,6 +73,16 @@ def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
             "--quantization", choices=("auto", "none", "bnb_4bit"), default="auto"
         )
         parser.add_argument("--model-id", help="Model ID advertised to clients.")
+        parser.add_argument(
+            "--max-tokens",
+            type=int,
+            default=2048,
+            help="Maximum completion tokens per request (default: 2048).",
+        )
+        parser.add_argument(
+            "--response-prefix",
+            help="Append this exact text to the prompt, as used in gate calibration.",
+        )
         parsed = parser.parse_args(args[1:])
 
         from .serve import ServeConfig, launch_server
@@ -78,9 +95,12 @@ def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
                     host=parsed.host,
                     port=parsed.port,
                     allow_remote=parsed.allow_remote,
+                    allowed_hosts=tuple(parsed.allowed_host),
                     api_key_env=parsed.api_key_env,
                     quantization=parsed.quantization,
                     model_id=parsed.model_id,
+                    max_tokens=parsed.max_tokens,
+                    response_prefix=parsed.response_prefix,
                 )
             )
         except (ValueError, OSError) as error:

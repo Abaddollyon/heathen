@@ -6,20 +6,24 @@ import math
 import unittest
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from transformers import (
+    BatchEncoding,
     LlamaConfig,
     LlamaForCausalLM,
     Qwen3Config,
     Qwen3ForCausalLM,
+    StoppingCriteriaList,
 )
 
 from heathen.config import ModifierConfig, SingleDatasetSpecification
 from heathen.config import Settings as HeathenSettings
 from heathen.contracts import CompletionRecord
+from heathen.gate_runtime import GateRun, GateStack
 from heathen.model import (
     CachedCompletionDistribution,
     Model,
@@ -654,6 +658,145 @@ class CachedSequenceKLRegressionTests(unittest.TestCase):
             heathen_settings=HeathenSettings.model_construct(),
             settings=settings or Settings(),
         )
+
+    def test_streaming_generation_logits_and_cached_replay(self) -> None:
+        model = _make_tiny_qwen3()
+        wrapper = Model.__new__(Model)
+        wrapper.model = model
+        wrapper.tokenizer = cast(Any, SimpleNamespace(pad_token_id=0, eos_token_id=8))
+        wrapper.settings = HeathenSettings.model_construct(
+            batch_size=2, offload_outputs_to_cpu=False
+        )
+        ids = torch.tensor([[0, 1, 7], [1, 8, 9]])
+        inputs = BatchEncoding({"input_ids": ids, "attention_mask": ids.ne(0).long()})
+        records = [
+            CompletionRecord(0, [1, 7], [8], "eos"),
+            CompletionRecord(1, [1, 8, 9], [9, 9, 9], "max_new_tokens"),
+        ]
+        stock = wrapper.score_completions_cached(records, top_k=None)
+        template = _make_prompt_latch_controller(model)
+        gate = ConditionalGateController(
+            template.condition_vectors,
+            threshold=0.999,
+            deadzone=0.994,
+            temperature=0.01,
+            token_mode="streaming",
+            gate_mode="sensor",
+            trigger_hits=1,
+            deltas=template.deltas,
+        )
+
+        def force_tokens(input_ids: Tensor, scores: Tensor) -> Tensor:
+            forced = torch.full_like(scores, -torch.inf)
+            forced[0, 8] = forced[1, 9] = 0
+            return forced
+
+        def stop_after_three(input_ids: Tensor, scores: Any) -> bool:
+            return input_ids.size(1) == ids.size(1) + 3
+
+        finished: list[list[bool]] = []
+        record = GateRun._record_finished
+
+        def capture(run: GateRun, done: Tensor) -> Tensor:
+            result = record(run, done)
+            finished.append(result.tolist())
+            return result
+
+        for controller in (gate, GateStack({"stream": gate})):
+            with self.subTest(controller=type(controller)), controller.attach(model):
+                with self.assertRaisesRegex(ValueError, "streaming.*cached"):
+                    wrapper.score_completions_teacher_forced(records)
+                with patch.object(wrapper, "_tokenize_prompts", return_value=inputs):
+                    logits = wrapper.get_logits([Prompt("", "a"), Prompt("", "b")])
+                caller_criteria = StoppingCriteriaList([stop_after_three])
+                finished.clear()
+                with patch.object(GateRun, "_record_finished", capture):
+                    generated: Any = wrapper._generate_inputs(
+                        inputs,
+                        max_new_tokens=4,
+                        eos_token_id=[8],
+                        logits_processor=[force_tokens],
+                        stopping_criteria=caller_criteria,
+                        output_logits=True,
+                        return_dict_in_generate=True,
+                    )
+                self.assertEqual(caller_criteria, [stop_after_three])
+                self.assertEqual(
+                    generated.sequences[:, 3:].tolist(), [[8, 0, 0], [9, 9, 9]]
+                )
+                self.assertEqual(finished, [[True, False], [True, False], [True, True]])
+                torch.testing.assert_close(logits, generated.logits[0])
+                finished.clear()
+                positions: list[list[int]] = []
+
+                def check_position(mod: nn.Module, args: Any, kwargs: Any) -> None:
+                    positions.append(kwargs["cache_position"].tolist())
+
+                with (
+                    model.register_forward_pre_hook(check_position, with_kwargs=True),
+                    patch.object(GateRun, "_record_finished", capture),
+                ):
+                    replay = wrapper.score_completions_cached(records, top_k=None)
+                self.assertEqual(positions, [[0, 1, 2], [3], [4]])
+                self.assertEqual(finished, [[True, False], [True, False], [True, True]])
+                self.assertEqual([r.first_fire_step for r in replay], [None, 1])
+                self.assertTrue(torch.equal(replay[0].logprobs, stock[0].logprobs))
+                self.assertFalse(
+                    torch.equal(replay[1].logprobs[1], stock[1].logprobs[1])
+                )
+                torch.testing.assert_close(
+                    replay[1].logprobs,
+                    torch.stack(generated.logits)[:, 1].log_softmax(-1),
+                    atol=1e-6,
+                    rtol=1e-6,
+                )
+                split = wrapper.score_completions_cached(records, batch_size=1, top_k=8)
+                self.assertEqual([r.first_fire_step for r in split], [None, 1])
+
+    def test_first_fire_excludes_left_padding_and_finished_rows(self) -> None:
+        model = _make_tiny_qwen3()
+        records = [
+            CompletionRecord(0, [1, 7], [10, 9, 12], "max_new_tokens"),
+            CompletionRecord(1, [1, 7, 9], [10, 11], "eos"),
+            CompletionRecord(2, [1], [10], "eos"),
+        ]
+        # ID 9 is both the pad and the trigger. Only real occurrences count.
+        facade = _RealCachedModelFacade(model, records, pad_token_id=9, batch_size=3)
+        template = _make_prompt_latch_controller(model)
+        gate = ConditionalGateController(
+            template.condition_vectors,
+            threshold=0.999,
+            deadzone=0.994,
+            temperature=0.01,
+            token_mode="per_token",
+            deltas=template.deltas,
+        )
+        disabled = _make_prompt_latch_controller(model, trigger_token_id=7)
+        stack = GateStack(
+            {"token": gate, "disabled": disabled}, weights={"disabled": 0}
+        )
+        for controller in (gate, stack):
+            with self.subTest(controller=type(controller)), controller.attach(model):
+                replay = facade.score_completions_cached(records)
+                self.assertEqual([r.first_fire_step for r in replay], [2, 0, None])
+
+    def test_legacy_first_fire_reduces_all_rows_without_scalar_reads(self) -> None:
+        records = [
+            CompletionRecord(0, [1], [2], "eos"),
+            CompletionRecord(1, [1, 2], [3], "eos"),
+        ]
+        model = TinyCausalLM(vocab_size=8)
+        facade = _RealCachedModelFacade(model, records)
+        cast(Any, model).gate_controller = SimpleNamespace(
+            token_mode="per_token",
+            last_gates={
+                0: torch.zeros(2, 2, 1),
+                1: torch.tensor([[[1.0], [0.0]], [[1.0], [0.0]]]),
+            },
+        )
+        with patch.object(Tensor, "item", side_effect=AssertionError("scalar sync")):
+            replay = facade.score_completions_cached(records)
+        self.assertEqual([r.first_fire_step for r in replay], [None, 0])
 
     def test_cached_replay_reproduces_and_eliminates_prompt_latch_future_token_leakage(
         self,

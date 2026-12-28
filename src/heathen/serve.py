@@ -10,11 +10,12 @@ telemetry. The model, tokenizer and optional stack belong to one worker.
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import queue
 import re
-import select
+import selectors
 import socket
 import threading
 import time
@@ -23,14 +24,17 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Self, cast
 
 from ._http import (
     MAX_REQUESTS,
+    SOCKET_TIMEOUT_SECONDS,
     BoundedHTTPServer,
     HttpError,
+    authority,
     canonical_host,
     check_loopback_request_origin,
     format_sse_event,
@@ -39,6 +43,15 @@ from ._http import (
     json_text,
     read_bounded_json_body,
 )
+
+
+def _allowed_authority(value: str) -> tuple[str, int | None]:
+    if not isinstance(value, str):
+        raise TypeError("Expected a host or host:port")
+    if value.count(":") > 1 and not value.startswith("["):
+        # Unbracketed IPv6 is always a host. Ports require [address]:port.
+        return canonical_host(value), None
+    return authority(value, None)
 
 
 @dataclass(frozen=True)
@@ -56,9 +69,14 @@ class ServeConfig:
     max_tokens: int = 2048
     request_timeout: float = 300.0
     response_prefix: str | None = None
+    allowed_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         canonical_host(self.host)
+        if isinstance(self.allowed_hosts, (str, bytes)):
+            raise TypeError("allowed_hosts must be a sequence of hosts")
+        for value in self.allowed_hosts:
+            _allowed_authority(value)
         if not self.allow_remote and not is_loopback_host(self.host):
             raise ValueError("Non-loopback hosts require --allow-remote")
         if type(self.port) is not int or not 0 <= self.port <= 65535:
@@ -85,6 +103,8 @@ class _Job:
     stream: bool = False
     temperature: float = 0
     top_p: float = 1
+    stop: tuple[str, ...] = ()
+    seed: int | None = None
     include_usage: bool = False
     include_summary: bool = False
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -112,9 +132,27 @@ class _Job:
         if not text or self.cancelled():
             return
         try:
-            self.output.put(text, timeout=1)
+            remaining = max(0.0, self.deadline - time.monotonic())
+            self.output.put(text, timeout=min(SOCKET_TIMEOUT_SECONDS, remaining))
         except queue.Full:
             self.cancel.set()
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if (
+        isinstance(content, list)
+        and content
+        and all(
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            for part in content
+        )
+    ):
+        return "".join(part["text"] for part in content)
+    raise HttpError(400, "Expected text or a nonempty array of text parts")
 
 
 def _parse_job(
@@ -130,6 +168,12 @@ def _parse_job(
         "max_completion_tokens",
         "temperature",
         "top_p",
+        "stop",
+        "seed",
+        "user",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
         "heathen",
     }:
         raise HttpError(400, "Unsupported chat completion field")
@@ -137,28 +181,49 @@ def _parse_job(
         raise HttpError(400, "model is required")
     if body["model"] != model_id:
         raise HttpError(404, "Unknown model")
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages or len(messages) > 256:
+    raw_messages = body.get("messages")
+    if (
+        not isinstance(raw_messages, list)
+        or not raw_messages
+        or len(raw_messages) > 256
+    ):
         raise HttpError(400, "Expected 1 to 256 messages")
-    for msg in messages:
+    messages = []
+    for msg in raw_messages:
         if (
             not isinstance(msg, dict)
             or msg.keys() != {"role", "content"}
             or msg["role"] not in ("system", "user", "assistant")
-            or not isinstance(msg["content"], str)
         ):
             raise HttpError(400, "Expected system, user or assistant text messages")
+        messages.append({"role": msg["role"], "content": _message_text(msg["content"])})
     if type(body.get("n", 1)) is not int or body.get("n", 1) != 1:
         raise HttpError(400, "Only n=1 is supported")
-    if "max_tokens" in body and "max_completion_tokens" in body:
+    limit = body.get("max_completion_tokens")
+    if limit is not None and body.get("max_tokens") is not None:
         raise HttpError(400, "Specify one completion limit")
-    limit = body.get("max_completion_tokens", body.get("max_tokens"))
-    if ("max_completion_tokens" in body or "max_tokens" in body) and (
-        type(limit) is not int or not 1 <= limit <= config.max_tokens
-    ):
-        raise HttpError(
-            400, f"Completion limit must be between 1 and {config.max_tokens}"
-        )
+    if limit is None:
+        limit = body.get("max_tokens")
+    if limit is not None:
+        if type(limit) is not int or limit < 1:
+            raise HttpError(400, "Completion limit must be a positive integer")
+        limit = min(limit, config.max_tokens)
+    stop = body.get("stop")
+    if stop is None:
+        stop = []
+    elif isinstance(stop, str):
+        stop = [stop]
+    if not isinstance(stop, list) or not all(isinstance(s, str) and s for s in stop):
+        raise HttpError(400, "Expected nonempty stop strings")
+    seed = body.get("seed")
+    if seed is not None and (type(seed) is not int or not -(2**63) <= seed < 2**64):
+        raise HttpError(400, "Expected an integer seed in the PyTorch seed range")
+    for penalty in ("presence_penalty", "frequency_penalty"):
+        value = body.get(penalty)
+        if value is not None and (type(value) not in (int, float) or value != 0):
+            raise HttpError(400, f"Only zero {penalty} is supported")
+    if body.get("logit_bias") is not None:
+        raise HttpError(400, "logit_bias is not supported")
     temp, top_p = body.get("temperature", 0), body.get("top_p", 1)
     if type(temp) not in (int, float) or not 0 <= temp <= 2:
         raise HttpError(400, "temperature must be between 0 and 2")
@@ -184,6 +249,8 @@ def _parse_job(
         limit,
         time.monotonic() + config.request_timeout,
         stream=stream,
+        stop=tuple(stop),
+        seed=seed,
         temperature=float(temp),
         top_p=float(top_p),
         include_usage=option("stream_options", "include_usage"),
@@ -213,7 +280,9 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
     if quant == "auto" and torch.cuda.is_available():
         from .studio_ui import inspect_model
 
-        quant = inspect_model(config.model)["recommended_quantization"]
+        path = Path(config.model).expanduser()
+        target = str(path.resolve()) if path.exists() else config.model
+        quant = inspect_model(target)["recommended_quantization"]
     options: dict[str, Any] = {"dtype": "auto", "device_map": "auto"}
     if quant == "bnb_4bit":
         options["quantization_config"] = BitsAndBytesConfig(
@@ -229,6 +298,34 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
     if getattr(model, "_hf_peft_config_loaded", False):
         raise ValueError("Cannot serve an active PEFT adapter")
     return model, tokenizer
+
+
+def _fallback_phase_markers(stack: Any, tokenizer: Any) -> dict[str, list[int]]:
+    # The attached plan resolves marker metadata across the full stack.
+    if getattr(stack, "has_phase_markers", False):
+        return {}
+    for controller in getattr(stack, "_controllers", {}).values():
+        if controller.metadata.get("phase_open_ids") or controller.metadata.get(
+            "phase_close_ids"
+        ):
+            return {}
+
+    added = getattr(tokenizer, "get_added_vocab", dict)()
+    special = set(getattr(tokenizer, "all_special_ids", ()))
+    markers = {}
+    for name, tag in (("phase_open_ids", "<think>"), ("phase_close_ids", "</think>")):
+        ids = tokenizer.encode(tag, add_special_tokens=False)
+        if (
+            not ids
+            or len(ids) != 1
+            or ids[0] == getattr(tokenizer, "unk_token_id", None)
+            or (added.get(tag) != ids[0] and ids[0] not in special)
+        ):
+            return {}
+        markers[name] = ids
+    if markers["phase_open_ids"] == markers["phase_close_ids"]:
+        return {}
+    return markers
 
 
 class _Inference:
@@ -256,24 +353,21 @@ class _Inference:
             )
             if isinstance(n, int) and n > 0
         )
-        self.phase: dict[str, Any] = {}
+        self.phase: dict[str, list[int]] = {}
         if self.stack is not None:
-            for name, tag in (
-                ("phase_open_ids", "<think>"),
-                ("phase_close_ids", "</think>"),
-            ):
-                ids = self.tokenizer.encode(tag, add_special_tokens=False)
-                if ids and self.tokenizer.unk_token_id not in ids:
-                    self.phase[name] = ids
-            if len(self.phase) != 2:
-                self.phase.clear()
             self.stack.attach(self.model)
+            try:
+                self.phase = _fallback_phase_markers(self.stack, self.tokenizer)
+            except BaseException:
+                self.stack.detach()
+                raise
 
     def close(self) -> None:
         if self.stack is not None:
             self.stack.detach()
 
     def generate(self, job: _Job) -> None:
+        import torch
         from transformers import (
             StoppingCriteria,
             StoppingCriteriaList,
@@ -284,16 +378,8 @@ class _Inference:
             ConversationPrompt,
             ConversationRole,
             ConversationTurn,
-            _render_conversation_prompts,
+            format_conversation_messages,
         )
-
-        class Cancel(StoppingCriteria):
-            def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
-                return job.cancelled()
-
-        class Streamer(TextIteratorStreamer):
-            def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
-                job.emit(text)
 
         conversation = ConversationPrompt(
             [
@@ -302,10 +388,25 @@ class _Inference:
             ]
         )
         try:
-            texts = _render_conversation_prompts(self, [conversation])
-            inputs = self.tokenizer(
-                texts, return_tensors="pt", return_token_type_ids=False
+            messages = format_conversation_messages(
+                conversation, supports_system_role=self.supports_system_role
             )
+            if getattr(self.tokenizer, "chat_template", None) is not None:
+                text = self.tokenizer.apply_chat_template(
+                    messages,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    strftime_now=datetime.now(UTC).strftime,
+                )
+            else:
+                text = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+            if self.settings.response_prefix:
+                text += self.settings.response_prefix
+            inputs = self.tokenizer(
+                [text], return_tensors="pt", return_token_type_ids=False
+            )
+        except torch.cuda.OutOfMemoryError:
+            raise
         except Exception as error:
             raise HttpError(400, "Messages cannot be rendered by this model") from error
         length = inputs["input_ids"].shape[1]
@@ -324,11 +425,53 @@ class _Inference:
             )
         if job.cancelled():
             return
+
+        tokenizer = self.tokenizer
+        decode_options = {
+            "skip_special_tokens": True,
+            "clean_up_tokenization_spaces": False,
+        }
+        hold = max((len(s) - 1 for s in job.stop), default=0)
+
+        class Streamer(TextIteratorStreamer):
+            pending = ""
+            stopped = False
+
+            def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
+                if self.stopped:
+                    return
+                if not job.stop:
+                    job.emit(text)
+                    return
+                # Never publish a partial stop sequence across SSE chunks.
+                text = self.pending + text
+                match = min(
+                    (i for s in job.stop if (i := text.find(s)) >= 0), default=-1
+                )
+                if match >= 0:
+                    self.stopped = True
+                    job.emit(text[:match])
+                elif hold and not stream_end:
+                    self.pending = text[-hold:]
+                    job.emit(text[:-hold])
+                else:
+                    job.emit(text)
+
+        class Stop(StoppingCriteria):
+            def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                if job.cancelled() or streamer.stopped:
+                    return True
+                if not job.stop:
+                    return False
+                # Transformers may check criteria before streaming the current
+                # token, and TextStreamer buffers unfinished words until end().
+                decoded = tokenizer.decode(input_ids[0, length:], **decode_options)
+                return any(s in decoded for s in job.stop)
+
         streamer = Streamer(
             self.tokenizer,
             skip_prompt=True,
-            skip_special_tokens=True,
-            clean_up_tokenization_spaces=False,
+            **decode_options,
         )
         options: dict[str, Any] = {"do_sample": job.temperature > 0}
         if job.temperature:
@@ -341,8 +484,11 @@ class _Inference:
             if stack is not None
             else nullcontext()
         )
-        with request as run:
-            criteria = StoppingCriteriaList([Cancel()])
+        with request as run, torch.random.fork_rng(enabled=job.seed is not None):
+            # Transformers samples via torch.multinomial using the default RNG.
+            if job.seed is not None:
+                torch.manual_seed(job.seed)
+            criteria = StoppingCriteriaList([Stop()])
             if hasattr(stack, "make_stopping_criteria"):
                 criteria.append(
                     stack.make_stopping_criteria(run, self.eos, cancel_event=job.cancel)
@@ -363,7 +509,11 @@ class _Inference:
                 return
             completion = generated[0, length:]
             count = len(completion)
-            if count >= limit and int(completion[-1]) not in self.eos:
+            if (
+                not streamer.stopped
+                and count >= limit
+                and int(completion[-1]) not in self.eos
+            ):
                 job.finish_reason = "length"
             job.usage = {
                 "prompt_tokens": length,
@@ -380,6 +530,9 @@ class HeathenServer(BoundedHTTPServer):
     def __init__(self, config: ServeConfig) -> None:
         self.config = config
         self.host = canonical_host(config.host)
+        self._authorities = frozenset(
+            _allowed_authority(h) for h in config.allowed_hosts
+        )
         self.model_id = config.model_id or (
             Path(config.model).resolve().name
             if Path(config.model).is_dir()
@@ -504,6 +657,20 @@ class HeathenServer(BoundedHTTPServer):
             self._active = self._pending.popleft()
             return self._active
 
+    @staticmethod
+    def _generate(engine: _Inference, job: _Job) -> None:
+        import torch
+
+        try:
+            engine.generate(job)
+            return
+        except torch.cuda.OutOfMemoryError:
+            job.error = HttpError(503, "Insufficient device memory for this request")
+        # Leave the exception handler first so its traceback no longer owns
+        # the failed forward's tensors. Drop cycles before releasing cached blocks.
+        gc.collect()
+        torch.cuda.empty_cache()
+
     def _work(self) -> None:
         engine = None
         try:
@@ -525,13 +692,11 @@ class HeathenServer(BoundedHTTPServer):
                 while (job := self._next_job()) is not None:
                     try:
                         if not job.cancelled():
-                            engine.generate(job)
+                            self._generate(engine, job)
                     except HttpError as error:
                         job.error = HttpError(error.status, error.message)
                     except Exception as error:
-                        if isinstance(
-                            error, torch.cuda.OutOfMemoryError
-                        ) or "CUDA error" in str(error):
+                        if "CUDA error" in str(error):
                             job.error = HttpError(503, "Device unavailable")
                             self._drain("faulted")
                             return
@@ -569,6 +734,15 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "Heathen"
     sys_version = ""
+    _sent_version = False
+
+    def send_response_only(self, code: int, message: str | None = None) -> None:
+        if self._sent_version:
+            # A half-close probe has already written the HTTP version.
+            reason = message if message is not None else self.responses[code][0]
+            self.wfile.write(f"{code} {reason}\r\n".encode("latin-1"))
+        else:
+            super().send_response_only(code, message)
 
     def log_message(self, format: str, *args: Any) -> None:
         # Never log prompts, headers or query strings.
@@ -582,7 +756,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.send_response(status)
         self.send_header("X-Request-ID", self.request_id)
-        self.send_header("X-Heathen-Gate-Fingerprint", self.app.fingerprint)
+        if status != 401:
+            self.send_header("X-Heathen-Gate-Fingerprint", self.app.fingerprint)
         self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -606,20 +781,35 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _deltas(self, job: _Job) -> Iterator[str]:
-        while not job.done.is_set() or not job.output.empty():
-            # Detect a disconnect even while queued or during silent prefill.
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            if readable and not self.connection.recv(1, socket.MSG_PEEK):
-                raise ConnectionError
-            if job.cancelled():
-                break
-            try:
-                text = job.output.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if text is None:
-                break
-            yield text
+        probed = streaming = False
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.connection, selectors.EVENT_READ)
+            while not job.done.is_set() or not job.output.empty():
+                if selector.select(0):
+                    if self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                        raise ConnectionError
+                    if not probed and not self.connection.recv(1, socket.MSG_PEEK):
+                        # FIN only closes the request direction. A single valid
+                        # response write lets a departed peer signal a reset,
+                        # even while queued, without committing a status code.
+                        probed = True
+                        if streaming:
+                            self.wfile.write(b":\n\n")
+                        else:
+                            self.wfile.write(
+                                f"{self.protocol_version} ".encode("ascii")
+                            )
+                            self._sent_version = True
+                if job.cancelled():
+                    break
+                try:
+                    text = job.output.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if text is None:
+                    break
+                yield text
+                streaming = job.stream
         if job.error:
             raise job.error
         if job.cancelled():
@@ -682,12 +872,21 @@ class _Handler(BaseHTTPRequestHandler):
         allowed = None
         if app.config.allow_remote:
             # A wildcard listen address is not a wildcard Host policy.
-            allowed = {app.host, canonical_host(self.connection.getsockname()[0])}
+            try:
+                local = canonical_host(self.connection.getsockname()[0])
+            except ValueError as error:
+                raise HttpError(403, "Invalid local address") from error
+            # The interface scope is local to this machine and often absent
+            # from the client's IPv6 literal.
+            allowed = {app.host, local, local.partition("%")[0]}
+            if app.host in ("0.0.0.0", "::"):
+                allowed.add("localhost")
         check_loopback_request_origin(
             self.headers,
             app.host,
             app.port,
             allowed_hosts=allowed,
+            extra_authorities=app._authorities,
             bearer_token=app._key,
         )
         path = self.path.partition("?")[0]

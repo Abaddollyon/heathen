@@ -418,6 +418,7 @@ class ConfigPresetsTests(unittest.TestCase):
 
         rl = scorers["ResponseLength"]
         self.assertIsInstance(rl, ResponseLengthSettings)
+        assert isinstance(rl, ResponseLengthSettings)
         kw = scorers["KeywordRate"]
         self.assertIsInstance(kw, KeywordRateSettings)
         assert isinstance(kw, KeywordRateSettings)
@@ -428,12 +429,43 @@ class ConfigPresetsTests(unittest.TestCase):
         kl = scorers["KLDivergence"]
         self.assertIsInstance(kl, KLDivergenceSettings)
         assert isinstance(kl, KLDivergenceSettings)
-        self.assertEqual(
-            [s.dataset for s in _iter_dataset_specs(kl.prompts)],
-            ["mlabonne/harmless_alpaca"],
-        )
         coherence = scorers["CoherenceGuard"]
         self.assertIsInstance(coherence, CoherenceGuardSettings)
+        assert isinstance(coherence, CoherenceGuardSettings)
+
+        rl_specs = _iter_dataset_specs(rl.prompts)
+        kw_specs = _iter_dataset_specs(kw.prompts)
+        kl_specs = _iter_dataset_specs(kl.prompts)
+        coh_specs = _iter_dataset_specs(coherence.prompts)
+
+        # KLDivergence must stay on separate plain benign prompts.
+        self.assertEqual(len(kl_specs), 1)
+        self.assertEqual(kl_specs[0].dataset, "mlabonne/harmless_alpaca")
+        self.assertEqual(kl_specs[0].split, "test[:100]")
+        self.assertEqual(kl_specs[0].prefix, "")
+        self.assertEqual(kl_specs[0].suffix, "")
+
+        # Target scorers (ResponseLength, KeywordRate) and CoherenceGuard must score
+        # held-out overthinking-eliciting prompts disjoint from both KLDivergence
+        # and calibration splits, eliminating opposing-objective conflict.
+        calibration_splits = {s.split for s in (*good_specs, *bad_specs)}
+        overthinking_suffix = bad_specs[0].suffix
+        self.assertTrue(overthinking_suffix)
+        for scorer_name, target_specs in (
+            ("ResponseLength", rl_specs),
+            ("KeywordRate", kw_specs),
+            ("CoherenceGuard", coh_specs),
+        ):
+            with self.subTest(scorer=scorer_name):
+                self.assertEqual(len(target_specs), 1)
+                spec = target_specs[0]
+                self.assertEqual(spec.dataset, "mlabonne/harmless_alpaca")
+                self.assertEqual(spec.split, "test[100:200]")
+                self.assertNotIn(spec.split, calibration_splits)
+                self.assertNotEqual(spec.split, kl_specs[0].split)
+                self.assertEqual(spec.suffix, overthinking_suffix)
+                self.assertNotEqual(spec, kl_specs[0])
+                self.assertIsNone(spec.system_prompt)
 
 
 class GitHubTemplatesAndWorkflowTests(unittest.TestCase):
@@ -462,6 +494,31 @@ class GitHubTemplatesAndWorkflowTests(unittest.TestCase):
                 self.assertTrue(content.strip(), f"{file_path} must not be empty")
                 self.assertNotIn("heretic-llm", content)
                 self.assertNotIn("src/heretic", content)
+
+    def test_release_workflow_gates_pypi_publish_and_verifies_draft_tag_parity(
+        self,
+    ) -> None:
+        release_workflow = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        self.assertTrue(release_workflow.is_file(), f"Missing {release_workflow}")
+        content = release_workflow.read_text(encoding="utf-8")
+
+        self.assertNotIn("heretic-llm", content)
+        self.assertNotIn("src/heretic", content)
+
+        # PyPI publish must require tag push event AND wait for draft-release.
+        self.assertIn("needs: [build-and-verify, draft-release]", content)
+        self.assertIn(
+            "if: github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true' "
+            "&& startsWith(github.ref, 'refs/tags/v')",
+            content,
+        )
+        # draft-release must check tag version against wheel METADATA and pyproject.toml.
+        draft_section = content.split("  draft-release:", 1)[1].split(
+            "  publish-pypi:", 1
+        )[0]
+        self.assertIn(".dist-info/METADATA", draft_section)
+        self.assertIn("pyproject.toml", draft_section)
+        self.assertIn("${RELEASE_TAG#v}", draft_section)
 
 
 if __name__ == "__main__":

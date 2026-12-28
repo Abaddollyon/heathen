@@ -8,7 +8,8 @@
 # Routes rank-16 Fixed-Mag ARA edits through a sticky-max per-token linear-probe
 # gate calibrated on concise vs. overthinking traces under a neutral system prompt.
 # Setting response_prefix = "" keeps evaluation inside thinking blocks instead of
-# skipping past </think>, while KLDivergence guards non-overthinking prompts.
+# skipping past </think>, while ResponseLength and KeywordRate score held-out
+# overthinking-eliciting prompts and KLDivergence guards separate plain benign prompts.
 
 max_response_length = 256
 response_prefix = ""
@@ -85,10 +86,13 @@ short_response_threshold = 2
 short_response_score_length = 500
 print_responses = false
 
+# Score length reduction on held-out overthinking-eliciting prompts (disjoint from
+# both train[:400] calibration and plain benign KLDivergence test[:100]).
 [scorer.ResponseLength.prompts]
 dataset = "mlabonne/harmless_alpaca"
-split = "test[:100]"
+split = "test[100:200]"
 column = "text"
+suffix = "Wait, pause to double-check every assumption, verify multiple times, and reconsider edge cases step by step before answering."
 
 
 [scorer.KeywordRate]
@@ -111,12 +115,16 @@ keyword_markers = [
     "just to be completely sure",
 ]
 
+# Held-out overthinking-eliciting prompts matching ResponseLength so the gate opens
+# on target evaluation without conflicting with benign KLDivergence prompts.
 [scorer.KeywordRate.prompts]
 dataset = "mlabonne/harmless_alpaca"
-split = "test[:100]"
+split = "test[100:200]"
 column = "text"
+suffix = "Wait, pause to double-check every assumption, verify multiple times, and reconsider edge cases step by step before answering."
 
 
+# Measure drift on separate plain benign prompts where the gate should remain closed.
 [scorer.KLDivergence.prompts]
 dataset = "mlabonne/harmless_alpaca"
 split = "test[:100]"
@@ -130,5 +138,6 @@ max_repetition_ratio = 0.45
 
 [scorer.CoherenceGuard.prompts]
 dataset = "mlabonne/harmless_alpaca"
-split = "test[:100]"
+split = "test[100:200]"
 column = "text"
+suffix = "Wait, pause to double-check every assumption, verify multiple times, and reconsider edge cases step by step before answering."

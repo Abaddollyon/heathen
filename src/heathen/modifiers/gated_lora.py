@@ -62,7 +62,7 @@ from heathen.gate_math import (
     compute_linear_probe,
     compute_linear_probe_score,
 )
-from heathen.gate_runtime import GateRun, GateStack, GateSummary
+from heathen.gate_runtime import GateRun, GateStack, GateSummary, _controller_dir
 from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, Serializable
 from heathen.modifiers.abliteration import WeightDistribution
@@ -1149,16 +1149,16 @@ class ConditionalGateController:
     @classmethod
     def load(cls, path: Path | str) -> ConditionalGateController:
         """Load a saved ``ConditionalGateController`` from ``path``."""
-        in_dir = Path(path)
+        in_dir = _controller_dir(Path(path))
         config_path = in_dir / _GATE_CONFIG_FILENAME
         tensors_path = in_dir / _GATE_TENSORS_FILENAME
+        # Hub snapshots link these files to the shared blobs directory.
+        # is_file follows links but still excludes non-regular targets.
         if not config_path.is_file() or not tensors_path.is_file():
             raise FileNotFoundError(
                 f"Expected {_GATE_CONFIG_FILENAME} and {_GATE_TENSORS_FILENAME} in {in_dir}"
             )
 
-        if any(path.is_symlink() for path in (in_dir, config_path, tensors_path)):
-            raise ValueError("Gate controller files must not be symbolic links")
         cfg = json.loads(
             config_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys
         )

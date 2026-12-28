@@ -2,7 +2,7 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeAlias, cast
@@ -28,7 +28,9 @@ from transformers import (
     TextStreamer,
 )
 from transformers.generation import (
+    EosTokenCriteria,
     GenerateDecoderOnlyOutput,
+    StoppingCriteriaList,
 )
 
 from .arch import (
@@ -42,6 +44,7 @@ from .attention import is_attention_backend_error, resolve_attn_candidates
 from .batching import plan_batches, run_with_oom_retry, scatter_results
 from .config import QuantizationMethod, Settings
 from .contracts import ArchReport, CompletionRecord, EditPlan, TargetEdit
+from .gate_runtime import GateRun, GateStack, gate_row_peaks
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -295,7 +298,7 @@ def _extract_controller_from_hook(hook: Any) -> Any | None:
 
 
 def find_attached_gate_controllers(model: Any) -> list[Any]:
-    """Return any gate controller/stack objects attached to ``model`` without hard imports."""
+    """Return any gate controller/stack objects attached to ``model``."""
     found: list[Any] = []
     seen: set[int] = set()
 
@@ -366,6 +369,38 @@ def has_attached_gate_controller(model: Any) -> bool:
                 if _is_gate_hook(hook):
                     return True
     return False
+
+
+def _streaming_gate(controller: Any) -> bool:
+    return getattr(controller, "token_mode", None) == "streaming" or (
+        isinstance(controller, GateStack) and controller.streaming
+    )
+
+
+@contextmanager
+def _gate_requests(
+    controllers: Sequence[Any], lengths: list[int], tokenizer: Any
+) -> Generator[list[GateRun]]:
+    """Keep the same request bound across prefill and every cached token."""
+    with ExitStack() as contexts:
+        runs: list[GateRun] = []
+        for controller in controllers:
+            request = getattr(controller, "request", None)
+            if not callable(request):
+                continue
+            stack = getattr(controller, "_stack", controller)
+            if isinstance(stack, GateStack) and stack.current_run is not None:
+                run = stack.current_run
+            else:
+                options = (
+                    {"tokenizer": tokenizer}
+                    if isinstance(stack, GateStack) and stack.streaming
+                    else {}
+                )
+                run = contexts.enter_context(request(prompt_lengths=lengths, **options))
+            if isinstance(run, GateRun) and run not in runs:
+                runs.append(run)
+        yield runs
 
 
 def _merge_module_io_batches(
@@ -1184,14 +1219,44 @@ class Model:
         inputs: BatchEncoding,
         **kwargs: Any,
     ) -> GenerateDecoderOnlyOutput | LongTensor:
-        # FIXME: The type checker has been disabled here because of the extremely complex
-        #        interplay between different generate() signatures and dynamic delegation.
-        return self.model.generate(
-            **inputs,
-            **kwargs,
-            pad_token_id=self.tokenizer.pad_token_id,
-            do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
-        )  # ty:ignore[not-callable]
+        controllers = find_attached_gate_controllers(self)
+        lengths: list[int] = []
+        if controllers:
+            mask = inputs.get("attention_mask")
+            ids = cast(Tensor, inputs["input_ids"])
+            lengths = (
+                mask.sum(-1).tolist() if mask is not None else [ids.size(1)] * len(ids)
+            )
+            if any(map(_streaming_gate, controllers)):
+                kwargs["use_cache"] = True
+        with _gate_requests(controllers, lengths, self.tokenizer) as runs:
+            if runs:
+                # Preserve caller criteria and observe their per-row decisions
+                # together with EOS before the next forward consumes padding.
+                criteria = StoppingCriteriaList(kwargs.get("stopping_criteria") or [])
+                config = kwargs.get("generation_config") or getattr(
+                    self.model, "generation_config", None
+                )
+                eos = kwargs.get("eos_token_id", getattr(config, "eos_token_id", None))
+                if eos is not None:
+                    criteria.append(EosTokenCriteria(eos))
+
+                def record_finished(
+                    input_ids: Any, scores: Any, **options: Any
+                ) -> Tensor:
+                    done = criteria(input_ids, scores, **options)
+                    for run in runs:
+                        done = run._record_finished(done)
+                    return done
+
+                kwargs["stopping_criteria"] = StoppingCriteriaList([record_finished])
+
+            return self.model.generate(
+                **inputs,
+                **kwargs,
+                pad_token_id=self.tokenizer.pad_token_id,
+                do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
+            )  # ty:ignore[not-callable]
 
     def generate(
         self,
@@ -1326,21 +1391,6 @@ class Model:
             for i, rec in enumerate(completions)
         ]
 
-        def _row_fired(row_idx: int, chunk_bs: int) -> bool:
-            for ctrl in controllers:
-                last_gates = getattr(ctrl, "last_gates", None)
-                if not isinstance(last_gates, dict):
-                    continue
-                for gate_tensor in last_gates.values():
-                    if not isinstance(gate_tensor, Tensor) or gate_tensor.numel() == 0:
-                        continue
-                    if gate_tensor.ndim >= 1 and gate_tensor.shape[0] == chunk_bs:
-                        if bool((gate_tensor[row_idx] > 0).any().item()):
-                            return True
-                    elif chunk_bs == 1 and bool((gate_tensor > 0).any().item()):
-                        return True
-            return False
-
         def _reduce_step(
             logits_row: Tensor,
             *,
@@ -1391,6 +1441,16 @@ class Model:
         def _score_chunk(
             chunk: list[tuple[CompletionRecord, Tensor | None]],
         ) -> list[CachedCompletionDistribution]:
+            lengths = [len(rec.prompt_ids) for rec, _ in chunk]
+            with _gate_requests(
+                controllers, lengths, getattr(self, "tokenizer", None)
+            ) as runs:
+                return _replay(chunk, runs)
+
+        def _replay(
+            chunk: list[tuple[CompletionRecord, Tensor | None]],
+            runs: list[GateRun],
+        ) -> list[CachedCompletionDistribution]:
             chunk_bs = len(chunk)
             max_prompt_len = max(len(rec.prompt_ids) for rec, _ in chunk)
             max_comp_len = max(len(rec.completion_ids) for rec, _ in chunk)
@@ -1415,6 +1475,52 @@ class Model:
                 attention_mask[row_idx, pad_offset:] = 1
 
             position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
+            if controllers:
+                first_fire = torch.full(
+                    (chunk_bs,), -1, device=device, dtype=torch.long
+                )
+                completion_lengths = torch.tensor(
+                    [len(rec.completion_ids) for rec, _ in chunk], device=device
+                )
+                # Bound controllers leave last_gates untouched. Never read a
+                # previous unbound forward as evidence for this request.
+                legacy = [
+                    ctrl
+                    for ctrl in controllers
+                    if not isinstance(getattr(ctrl, "_stack", ctrl), GateStack)
+                ]
+
+            def record_step(step: int) -> None:
+                if not controllers:
+                    return
+                fired = torch.zeros_like(first_fire, dtype=torch.bool)
+                for run in runs:
+                    rows = run.fired_rows
+                    if rows is not None:
+                        fired |= rows.to(device)
+                    run._record_finished(completion_lengths <= step + 1)
+                for ctrl in legacy:
+                    gates = getattr(ctrl, "last_gates", None)
+                    if not isinstance(gates, dict):
+                        continue
+                    for gate in gates.values():
+                        if not isinstance(gate, Tensor) or not gate.numel():
+                            continue
+                        if not gate.ndim or len(gate) != chunk_bs:
+                            if chunk_bs != 1:
+                                continue
+                            gate = gate.reshape(1, -1)
+                        mask = attention_mask if step == 0 else None
+                        fired |= (gate_row_peaks(gate, mask) > 0).to(device)
+                first_fire.masked_fill_(
+                    fired & (first_fire < 0) & (completion_lengths > step), step
+                )
+
+            cache_kwargs = {}
+            if runs:
+                # Cache slots include the left padding, unlike per-row position_ids.
+                slots = torch.arange(max_prompt_len + max_comp_len, device=device)
+                cache_kwargs["cache_position"] = slots[:max_prompt_len]
 
             # Step 0: prefill prompt only (predicts completion token 0).
             outputs = self.model(
@@ -1422,7 +1528,9 @@ class Model:
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 use_cache=True,
+                **cache_kwargs,
             )
+            record_step(0)
             logits_step = cast(Tensor, outputs.logits)[:, -1, :]
             vocab_size = int(logits_step.shape[-1])
             past_key_values = getattr(outputs, "past_key_values", None)
@@ -1441,17 +1549,10 @@ class Model:
             per_row_indices: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
             per_row_p_tail: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
             per_row_log_p_tail: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
-            first_fire_steps: list[int | None] = [None for _ in range(chunk_bs)]
 
             for row_idx, (rec, rec_gather) in enumerate(chunk):
                 if len(rec.completion_ids) == 0:
                     continue
-                if (
-                    controllers
-                    and first_fire_steps[row_idx] is None
-                    and _row_fired(row_idx, chunk_bs)
-                ):
-                    first_fire_steps[row_idx] = 0
                 gather_row = rec_gather[0] if rec_gather is not None else None
                 lp, idx_t, pt, lpt = _reduce_step(
                     logits_step[row_idx],
@@ -1500,6 +1601,9 @@ class Model:
                         next_positions, dtype=torch.long, device=device
                     ).unsqueeze(1)
                     cur_mask = torch.cat([cur_mask, next_mask_col], dim=1)
+                    if runs:
+                        slot = max_prompt_len + step_idx - 1
+                        cache_kwargs["cache_position"] = slots[slot : slot + 1]
 
                     step_outputs = self.model(
                         input_ids=next_input_ids,
@@ -1507,7 +1611,9 @@ class Model:
                         position_ids=next_pos,
                         past_key_values=past_key_values,
                         use_cache=True,
+                        **cache_kwargs,
                     )
+                    record_step(step_idx)
                     logits_step = cast(Tensor, step_outputs.logits)[:, -1, :]
                     past_key_values = getattr(
                         step_outputs, "past_key_values", past_key_values
@@ -1517,12 +1623,6 @@ class Model:
                     for row_idx, (rec, rec_gather) in enumerate(chunk):
                         if step_idx >= len(rec.completion_ids):
                             continue
-                        if (
-                            controllers
-                            and first_fire_steps[row_idx] is None
-                            and _row_fired(row_idx, chunk_bs)
-                        ):
-                            first_fire_steps[row_idx] = step_idx
                         gather_row = (
                             rec_gather[step_idx] if rec_gather is not None else None
                         )
@@ -1540,6 +1640,11 @@ class Model:
                     del logits_step
 
             del past_key_values
+            first_fire_steps = (
+                [step if step >= 0 else None for step in first_fire.tolist()]
+                if controllers
+                else [None] * chunk_bs
+            )
             if offload_to_cpu:
                 empty_cache()
 
@@ -1631,6 +1736,10 @@ class Model:
         """Run teacher-forced forward passes returning per-record FP32 logits (T_j, vocab)."""
         if not records:
             return []
+        if any(map(_streaming_gate, find_attached_gate_controllers(self))):
+            raise ValueError(
+                "Teacher forcing cannot evaluate streaming gates. Use score_completions_cached() instead."
+            )
         for rec in records:
             if not rec.prompt_ids:
                 raise ValueError(
@@ -2147,7 +2256,7 @@ class Model:
             max_new_tokens=1,
             output_logits=True,
             return_dict_in_generate=True,
-            use_cache=False,
+            use_cache=any(map(_streaming_gate, find_attached_gate_controllers(self))),
         )
 
         # This cast is valid because GenerateDecoderOnlyOutput is the return type

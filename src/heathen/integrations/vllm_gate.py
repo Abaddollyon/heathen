@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib
 import re
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,16 +56,28 @@ _LAYER_SUFFIX_RE = re.compile(r"(?:^|\.)(?:layers|h)\.\d+\.(.+)$")
 
 
 def _resolve_gate_dir(path: Path | str) -> Path:
-    """Resolve either a gate directory directly or a parent containing ``gate_controller/``."""
+    """Resolve either a gate directory directly or a parent containing ``gate_controller/``.
+
+    Rejects ambiguous directories containing both ``gate_config.json`` and
+    ``gate_controller/gate_config.json``, while allowing Hugging Face Hub cache
+    symlinked regular files (``snapshots/<rev>/... -> blobs/<hash>``).
+    """
     candidate = Path(path)
-    if (candidate / "gate_config.json").is_file() and (
-        candidate / "gate_tensors.safetensors"
-    ).is_file():
-        return candidate
+    root_config = candidate / "gate_config.json"
     child = candidate / "gate_controller"
-    if (child / "gate_config.json").is_file() and (
-        child / "gate_tensors.safetensors"
-    ).is_file():
+    child_config = child / "gate_config.json"
+
+    has_root = root_config.is_file()
+    has_child = child_config.is_file()
+    if has_root and has_child:
+        raise ValueError(
+            f"Ambiguous gate directory {candidate}: contains both "
+            "'gate_config.json' and 'gate_controller/gate_config.json'; "
+            "pass the exact gate directory explicitly."
+        )
+    if has_root:
+        return candidate
+    if has_child:
         return child
     return candidate
 
@@ -506,11 +519,18 @@ class VLLMGateBridge:
         """Validate targets and attach forward hooks to a vLLM-compatible ``nn.Module``."""
         if not isinstance(model, nn.Module):
             raise TypeError(f"Expected torch.nn.Module, got {type(model).__name__}")
-        self.detach()
-        self.clear_telemetry()
+        existing = getattr(model, "_heathen_gate_controller", None)
+        if existing is not None and existing is not self:
+            raise ValueError(
+                "Model already has an attached gate controller; detach or "
+                "replace=True before attaching another"
+            )
 
         layers = get_decoder_layers(cast(Any, model))
         planned = self._plan_targets(model, layers)
+
+        self.detach()
+        self.clear_telemetry()
 
         try:
             if self.controller.gate_mode in ("sticky_max", "sensor"):
@@ -833,10 +853,23 @@ def attach_gate_to_vllm_model(
 
 
 class HeathenVLLMWorkerExtension:
-    """vLLM ``worker_extension_cls`` mixin for idempotent RPC attach/detach of Heathen gates.
+    """vLLM ``worker_extension_cls`` mixin for atomic RPC attach/detach of Heathen gates.
 
-    Compatible with ``LLM(..., worker_extension_cls="heathen.integrations.vllm_gate.HeathenVLLMWorkerExtension")``
+    Compatible with ``LLM(..., worker_extension_cls="heathen.integrations.vllm_gate.HeathenVLLMWorkerExtension", enforce_eager=True)``
     and ``llm.collective_rpc("attach_heathen_gate", ...)`` without importing ``vllm``.
+
+    Important vLLM runtime requirements:
+    - **Launch vLLM with ``enforce_eager=True``** (or recapture CUDA graphs after
+      attaching): CUDA graphs captured at engine start-up replay kernels without
+      executing Python forward hooks registered later over RPC, which can silently
+      bypass the gate during decode even when ``status()["attached"]`` is ``True``.
+    - **Invalidate prefix caches after every gate change**: call
+      ``llm.reset_prefix_cache()`` after ``attach_heathen_gate`` (including
+      ``replace=True``) or ``detach_heathen_gate`` so subsequent requests do not
+      reuse stale KV prefix blocks computed under a prior gate state.
+    - **Single active bridge per model**: attaching a second concurrent bridge to
+      the same loaded model is rejected to prevent order-dependent multiplicative
+      hook composition; detach or pass ``replace=True`` on the existing bridge name.
     """
 
     def _get_heathen_bridge_registry(self) -> dict[str, VLLMGateBridge]:
@@ -845,6 +878,21 @@ class HeathenVLLMWorkerExtension:
             registry = {}
             cast(Any, self)._heathen_gate_bridges = registry
         return registry
+
+    def _detect_enforce_eager(self) -> bool | None:
+        vllm_config = getattr(self, "vllm_config", None)
+        runner = getattr(self, "model_runner", None)
+        candidates = (
+            getattr(getattr(vllm_config, "model_config", None), "enforce_eager", None),
+            getattr(getattr(self, "model_config", None), "enforce_eager", None),
+            getattr(getattr(runner, "model_config", None), "enforce_eager", None),
+            getattr(runner, "enforce_eager", None),
+            getattr(self, "enforce_eager", None),
+        )
+        for value in candidates:
+            if isinstance(value, bool):
+                return value
+        return None
 
     def _resolve_worker_model(self) -> nn.Module:
         get_model = getattr(self, "get_model", None)
@@ -873,33 +921,101 @@ class HeathenVLLMWorkerExtension:
         all_reduce_fn: AllReduceFn | None = None,
         replace: bool = True,
     ) -> dict[str, Any]:
-        """Attach (or replace) a named ``VLLMGateBridge`` on the worker's loaded model."""
+        """Atomically attach (or replace) a named ``VLLMGateBridge`` on the worker's loaded model.
+
+        When ``replace=True`` and ``name`` is already attached, the replacement
+        bridge is loaded and validated against the loaded model before detaching
+        the previous bridge. If ``new_bridge.attach(model)`` fails, the previous
+        bridge is cleanly restored so the worker never serves ungated output.
+
+        Runtime requirements for vLLM RPC attachment:
+        - Launch vLLM with ``enforce_eager=True`` (CUDA graphs captured before RPC
+          attach do not execute newly registered Python hooks).
+        - Call ``llm.reset_prefix_cache()`` after attaching or replacing a gate
+          so cached KV blocks from prior gate states are not reused.
+        """
         if not name or not isinstance(name, str):
             raise ValueError(
                 f"Gate bridge name must be a non-empty string, got {name!r}"
             )
         registry = self._get_heathen_bridge_registry()
-        if name in registry:
-            if not replace:
-                raise ValueError(
-                    f"Heathen gate bridge {name!r} is already attached on this worker"
-                )
-            registry.pop(name).detach()
+        existing = registry.get(name)
+        if existing is not None and not replace:
+            raise ValueError(
+                f"Heathen gate bridge {name!r} is already attached on this worker"
+            )
 
         model = self._resolve_worker_model()
-        bridge = attach_gate_to_vllm_model(
-            model,
-            controller_or_path,
-            graph_safe=graph_safe,
-            all_reduce_fn=all_reduce_fn,
+        attached_controller = getattr(model, "_heathen_gate_controller", None)
+        if attached_controller is not None and attached_controller is not existing:
+            raise ValueError(
+                "Model already has an attached gate controller; detach or "
+                "replace=True before attaching another"
+            )
+
+        # Load and validate the replacement BEFORE detaching the active bridge.
+        if isinstance(controller_or_path, ConditionalGateController):
+            new_bridge = VLLMGateBridge(
+                controller_or_path,
+                graph_safe=graph_safe,
+                all_reduce_fn=all_reduce_fn,
+            )
+        else:
+            new_bridge = VLLMGateBridge.from_path(
+                controller_or_path,
+                graph_safe=graph_safe,
+                all_reduce_fn=all_reduce_fn,
+            )
+        layers = get_decoder_layers(cast(Any, model))
+        new_bridge._plan_targets(model, layers)
+
+        if existing is not None:
+            was_attached = existing.is_attached
+            previous_model = existing._attached_model
+            existing.detach()
+            try:
+                new_bridge.attach(model)
+            except BaseException:
+                new_bridge.detach()
+                if was_attached and previous_model is not None:
+                    try:
+                        existing.attach(previous_model)
+                    except BaseException:
+                        registry.pop(name, None)
+                        raise
+                    registry[name] = existing
+                raise
+        else:
+            new_bridge.attach(model)
+
+        registry[name] = new_bridge
+
+        enforce_eager = self._detect_enforce_eager()
+        runtime_notes: list[str] = []
+        if enforce_eager is not True:
+            runtime_notes.append(
+                "vLLM RPC gate attachment requires enforce_eager=True (or CUDA graph "
+                "recapture); CUDA graphs captured before RPC attach will replay without "
+                "running newly registered Python hooks."
+            )
+        runtime_notes.append(
+            "Call llm.reset_prefix_cache() after attach/replace/detach so requests do "
+            "not reuse stale KV prefix blocks computed under the previous gate state."
         )
-        registry[name] = bridge
-        status = bridge.status()
+        warnings.warn(" ".join(runtime_notes), RuntimeWarning, stacklevel=2)
+
+        status = new_bridge.status()
         status["name"] = name
+        status["runtime_notes"] = runtime_notes
         return status
 
     def detach_heathen_gate(self, name: str | None = None) -> dict[str, Any]:
-        """Detach one named bridge (or all bridges when ``name is None``)."""
+        """Detach one named bridge (or all bridges when ``name is None``).
+
+        Callers should invoke ``llm.reset_prefix_cache()`` after detaching so
+        subsequent requests do not reuse KV prefix blocks computed while the gate
+        was attached.
+        """
         registry = self._get_heathen_bridge_registry()
         detached: list[str] = []
         if name is None:

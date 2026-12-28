@@ -1001,9 +1001,21 @@ def _load_gate_controller(source: Any) -> Any:
 
     directory = Path(source)
     sidecar = directory / "gate_controller"
-    if sidecar.is_dir() and not (directory / "gate_config.json").is_file():
-        directory = sidecar
-    return ConditionalGateController.load(directory)
+    has_root = (directory / "gate_config.json").is_file()
+    has_child = (sidecar / "gate_config.json").is_file()
+    if has_root and has_child:
+        raise ValueError(
+            f"Ambiguous gate directory {directory}: contains both "
+            "'gate_config.json' and 'gate_controller/gate_config.json'; "
+            "pass the exact gate directory explicitly."
+        )
+    if has_root:
+        target = directory
+    elif has_child or sidecar.is_dir():
+        target = sidecar
+    else:
+        target = directory
+    return ConditionalGateController.load(target)
 
 
 def _gate_metadata(controller: Any, row_scale_mode: str) -> dict[str, Any]:

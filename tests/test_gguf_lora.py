@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import struct
 import tempfile
 import unittest
@@ -911,6 +912,55 @@ class GGUFLoRAExportTests(unittest.TestCase):
                 self.path,
                 architecture="qwen3",
             )
+
+    def test_gate_controller_export_rejects_ambiguous_dir_and_loads_hf_cache_symlinks(
+        self,
+    ) -> None:
+        controller = self._controller(row_scale=False)
+
+        # Ambiguous directory with both gate_config.json and gate_controller/gate_config.json.
+        ambiguous = self.root / "ambiguous"
+        controller.save(ambiguous)
+        controller.save(ambiguous / "gate_controller")
+        with self.assertRaisesRegex(ValueError, "Ambiguous gate directory"):
+            export_gate_controller_to_gguf_lora(
+                ambiguous, self.path, architecture="qwen3", dtype="f32"
+            )
+        self.assertFalse(self.path.exists())
+
+        # HF Hub cache snapshot layout with symlinked regular blob files.
+        saved = self.root / "saved_gate"
+        controller.save(saved)
+        blobs = self.root / "blobs"
+        blobs.mkdir()
+        cfg_blob = blobs / ("c" * 64)
+        tensors_blob = blobs / ("d" * 64)
+        shutil.copyfile(saved / "gate_config.json", cfg_blob)
+        shutil.copyfile(saved / "gate_tensors.safetensors", tensors_blob)
+
+        direct_snap = self.root / "snapshots" / "rev_direct"
+        direct_snap.mkdir(parents=True)
+        (direct_snap / "gate_config.json").symlink_to(cfg_blob)
+        (direct_snap / "gate_tensors.safetensors").symlink_to(tensors_blob)
+
+        sidecar_snap = self.root / "snapshots" / "rev_sidecar"
+        sidecar_dir = sidecar_snap / "gate_controller"
+        sidecar_dir.mkdir(parents=True)
+        (sidecar_dir / "gate_config.json").symlink_to(cfg_blob)
+        (sidecar_dir / "gate_tensors.safetensors").symlink_to(tensors_blob)
+
+        for label, source in (
+            ("direct_hf_snapshot", direct_snap),
+            ("sidecar_hf_snapshot", sidecar_snap),
+        ):
+            with self.subTest(layout=label):
+                out_file = self.root / f"{label}.gguf"
+                manifest = export_gate_controller_to_gguf_lora(
+                    source, out_file, architecture="qwen3", dtype="f32"
+                )
+                meta, tensors = read_gguf_lora(manifest.path)
+                self.assertEqual(meta["heathen.gate.scorer"], "linear_probe")
+                self.assertEqual(len(tensors), 4)
 
     def test_gate_controller_row_scales_are_refit_or_dropped(self) -> None:
         controller = self._controller(row_scale=True)
