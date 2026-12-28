@@ -8,6 +8,15 @@ Heathen is derived from archived upstream [p-e-w/heretic](https://github.com/p-e
 preserved verbatim on branch `archived-upstream`). See [NOTICE](NOTICE) for full
 AGPL-3.0 Section 5(a) modification attribution.
 
+## [Unreleased]
+
+### Added
+- **Zero-Tax `GatedLoRA(inner_method="ara")`** (`heathen.modifiers.gated_lora`): Feeds rank-16 Procrustes-warm-started `ARA` deltas and gated fixed-magnitude row scaling `s(g) = 1 + g * (s - 1)` into `ConditionalGateController` so `g == 0.0` remains bit-for-bit identical to the stock model (`0.0000` KL) while `g == 1.0` matches ungated Fixed-Magnitude ARA across both PEFT-attached and standalone reloaded `gate_controller/` sidecars (with full v1 sidecar backward compatibility and `Linear4bit` support).
+- **Cross-layer anti-self-silencing gate modes** (`gate_mode = "per_layer" | "sticky_max" | "sensor"`, optional/auto `sensor_layer`): `sticky_max` latches the running maximum gate downstream so early edits never silence later layers (delivering a −76 pt OOD `JailbreakBench` swing on identical `Qwen/Qwen3-8B` weights: `96% → 20%` at `0.000000` benign KL and `Δ 0.0000` across `wikitext`, `arc_challenge`, `truthfulqa_mc2`, `piqa`, and `gsm8k`), while `sensor` drives all downstream layers from a single pre-edit sensor layer.
+
+### Changed
+- **Upgraded `zero-tax` recipe** (`heathen.recipes`, `heathen.studio_ui`): Now defaults to `GatedLoRA` with `inner_method = "ara"`, `gate_mode = "sticky_max"`, `token_mode = "last_prompt_token"`, `center_residuals = true`, `preserve_row_magnitudes = true`, and `lora_rank = 16`.
+
 ## [0.1.0] - 2026-12-28
 
 First public release of **Heathen (`heathen-llm`)**, completing Sprints 1–5 on top of archived `p-e-w/heretic` (`cd315cb`).

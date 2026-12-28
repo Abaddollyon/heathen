@@ -144,11 +144,11 @@ STUDIO_RECIPES: dict[str, dict[str, Any]] = {
         "name": "Zero-Tax (GatedLoRA)",
         "short_name": "Zero-Tax",
         "badge": "Zero Drift",
-        "modifier": "GatedLoRA",
+        "modifier": "GatedLoRA (ARA + sticky_max)",
         "modifier_plugin": "heathen.modifiers.gated_lora.GatedLoRA",
         "description": (
-            "Routes edits through an activation gate so everyday benign prompts pass "
-            "through untouched with near-zero capability tax."
+            "Routes rank-16 Fixed-Mag ARA edits through a sticky-max activation gate "
+            "so everyday benign prompts stay untouched at 0.0000 KL."
         ),
         "harvest_mode": "last_token",
     },

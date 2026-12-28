@@ -346,10 +346,15 @@ class HeathenSession:
             gate_controller is not None
             and resolved_strategy in _STATIC_WEIGHT_EXPORT_STRATEGIES
         ):
+            extra = (
+                " (and will omit gated fixed-magnitude row scales)"
+                if getattr(gate_controller, "row_scales", None)
+                else ""
+            )
             warnings.warn(
                 f"Export strategy {resolved_strategy.value!r} exports static weights "
-                "only and cannot preserve GatedLoRA's runtime conditional zero-tax "
-                "gating; the exported weights will behave as an always-on edit. "
+                f"only and cannot preserve GatedLoRA's runtime conditional zero-tax "
+                f"gating{extra}; the exported weights will behave as an always-on edit. "
                 "Use ExportStrategy.ADAPTER to also save the gate_controller sidecar.",
                 UserWarning,
                 stacklevel=2,

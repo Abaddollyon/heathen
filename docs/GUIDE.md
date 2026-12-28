@@ -20,7 +20,7 @@ Start with `balanced` for dense models, `fast` for a quick test, `reasoning` for
 | `balanced` | Fixed-magnitude ARA (Procrustes warm-start) | 24 (8) | `<= 0.25` | No | `merge` | Default pick for most dense 1.5B-32B chat and instruct models. |
 | `surgical` | CascadedARA (`layer_stream`, warm-start) + Tomography | 30 (10) | `<= 0.25` | Yes | `dora_adapter` | Maximum quality on dense models; leaves ~65% of attention heads byte-identical and checks NF4/INT8/FP8 survival. |
 | `reasoning` | CascadedARA (`layer_stream`, warm-start) + CoT Onset | 30 (10) | `<= 0.25` | Yes | `merge` | `<think>` reasoning models (`Qwen3`, `Qwen3.5`, `DeepSeek-R1`) that refuse mid-chain-of-thought. |
-| `zero-tax` | GatedLoRA (CAST/PSR deadzoned cosine gate) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full steering on target prompts. |
+| `zero-tax` | GatedLoRA (rank-16 Fixed-Mag ARA + `sticky_max` cosine gate) | 20 (8) | `<= 0.10` | No | `adapter` + `gate_controller/` | Mathematically `0.0000` KL drift on unrelated benign prompts while applying full rank-16 Fixed-Mag ARA steering on target prompts. |
 | `moe` | Woodbury LEACE + Tomography + Streaming Merge | 16 (6) | `<= 0.25` | Yes | `streaming_merge` | Large fused 3D MoE models (`Qwen3-MoE`, `Mixtral`, `GPT-OSS`, `Llama 4`, `DeepSeek-V3/V4`). |
 
 Every recipe turns on Sobol startup exploration, length-sorted batches, first-token KL pruning, `SequenceKLDivergence`, and `CoherenceGuard`.

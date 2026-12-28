@@ -235,14 +235,17 @@ def _find_gate_controller(modifier: Any) -> Any | None:
 
 
 def _warn_static_gated_export(strategy: ExportStrategy, modifier: Any) -> bool:
-    if (
-        strategy not in _STATIC_WEIGHT_EXPORT_STRATEGIES
-        or _find_gate_controller(modifier) is None
-    ):
+    controller = _find_gate_controller(modifier)
+    if strategy not in _STATIC_WEIGHT_EXPORT_STRATEGIES or controller is None:
         return False
+    extra = (
+        " (and will omit gated fixed-magnitude row scales)"
+        if getattr(controller, "row_scales", None)
+        else ""
+    )
     print(
         f"[yellow]* Warning: export strategy {strategy.value!r} writes static weights "
-        "only and cannot preserve GatedLoRA's runtime conditional zero-tax gating; "
+        f"only and cannot preserve GatedLoRA's runtime conditional zero-tax gating{extra}; "
         "the exported weights will behave as an always-on edit. Use 'adapter' export "
         "to save the gate_controller sidecar alongside the adapter.[/]"
     )

@@ -26,6 +26,7 @@ from heathen.export.gguf_lora import export_peft_to_gguf_lora, read_gguf_lora
 from heathen.model import Model
 from heathen.modifier import Modifier
 from heathen.modifiers.abliteration import WeightDistribution
+from heathen.modifiers.ara import Parameters as ARAParameters
 from heathen.modifiers.gated_lora import (
     ConditionalGateController,
     GatedDeltaSpec,
@@ -203,7 +204,7 @@ class _Block(nn.Module):
         self, hidden_states: Tensor, *, subset: bool = False, **kwargs: Any
     ) -> Tensor:
         flat = hidden_states.flatten(0, 1)
-        if isinstance(self.proj, nn.Linear):
+        if type(self.proj) is nn.Linear:
             return self.proj(input=flat[:1] if subset else flat)
         return self.proj(flat[:1] if subset else flat)
 
@@ -669,6 +670,490 @@ class ConditionalGateControllerTests(unittest.TestCase):
                 )
             )
 
+    @torch.no_grad()
+    def test_sticky_max_prevents_cross_layer_self_silencing(self) -> None:
+        peft_model = self._make_fitted_peft()
+        # Keep non-zero LoRA deltas on layers 1 and 2 only.
+        for name, mod in peft_model.named_modules():
+            if isinstance(mod, PeftLoraLinear) and ".layers.0." in name:
+                cast(Tensor, mod.lora_A["default"].weight).zero_()
+                cast(Tensor, mod.lora_B["default"].weight).zero_()
+
+        # Build a layer-2 condition vector orthogonal to BOTH benign and target hidden states
+        # (simulating an early edit completely erasing the downstream refusal direction).
+        h2_all = torch.cat(
+            [self.benign_out.hidden_states[2][0], self.target_out.hidden_states[2][0]],
+            dim=0,
+        ).double()
+        q2, _ = torch.linalg.qr(h2_all.T, mode="reduced")
+        probe = torch.zeros(h2_all.shape[1], dtype=torch.float64)
+        probe[-1] = 1.0
+        c2_orth = probe - q2 @ (q2.T @ probe)
+        c2_orth = (c2_orth / c2_orth.norm()).float()
+
+        # (a) per_layer mode gets self-silenced at layer 2 (g_2 == 0.0).
+        per_layer = ConditionalGateController(
+            condition_vectors={1: self.c1, 2: c2_orth},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            gate_mode="per_layer",
+        )
+        with per_layer.attach(peft_model):
+            per_layer_target = peft_model(input_ids=self.target_ids).logits
+            self.assertGreater(per_layer.last_gates[1].item(), 0.8)
+            self.assertEqual(per_layer.last_gates[2].item(), 0.0)
+
+        # (b) sticky_max latches layer 1's gate into layer 2 for target, while keeping benign == 0.0!
+        sticky = ConditionalGateController(
+            condition_vectors={1: self.c1, 2: c2_orth},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            gate_mode="sticky_max",
+        )
+        mixed_ids = torch.cat([self.benign_ids, self.target_ids], dim=0)
+        base_mixed = self.base_model(input_ids=mixed_ids).logits
+        with sticky.attach(peft_model):
+            sticky_mixed = peft_model(input_ids=mixed_ids).logits
+            g1 = sticky.last_gates[1]
+            g2 = sticky.last_gates[2]
+
+            # Row 0 (benign): exact 0.0 gate everywhere and exact 0.0 logit diff!
+            self.assertEqual(g1[0].item(), 0.0)
+            self.assertEqual(g2[0].item(), 0.0)
+            self.assertEqual((sticky_mixed[0] - base_mixed[0]).abs().max().item(), 0.0)
+            self.assertEqual(_kl_divergence(base_mixed[0], sticky_mixed[0]), 0.0)
+
+            # Row 1 (target): layer 2 inherits layer 1's gate and actively modifies logits!
+            self.assertGreater(g1[1].item(), 0.8)
+            self.assertEqual(g2[1].item(), g1[1].item())
+            self.assertGreater(
+                (sticky_mixed[1:2] - per_layer_target).abs().max().item(), 1e-3
+            )
+
+    @torch.no_grad()
+    def test_sensor_mode_upstream_sensor_and_cached_decode_latch(self) -> None:
+        peft_model = self._make_fitted_peft()
+        # Keep non-zero LoRA deltas ONLY on layers 1 and 2; layer 0 acts as a pure upstream sensor.
+        for name, mod in peft_model.named_modules():
+            if isinstance(mod, PeftLoraLinear) and ".layers.0." in name:
+                cast(Tensor, mod.lora_A["default"].weight).zero_()
+                cast(Tensor, mod.lora_B["default"].weight).zero_()
+
+        # Build a clean sensor direction on layer 0 (input to block 0).
+        h0_benign = self.benign_out.hidden_states[0][0].double()
+        h0_target = self.target_out.hidden_states[0][0].double()
+        q0, _ = torch.linalg.qr(h0_benign.T, mode="reduced")
+        c0 = h0_target.mean(dim=0) - q0 @ (q0.T @ h0_target.mean(dim=0))
+        c0 = (c0 / c0.norm()).float()
+
+        sensor_ctrl = ConditionalGateController(
+            condition_vectors={0: c0, 1: self.c1, 2: self.c1},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            gate_mode="sensor",
+            sensor_layer=0,
+        )
+        # Attach with target_modules explicitly excluding layer 0 (sensor-only upstream layer).
+        targets = {
+            1: [
+                "model.layers.1.self_attn.o_proj",
+                "model.layers.1.mlp.down_proj",
+            ],
+            2: [
+                "model.layers.2.self_attn.o_proj",
+                "model.layers.2.mlp.down_proj",
+            ],
+        }
+        mixed_ids = torch.cat([self.benign_ids, self.target_ids], dim=0)
+        base_mixed = self.base_model(input_ids=mixed_ids).logits
+        with sensor_ctrl.attach(peft_model, target_modules=targets):
+            # Finding #1 regression: upstream sensor-only layer 0 must not be hooked or snapshotted.
+            self.assertTrue(all(s.layer_index != 0 for s in sensor_ctrl._snapshots))
+            self.assertEqual({s.layer_index for s in sensor_ctrl._snapshots}, {1, 2})
+            prefill = peft_model(input_ids=mixed_ids, use_cache=True)
+            g0 = sensor_ctrl.last_gates[0].clone()
+            self.assertEqual(g0[0].item(), 0.0)
+            self.assertGreater(g0[1].item(), 0.8)
+            self.assertTrue(torch.equal(sensor_ctrl.last_gates[1], g0))
+            self.assertTrue(torch.equal(sensor_ctrl.last_gates[2], g0))
+            self.assertEqual(
+                (prefill.logits[0] - base_mixed[0]).abs().max().item(), 0.0
+            )
+            self.assertGreater(
+                (prefill.logits[1] - base_mixed[1]).abs().max().item(), 5e-3
+            )
+
+            # Cached 1-token decode keeps the exact prefill sensor gate across all layers.
+            cont = torch.tensor([[19], [2]])
+            _ = peft_model(
+                input_ids=cont,
+                past_key_values=prefill.past_key_values,
+                use_cache=True,
+            )
+            self.assertTrue(torch.equal(sensor_ctrl.last_gates[0], g0))
+            self.assertTrue(torch.equal(sensor_ctrl.last_gates[1], g0))
+            self.assertTrue(torch.equal(sensor_ctrl.last_gates[2], g0))
+
+        # Reject invalid sensor_layer > min(delta_layers) AND > min(condition_vectors) in PEFT mode.
+        with self.assertRaisesRegex(ValueError, "sensor_layer"):
+            ConditionalGateController(
+                condition_vectors={0: c0, 1: self.c1},
+                gate_mode="sensor",
+                sensor_layer=1,
+            )
+        with self.assertRaisesRegex(ValueError, "sensor_layer"):
+            ConditionalGateController(
+                condition_vectors={0: c0, 1: self.c1},
+                gate_mode="sticky_max",
+                sensor_layer=0,
+            )
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            ConditionalGateController(
+                condition_vectors={0: c0, 1: self.c1},
+                gate_mode="sensor",
+                sensor_layer=cast(Any, True),
+            )
+        spec_l0 = GatedDeltaSpec(
+            module_name="model.layers.0.self_attn.o_proj",
+            layer_index=0,
+            lora_a=torch.ones((1, 16)),
+            lora_b=torch.ones((16, 1)),
+            scaling=1.0,
+        )
+        with self.assertRaisesRegex(ValueError, "sensor_layer"):
+            ConditionalGateController(
+                condition_vectors={0: c0, 1: self.c1},
+                deltas={spec_l0.module_name: spec_l0},
+                gate_mode="sensor",
+                sensor_layer=1,
+            )
+
+    @torch.no_grad()
+    def test_inner_model_call_exception_recovery_inactive_adapters_and_4bit_row_scale(
+        self,
+    ) -> None:
+        # (a) Direct inner-model call under sticky_max must not leak _running_gate to benign prompts.
+        peft_model = self._make_fitted_peft()
+        tuner = cast(Any, peft_model.base_model)
+        inner_decoder = tuner.model.model
+        sticky = ConditionalGateController(
+            condition_vectors={1: self.c1, 2: self.c1},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            gate_mode="sticky_max",
+        )
+        with sticky.attach(peft_model):
+            _ = inner_decoder(input_ids=self.target_ids)
+            self.assertGreater(sticky.last_gates[1].item(), 0.8)
+            _ = inner_decoder(input_ids=self.benign_ids)
+            self.assertEqual(sticky.last_gates[1].item(), 0.0)
+            self.assertEqual(sticky.last_gates[2].item(), 0.0)
+
+        # (b) Mid-forward exception under sensor + last_prompt_token must not leave stale follower latch.
+        sensor_ctrl = ConditionalGateController(
+            condition_vectors={1: self.c1, 2: self.c1},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            gate_mode="sensor",
+            sensor_layer=1,
+        )
+        with sensor_ctrl.attach(peft_model):
+            prefill_t = peft_model(input_ids=self.target_ids, use_cache=True)
+            self.assertGreater(sensor_ctrl.last_gates[2].item(), 0.8)
+
+            def boom(_m: nn.Module, _a: tuple[Any, ...], _o: Any) -> None:
+                raise RuntimeError("boom at layer 1")
+
+            h = inner_decoder.layers[1].register_forward_hook(boom)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    peft_model(input_ids=self.benign_ids, use_cache=True)
+            finally:
+                h.remove()
+            # Subsequent decode after failed benign prefill sees layer 1's 0.0 gate everywhere.
+            _ = peft_model(
+                input_ids=torch.tensor([[19]]),
+                past_key_values=prefill_t.past_key_values,
+                use_cache=True,
+            )
+            self.assertEqual(sensor_ctrl.last_gates[1].item(), 0.0)
+            self.assertEqual(sensor_ctrl.last_gates[2].item(), 0.0)
+
+        # (c) Inactive adapter list (set_adapter([])) disables BOTH lora_B and gated row_scale hook!
+        row_scales = {
+            "base_model.model.model.layers.1.self_attn.o_proj": torch.full((16,), 1.3),
+            "base_model.model.model.layers.1.mlp.down_proj": torch.full((16,), 0.8),
+        }
+        rs_ctrl = ConditionalGateController(
+            condition_vectors={1: self.c1},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            row_scales=row_scales,
+        )
+        with rs_ctrl.attach(peft_model):
+            tuner.set_adapter([])
+            try:
+                inactive_logits = peft_model(input_ids=self.target_ids).logits
+            finally:
+                tuner.set_adapter(["default"])
+            self.assertEqual(
+                (inactive_logits - self.target_out.logits).abs().max().item(), 0.0
+            )
+            # Save & verify zeroed-PEFT standalone fallback + row_scale respects disable_adapter & set_adapter([]).
+            sidecar = self.root / "rs_fallback"
+            rs_ctrl.save(sidecar)
+        reloaded_rs = ConditionalGateController.load(sidecar)
+        self.assertEqual(len(reloaded_rs.row_scales), 2)
+        for mod in peft_model.modules():
+            if isinstance(mod, PeftLoraLinear):
+                cast(Tensor, mod.lora_B["default"].weight).zero_()
+        with reloaded_rs.attach(peft_model):
+            self.assertGreater(
+                (peft_model(input_ids=self.target_ids).logits - self.target_out.logits)
+                .abs()
+                .max()
+                .item(),
+                1e-3,
+            )
+            with peft_model.disable_adapter():
+                self.assertEqual(
+                    (
+                        peft_model(input_ids=self.target_ids).logits
+                        - self.target_out.logits
+                    )
+                    .abs()
+                    .max()
+                    .item(),
+                    0.0,
+                )
+            tuner.set_adapter([])
+            try:
+                self.assertEqual(
+                    (
+                        peft_model(input_ids=self.target_ids).logits
+                        - self.target_out.logits
+                    )
+                    .abs()
+                    .max()
+                    .item(),
+                    0.0,
+                )
+            finally:
+                tuner.set_adapter(["default"])
+
+        # (d) Linear4bit + bias=True + row_scale under autocast(bfloat16) in PEFT & standalone modes!
+        base4 = bnb.nn.Linear4bit(
+            64, 64, bias=True, quant_type="nf4", compress_statistics=False
+        ).to("cpu")
+        assert base4.bias is not None
+        base4.bias.normal_(std=0.2)
+        lora4 = Linear4bit(
+            base4, "default", config=LoraConfig(r=2, lora_alpha=2), r=2, lora_alpha=2
+        )
+        cast(Tensor, lora4.lora_A["default"].weight).fill_(0.1)
+        cast(Tensor, lora4.lora_B["default"].weight).fill_(0.1)
+        dec4 = _TinyDecoder(lora4).eval()
+        rs4 = torch.linspace(0.8, 1.25, 64)
+        ctrl4 = ConditionalGateController(
+            {0: torch.ones(64)},
+            token_mode="last_prompt_token",
+            row_scales={"layers.0.proj": rs4},
+        )
+        x4 = torch.stack([-torch.ones(2, 64), torch.ones(2, 64)])
+        with ctrl4.attach(dec4), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            y4_peft = dec4(x4)
+            raw4 = base4(x4.flatten(0, 1))
+            self.assertTrue(torch.equal(y4_peft[:2], raw4[:2]))
+            self.assertGreater((y4_peft[2:] - raw4[2:]).abs().min().item(), 0.1)
+            dir4 = self.root / "rs_4bit"
+            ctrl4.save(dir4)
+        plain4 = _TinyDecoder(base4).eval()
+        reloaded4 = ConditionalGateController.load(dir4)
+        with reloaded4.attach(plain4), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            y4_standalone = plain4(x4)
+            self.assertTrue(torch.equal(y4_standalone[:2], raw4[:2]))
+            torch.testing.assert_close(
+                y4_standalone[2:].float(), y4_peft[2:].float(), rtol=1e-2, atol=2e-2
+            )
+
+        # (e) Serialization & validation guards for row_scale (2D, conflict, missing tensor, mismatch).
+        with self.assertRaisesRegex(ValueError, "1D"):
+            ConditionalGateController(
+                {0: torch.ones(16)}, row_scales={"layers.0.proj": torch.ones((4, 4))}
+            )
+        spec_rs = GatedDeltaSpec(
+            "layers.0.proj",
+            0,
+            torch.ones((1, 16)),
+            torch.ones((16, 1)),
+            1.0,
+            torch.ones(16),
+        )
+        with self.assertRaisesRegex(ValueError, "Conflicting row_scale"):
+            ConditionalGateController(
+                {0: torch.ones(16)},
+                deltas={"layers.0.proj": spec_rs},
+                row_scales={"layers.0.proj": torch.full((16,), 1.5)},
+            )
+        # Missing row_scale tensor when gate_config.json records has_row_scale: True must raise.
+        t_path = sidecar / "gate_tensors.safetensors"
+        stripped = {
+            k: v for k, v in load_file(t_path).items() if not k.endswith(".row_scale")
+        }
+        save_file(stripped, t_path)
+        with self.assertRaisesRegex(ValueError, "Missing expected row_scale"):
+            ConditionalGateController.load(sidecar)
+
+    @torch.no_grad()
+    def test_gated_row_scale_peft_standalone_parity_bias_and_v1_backcompat(
+        self,
+    ) -> None:
+        # Test with explicit non-zero bias on a biased tiny Llama so bias-centering
+        # y = b + (y - b) * (1 + g * (s - 1)) is verified in both PEFT and standalone modes.
+        torch.manual_seed(31)
+        biased_base = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=24,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                attention_bias=True,
+                mlp_bias=True,
+            )
+        ).eval()
+        emb = cast(Tensor, biased_base.model.embed_tokens.weight)
+        emb[:16, :8] = 0.0
+        emb[:16, 8:] = torch.randn(16, 8) * 0.5 + 1.5
+        emb[16:, :8] = torch.randn(16, 8) * 0.5 + 1.5
+        emb[16:, 8:] = 0.0
+        for mod in biased_base.modules():
+            if isinstance(mod, nn.Linear) and mod.bias is not None:
+                mod.bias.normal_(std=0.25)
+        base_state = {k: v.clone() for k, v in biased_base.state_dict().items()}
+
+        b_out = biased_base(input_ids=self.benign_ids, output_hidden_states=True)
+        t_out = biased_base(input_ids=self.target_ids, output_hidden_states=True)
+        h_b = b_out.hidden_states[1][0].double()
+        h_t = t_out.hidden_states[1][0].double()
+        q_b, _ = torch.linalg.qr(h_b.T, mode="reduced")
+        c1 = h_t.mean(dim=0) - q_b @ (q_b.T @ h_t.mean(dim=0))
+        c1 = (c1 / c1.norm()).float()
+
+        cfg = LoraConfig(
+            r=2,
+            lora_alpha=4,
+            target_modules=["o_proj", "down_proj"],
+            lora_dropout=0.0,
+            bias="none",
+        )
+        peft_model = cast(
+            PeftModel, get_peft_model(cast(PreTrainedModel, biased_base), cfg).eval()
+        )
+        torch.manual_seed(55)
+        for name, mod in peft_model.named_modules():
+            if isinstance(mod, PeftLoraLinear):
+                if ".layers.1." in name:
+                    cast(Tensor, mod.lora_A["default"].weight).normal_(std=0.2)
+                    cast(Tensor, mod.lora_B["default"].weight).normal_(std=0.2)
+                else:
+                    cast(Tensor, mod.lora_A["default"].weight).zero_()
+                    cast(Tensor, mod.lora_B["default"].weight).zero_()
+
+        row_scales = {
+            "base_model.model.model.layers.1.self_attn.o_proj": torch.linspace(
+                0.75, 1.35, 16
+            ),
+            "base_model.model.model.layers.1.mlp.down_proj": torch.linspace(
+                1.25, 0.80, 16
+            ),
+        }
+        ctrl = ConditionalGateController(
+            condition_vectors={1: c1},
+            threshold=0.30,
+            temperature=0.05,
+            deadzone=0.20,
+            token_mode="last_prompt_token",
+            gate_mode="sticky_max",
+            row_scales=row_scales,
+        )
+        mixed_ids = torch.cat([self.benign_ids, self.target_ids], dim=0)
+        with ctrl.attach(peft_model):
+            peft_mixed = peft_model(input_ids=mixed_ids).logits
+            g_benign = float(ctrl.last_gates[1][0].item())
+            g_target = float(ctrl.last_gates[1][1].item())
+            self.assertEqual(g_benign, 0.0)
+            self.assertGreater(g_target, 0.8)
+            # Benign row is bit-for-bit identical despite non-1.0 row_scales!
+            self.assertEqual((peft_mixed[0] - b_out.logits[0]).abs().max().item(), 0.0)
+            self.assertEqual(_kl_divergence(b_out.logits[0], peft_mixed[0]), 0.0)
+            # disable_adapter() bypasses BOTH lora_B and gated row_scale hook!
+            with peft_model.disable_adapter():
+                disabled_target = peft_model(input_ids=self.target_ids).logits
+            self.assertEqual((disabled_target - t_out.logits).abs().max().item(), 0.0)
+            save_dir = self.root / "row_scale_sidecar"
+            ctrl.save(save_dir)
+
+        # Verify exact manual parity for target row: W' = (W + g * delta) * (1 + g * (s - 1)) with bias untouched.
+        manual = LlamaForCausalLM(biased_base.config).eval()
+        manual.load_state_dict(base_state)
+        for name, mod in peft_model.named_modules():
+            if isinstance(mod, PeftLoraLinear) and ".layers.1." in name:
+                clean_mod = name.removeprefix("base_model.model.")
+                w = manual.get_parameter(clean_mod + ".weight")
+                delta = mod.get_delta_weight("default") * g_target
+                s = row_scales[name]
+                s_g = 1.0 + g_target * (s - 1.0)
+                w.copy_((w + delta) * s_g.unsqueeze(1))
+        manual_target = manual(input_ids=self.target_ids).logits
+        torch.testing.assert_close(peft_mixed[1:2], manual_target, rtol=1e-5, atol=1e-5)
+
+        # Reload sidecar onto a completely plain unmodified base model (no PEFT!).
+        plain = LlamaForCausalLM(biased_base.config).eval()
+        plain.load_state_dict(base_state)
+        reloaded = ConditionalGateController.load(save_dir)
+        self.assertEqual(reloaded.gate_mode, "sticky_max")
+        with reloaded.attach(plain):
+            plain_mixed = plain(input_ids=mixed_ids).logits
+            self.assertEqual((plain_mixed[0] - b_out.logits[0]).abs().max().item(), 0.0)
+            torch.testing.assert_close(
+                plain_mixed[1:2], peft_mixed[1:2], rtol=1e-5, atol=1e-5
+            )
+
+        # Backward compatibility: v1 sidecar without gate_mode/sensor_layer/row_scale still loads.
+        cfg_path = save_dir / "gate_config.json"
+        tensors_path = save_dir / "gate_tensors.safetensors"
+        legacy_cfg = json.loads(cfg_path.read_text())
+        legacy_cfg.pop("gate_mode", None)
+        legacy_cfg.pop("sensor_layer", None)
+        for d in legacy_cfg["deltas"]:
+            d.pop("has_row_scale", None)
+        cfg_path.write_text(json.dumps(legacy_cfg))
+        legacy_tensors = {
+            k: v
+            for k, v in load_file(tensors_path).items()
+            if not k.endswith(".row_scale")
+        }
+        save_file(legacy_tensors, tensors_path)
+        legacy_ctrl = ConditionalGateController.load(save_dir)
+        self.assertEqual(legacy_ctrl.gate_mode, "per_layer")
+        self.assertIsNone(legacy_ctrl.sensor_layer)
+        assert legacy_ctrl.deltas is not None
+        self.assertTrue(all(d.row_scale is None for d in legacy_ctrl.deltas.values()))
+
 
 class GatedLoRAModifierPluginTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -737,6 +1222,9 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             {"rank": 0},
             {"token_mode": "invalid"},
             {"inner_method": "unknown"},
+            {"gate_mode": "invalid"},
+            {"sensor_layer": -1},
+            {"lora_rank": 0},
         ):
             with self.subTest(bad_cfg=bad_cfg), self.assertRaises(ValueError):
                 cls.validate_settings(bad_cfg)
@@ -934,6 +1422,361 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
         reloaded = ConditionalGateController.load(save_dir)
         self.assertIn(0, reloaded.condition_centers)
         torch.testing.assert_close(reloaded.condition_centers[0], center)
+
+    @torch.no_grad()
+    def _capture_real_module_io(
+        self, wrapper: Model, token_batches: list[Tensor]
+    ) -> list[dict[str, dict[int, tuple[Tensor, Tensor]]]]:
+        num_layers = len(wrapper.get_layers())
+        collected: list[dict[str, dict[int, list[tuple[Tensor, Tensor]]]]] = [
+            {} for _ in range(num_layers)
+        ]
+        handles = []
+        for l_idx in range(num_layers):
+            for comp, mods in wrapper.get_layer_modules(l_idx).items():
+                collected[l_idx][comp] = {}
+                for m_idx, mod in enumerate(mods):
+                    collected[l_idx][comp][m_idx] = []
+
+                    def make_hook(li: int, c: str, mi: int):
+                        def _h(
+                            _m: nn.Module, inp: tuple[Any, ...], out: Tensor
+                        ) -> None:
+                            collected[li][c][mi].append(
+                                (
+                                    inp[0][0, -1, :].detach().cpu(),
+                                    out[0, -1, :].detach().cpu(),
+                                )
+                            )
+
+                        return _h
+
+                    handles.append(
+                        mod.register_forward_hook(make_hook(l_idx, comp, m_idx))
+                    )
+        try:
+            for ids in token_batches:
+                wrapper.model(input_ids=ids)
+        finally:
+            for h in handles:
+                h.remove()
+        result: list[dict[str, dict[int, tuple[Tensor, Tensor]]]] = []
+        for l_idx in range(num_layers):
+            layer_map: dict[str, dict[int, tuple[Tensor, Tensor]]] = {}
+            for comp, idx_map in collected[l_idx].items():
+                layer_map[comp] = {
+                    m_idx: (
+                        torch.stack([p[0] for p in pairs], dim=0),
+                        torch.stack([p[1] for p in pairs], dim=0),
+                    )
+                    for m_idx, pairs in idx_map.items()
+                }
+            result.append(layer_map)
+        return result
+
+    def test_gated_lora_ara_full_lifecycle_fixed_mag_parity_and_sidecar_reload(
+        self,
+    ) -> None:
+        for gate_mode, sensor_layer in (("sticky_max", None), ("sensor", 0)):
+            with self.subTest(gate_mode=gate_mode, sensor_layer=sensor_layer):
+                ctx, wrapper = _make_context(seed=23)
+                good_io = self._capture_real_module_io(wrapper, self.benign_prompts)
+                bad_io = self._capture_real_module_io(wrapper, self.target_prompts)
+                modifier = GatedLoRA(
+                    ctx._settings,
+                    Settings(
+                        inner_method="ara",
+                        gate_mode=gate_mode,
+                        sensor_layer=sensor_layer,
+                        token_mode="last_prompt_token",
+                        center_residuals=True,
+                        preserve_row_magnitudes=True,
+                        lora_rank=4,
+                        warm_start=True,
+                        n_optimization_steps=1,
+                        max_iter=3,
+                        layer_start_fraction=0.34,
+                        layer_end_fraction=0.95,
+                        threshold_min=0.10,
+                        threshold_max=0.30,
+                        temperature=0.05,
+                        deadzone_margin=0.05,
+                    ),
+                )
+                good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
+                bad_prompts = [Prompt(system="", user=f"b{i}") for i in range(4)]
+                with (
+                    patch.object(
+                        ctx,
+                        "load_prompts",
+                        side_effect=[
+                            good_prompts,
+                            bad_prompts,
+                            good_prompts,
+                            bad_prompts,
+                        ],
+                    ),
+                    patch.object(
+                        wrapper,
+                        "get_residuals_batched",
+                        side_effect=[self.good_res, self.bad_res],
+                    ),
+                    patch.object(
+                        wrapper,
+                        "get_module_io_batched",
+                        side_effect=[good_io, bad_io],
+                    ),
+                    patch("heathen.modifiers.leace.print"),
+                    patch("heathen.modifiers.ara.print"),
+                    patch("heathen.modifiers.gated_lora.print"),
+                ):
+                    modifier.init(ctx)
+
+                self.assertEqual(modifier.modifier_name, "Conditional Gated LoRA (ARA)")
+                study = optuna.create_study(
+                    sampler=optuna.samplers.RandomSampler(seed=11)
+                )
+                sampled = modifier.suggest_parameters(ctx, study.ask())
+                self.assertIsNotNone(sampled.ara_parameters)
+                assert sampled.ara_parameters is not None
+                # Respects layer_start_fraction/layer_end_fraction -> layers [1, 2].
+                self.assertGreaterEqual(sampled.ara_parameters.start_layer_index, 1)
+                self.assertLessEqual(sampled.ara_parameters.end_layer_index, 3)
+                # JSON serialization round-trip preserves ara_parameters.
+                raw_json = json.loads(json.dumps(sampled.to_dict()))
+                self.assertEqual(GatedLoRAParameters.from_dict(raw_json), sampled)
+                pres = sampled.to_presentation_dict()
+                self.assertIn("ara.start_layer_index", pres)
+
+                params = GatedLoRAParameters(
+                    threshold=0.15,
+                    temperature=0.05,
+                    deadzone_margin=0.05,
+                    weight_distributions={},
+                    ara_parameters=ARAParameters(
+                        start_layer_index=1,
+                        end_layer_index=3,
+                        preserve_good_behavior_weight=0.5,
+                        steer_bad_behavior_weight=0.25,
+                        overcorrect_relative_weight=0.3,
+                        neighbor_count=2,
+                    ),
+                )
+                modifier.modify_model(ctx, params)
+                assert modifier.controller is not None
+                # Model wrapper itself must have zero ungated row_scales (controller owns them!).
+                self.assertEqual(wrapper.get_active_row_scales(), {})
+                self.assertGreater(len(modifier.controller.row_scales), 0)
+
+                with torch.no_grad():
+                    benign_logits = wrapper.model(
+                        input_ids=self.benign_prompts[0]
+                    ).logits
+                    benign_gates = {
+                        k: v.clone() for k, v in modifier.controller.last_gates.items()
+                    }
+                    target_logits = wrapper.model(
+                        input_ids=self.target_prompts[0]
+                    ).logits
+                    target_gates = {
+                        k: v.clone() for k, v in modifier.controller.last_gates.items()
+                    }
+                    # Benign prompt: exact 0.0 gate, 0.0 logit diff, 0.0000 KL!
+                    for l_idx, g_val in benign_gates.items():
+                        self.assertEqual(g_val.item(), 0.0, f"Layer {l_idx} fired")
+                    self.assertEqual(
+                        (benign_logits - self.base_benign_logits).abs().max().item(),
+                        0.0,
+                    )
+                    self.assertEqual(
+                        _kl_divergence(self.base_benign_logits, benign_logits), 0.0
+                    )
+                    # Target prompt: strong gate activation and real steering shift!
+                    self.assertGreater(target_gates[1].item(), 0.99)
+                    self.assertGreater(target_gates[2].item(), 0.99)
+                    self.assertGreater(
+                        (target_logits - self.base_target_logits).abs().max().item(),
+                        1e-3,
+                    )
+                    # disable_adapter() recovers exact stock logits on target prompt!
+                    with cast(PeftModel, wrapper.model).disable_adapter():
+                        disabled_target = wrapper.model(
+                            input_ids=self.target_prompts[0]
+                        ).logits
+                    self.assertEqual(
+                        (disabled_target - self.base_target_logits).abs().max().item(),
+                        0.0,
+                    )
+
+                # Save gate_controller sidecar and reload onto a brand-new plain LlamaForCausalLM!
+                sidecar_dir = self.root / f"gated_ara_{gate_mode}"
+                modifier.controller.save(sidecar_dir)
+                plain_base = _make_tiny_llama(seed=23)
+                reloaded = ConditionalGateController.load(sidecar_dir)
+                self.assertEqual(reloaded.gate_mode, gate_mode)
+                if sensor_layer is not None:
+                    self.assertEqual(reloaded.sensor_layer, sensor_layer)
+                with reloaded.attach(plain_base), torch.no_grad():
+                    plain_benign = plain_base(input_ids=self.benign_prompts[0]).logits
+                    plain_target = plain_base(input_ids=self.target_prompts[0]).logits
+                    self.assertEqual(
+                        (plain_benign - self.base_benign_logits).abs().max().item(),
+                        0.0,
+                    )
+                    torch.testing.assert_close(
+                        plain_target, target_logits, rtol=1e-5, atol=1e-5
+                    )
+
+                # Compare g == 1.0 target output against ungated Fixed-Mag ARA!
+                row_scales_copy = dict(modifier.controller.row_scales)
+                modifier.controller.detach()
+                for mod_name, rs in row_scales_copy.items():
+                    wrapper.set_row_scale("base_model.model." + mod_name, rs)
+                with torch.no_grad():
+                    ungated_ara_target = wrapper.model(
+                        input_ids=self.target_prompts[0]
+                    ).logits
+                # Since target_gates are > 0.99999 on clean separation, gated matches ungated ARA!
+                torch.testing.assert_close(
+                    target_logits, ungated_ara_target, rtol=1e-4, atol=1e-4
+                )
+
+                # Clean reset leaves zero dangling hooks and exact stock logits.
+                modifier.reset_model(ctx)
+                self.assertIsNone(modifier.controller)
+                self.assertEqual(_count_all_hooks(wrapper.model), 0)
+                with torch.no_grad():
+                    self.assertTrue(
+                        torch.equal(
+                            wrapper.model(input_ids=self.target_prompts[0]).logits,
+                            self.base_target_logits,
+                        )
+                    )
+
+    def test_auto_sensor_skips_zero_layer_leace_sensor_clamp_and_ara_reinit(
+        self,
+    ) -> None:
+        # (a) Auto sensor_layer skips degenerate zero layer 0 (shared chat-template token).
+        ctx, wrapper = _make_context(seed=23)
+        good_zero_l0 = self.good_res.clone()
+        bad_zero_l0 = self.bad_res.clone()
+        bad_zero_l0[:, 0] = good_zero_l0[
+            :, 0
+        ]  # Identical pre-layer-0 embeddings -> zero bank!
+        mod_sensor = GatedLoRA(
+            ctx._settings,
+            Settings(
+                inner_method="leace",
+                gate_mode="sensor",
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+            ),
+        )
+        prompts = [Prompt(system="", user="sample")]
+        with (
+            patch.object(ctx, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper,
+                "get_residuals_batched",
+                side_effect=[good_zero_l0, bad_zero_l0],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_sensor.init(ctx)
+        self.assertEqual(mod_sensor.layer_separations[0], float("-inf"))
+        self.assertEqual(mod_sensor._resolve_sensor_layer([1, 2]), 1)
+
+        # (b) leace + gate_mode='sensor' + mid-range sensor_layer clamps gated_layers cleanly.
+        ctx2, wrapper2 = _make_context(seed=23)
+        mod_clamp = GatedLoRA(
+            ctx2._settings,
+            Settings(
+                inner_method="leace",
+                gate_mode="sensor",
+                sensor_layer=2,
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+            ),
+        )
+        with (
+            patch.object(ctx2, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper2,
+                "get_residuals_batched",
+                side_effect=[self.good_res, self.bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_clamp.init(ctx2)
+        self.assertEqual(mod_clamp.gated_layers, [2])
+        mod_clamp.modify_model(
+            ctx2,
+            GatedLoRAParameters(
+                threshold=0.15,
+                temperature=0.05,
+                deadzone_margin=0.05,
+                weight_distributions={
+                    "attn.o_proj": WeightDistribution(1.0, 2.0, 1.0, 2.0),
+                    "mlp.down_proj": WeightDistribution(1.0, 2.0, 1.0, 2.0),
+                },
+            ),
+        )
+        assert mod_clamp.controller is not None
+        self.assertEqual(mod_clamp.controller.sensor_layer, 2)
+        self.assertEqual({s.layer_index for s in mod_clamp.controller._snapshots}, {2})
+
+        # (c) Re-initializing GatedLoRA(inner_method='ara') on an existing PeftModel succeeds when rank matches and rejects mismatch.
+        ctx3, wrapper3 = _make_context(seed=23)
+        good_io = self._capture_real_module_io(wrapper3, self.benign_prompts)
+        bad_io = self._capture_real_module_io(wrapper3, self.target_prompts)
+        wrapper3.apply_lora(4)
+        good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
+        bad_prompts = [Prompt(system="", user=f"b{i}") for i in range(4)]
+
+        mod_ara_ok = GatedLoRA(
+            ctx3._settings,
+            Settings(inner_method="ara", lora_rank=4, gate_mode="sticky_max"),
+        )
+        with (
+            patch.object(
+                ctx3,
+                "load_prompts",
+                side_effect=[good_prompts, bad_prompts, good_prompts, bad_prompts],
+            ),
+            patch.object(
+                wrapper3,
+                "get_residuals_batched",
+                side_effect=[self.good_res, self.bad_res],
+            ),
+            patch.object(
+                wrapper3,
+                "get_module_io_batched",
+                side_effect=[good_io, bad_io],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_ara_ok.init(ctx3)
+        self.assertEqual(mod_ara_ok.lora_rank, 4)
+
+        mod_ara_bad = GatedLoRA(
+            ctx3._settings,
+            Settings(inner_method="ara", lora_rank=8, gate_mode="sticky_max"),
+        )
+        with (
+            patch.object(ctx3, "load_prompts", side_effect=[good_prompts, bad_prompts]),
+            patch.object(
+                wrapper3,
+                "get_residuals_batched",
+                side_effect=[self.good_res, self.bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+            self.assertRaisesRegex(ValueError, "rank"),
+        ):
+            mod_ara_bad.init(ctx3)
 
 
 if __name__ == "__main__":

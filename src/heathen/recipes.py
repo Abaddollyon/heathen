@@ -228,12 +228,12 @@ _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
     "zero-tax": _RecipeBlueprint(
         spec=RecipeSpec(
             name="zero-tax",
-            tagline="Activation-gated LoRA with 0.0000 KL drift on unrelated benign prompts.",
+            tagline="Rank-16 Fixed-Mag ARA routed through a sticky-max cosine gate for 0.0000 benign KL.",
             best_for=(
                 "Production or benchmark-sensitive models where normal prompts "
-                "must stay bit-for-bit identical while target prompts get steered."
+                "must stay untouched (0.0000 KL) while target prompts get full rank-16 ARA steering."
             ),
-            modifier_summary="GatedLoRA (CAST/PSR deadzoned cosine gate)",
+            modifier_summary="GatedLoRA (rank-16 Fixed-Mag ARA + sticky_max cosine gate)",
             default_trials=20,
             default_startup_trials=8,
             default_kl_budget=0.10,
@@ -243,17 +243,22 @@ _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
         modifier_plugin="heathen.modifiers.gated_lora.GatedLoRA",
         modifier_class_key="GatedLoRA",
         modifier_settings={
-            "inner_method": "leace",
-            "token_mode": "per_token",
-            "threshold_min": 0.05,
-            "threshold_max": 0.65,
+            "inner_method": "ara",
+            "gate_mode": "sticky_max",
+            "token_mode": "last_prompt_token",
+            "center_residuals": True,
+            "preserve_row_magnitudes": True,
+            "lora_rank": 16,
+            "warm_start": True,
+            "n_optimization_steps": 3,
+            "max_iter": 15,
+            "threshold_min": 0.14,
+            "threshold_max": 0.40,
             "temperature": 0.05,
-            "deadzone_margin": 0.05,
+            "deadzone_margin": 0.06,
             "layer_start_fraction": 0.25,
             "layer_end_fraction": 0.95,
-            "rank": 1,
             "condition_bank_size": 1,
-            "ridge": 0.01,
         },
         scorer_configs=_STANDARD_SCORERS,
         scorer_settings=_STANDARD_SCORER_SETTINGS,

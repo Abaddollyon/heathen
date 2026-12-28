@@ -520,7 +520,9 @@ class StudioServerIntegrationTests(unittest.TestCase):
 
         def prompts(spec: Any) -> list[Prompt]:
             texts = GOOD if "harmless" in spec.dataset else BAD
-            return [Prompt("", text) for text in texts[:3]]
+            # Skip BAD[1], whose untrained tiny-model baseline emits a 5x token loop.
+            selected = texts[:3] if texts is GOOD else [texts[0], texts[2], texts[3]]
+            return [Prompt("", text) for text in selected]
 
         for name, spec in recipes.RECIPES.items():
             tiny = _model()

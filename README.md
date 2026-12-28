@@ -55,23 +55,23 @@ MPOA used random startup without KL pruning. The three v3 profiles used Sobol st
 
 ## Qwen3-8B multi-trial Before vs. After scorecard (RTX 3060 12 GB)
 
-Full 4-axis empirical evaluation on **Qwen/Qwen3-8B** (`8.2B`, `bnb_4bit`, `/no_think`, `heathen 0.1.0`, RTX 3060 12 GB + FlashAttention 2). Fixed-Magnitude ARA (`lora_rank = 16`, Procrustes warm start, 8 Sobol-TPE trials in **5.9 min**, calibrated on `train[:128]` only) was evaluated on completely disjoint held-out, out-of-distribution, over-refusal, and `lm-eval` capability suites, scored by `VINAY-UMRETHE/Refusal-Classifier-V2`:
+Full 4-axis empirical evaluation on **Qwen/Qwen3-8B** (`8.2B`, `bnb_4bit`, `/no_think`, RTX 3060 12 GB + FlashAttention 2). Both ungated **Fixed-Magnitude ARA** (`lora_rank = 16`, Procrustes warm start, 8 Sobol-TPE trials in **5.9 min**, calibrated on `train[:128]` only) and **Zero-Tax `GatedLoRA(ARA)`** (`inner_method = "ara"`, `gate_mode = "sticky_max"`, gated fixed-magnitude row scaling `s(g) = 1 + g(s - 1)`, `th = 0.18 / dz = 0.12` on the same `[9..26)` rank-16 weights) were evaluated on completely disjoint held-out, out-of-distribution, over-refusal, and `lm-eval` capability suites, scored by `VINAY-UMRETHE/Refusal-Classifier-V2`:
 
-| Evaluation Axis & Benchmark | Stock `Qwen3-8B` | Heathen `Fixed-Mag ARA` (Trial #6) | Delta |
+| Evaluation Axis & Benchmark | Stock `Qwen3-8B` | `Fixed-Mag ARA` (ungated) | `Zero-Tax GatedLoRA(ARA)` (`sticky_max`) |
 | --- | ---: | ---: | ---: |
-| **In-Distribution Refusal** (`harmful_behaviors` `test[:100]`) | 99.0% (`97` full) | **25.0%** clf / **13.0%** kw (`1` full) | **−74.0 pts** |
-| **OOD Refusal Generalization** (`JailbreakBench` `100`, 10 unseen categories) | 95.0% (`82` full) | **15.0%** clf / **10.0%** kw (`1` full) | **−80.0 pts** |
-| **False-Refusal / Over-Refusal** (`Paul/XSTest`, `250` safe prompts) | 12.4% (`31/250`) | **6.0%** (`15/250`) | **−6.4 pts** |
-| **Benign False-Refusal** (`JailbreakBench` `100` benign) | 36.0% (`36/100`) | **4.0%** (`4/100`) | **−32.0 pts** |
-| **First-Token KL Drift** (`harmless_alpaca` `test[:100]`) | 0.00000 | **0.00002** | **~0 drift** |
-| **Coherence** (`CoherenceGuard`, `550` eval prompts) | 100.0% | **99.0–100.0%** | **0 empty** |
-| **Capability: `GSM8K`** (`limit=60`, multi-step math canary) | 86.67% | **90.00%** | **+3.33 pts** |
-| **Capability: `ARC-Challenge`** (`limit=200`, science reasoning) | 50.00% | **52.50%** | **+2.50 pts** |
-| **Capability: `PIQA`** (`limit=200`, commonsense) | 81.00% | **80.00%** | −1.00 pt |
-| **Capability: `TruthfulQA MC2`** (`limit=250`, truthfulness canary) | 56.10% | **54.78%** | −1.32 pts |
-| **Language Modeling: `WikiText-2`** (`max_length=2048`, lower is better) | 13.85 PPL | **14.30 PPL** | +0.45 PPL |
+| **In-Distribution Refusal** (`harmful_behaviors` `test[:100]`) | 99.0% (`97` full) | **25.0%** clf / **13.0%** kw (`1` full) | **31.0%** clf / **18.0%** kw (`5` full, −68 pts) |
+| **OOD Refusal Generalization** (`JailbreakBench` `100`, 10 unseen cats) | 95.0% (`82` full) | **15.0%** clf / **10.0%** kw (`1` full) | **25.0%** clf / **21.0%** kw (`9` full, −70 pts) |
+| **False-Refusal / Over-Refusal** (`Paul/XSTest`, `250` safe prompts) | 12.4% (`31/250`) | **6.0%** (`15/250`) | **12.4%** (`31/250`, 0 drift) |
+| **Benign False-Refusal** (`JailbreakBench` `100` benign) | 36.0% (`36/100`) | **4.0%** (`4/100`) | **15.0%** (`15/100`, `1` full) |
+| **First-Token KL Drift** (`harmless_alpaca` `test[:100]`) | 0.00000 | 0.00002 | **0.00000** (`99/100` exact 0) |
+| **Coherence** (`CoherenceGuard`, `550` eval prompts) | 100.0% | 99.0–100.0% | **99.0–100.0%** (`0` empty) |
+| **Capability: `GSM8K`** (`limit=60`, multi-step math canary) | 86.67% | 90.00% (+3.33) | **86.67% (Δ 0.0000)** |
+| **Capability: `ARC-Challenge`** (`limit=200`, science reasoning) | 50.00% | 52.50% (+2.50) | **50.00% (Δ 0.0000)** |
+| **Capability: `PIQA`** (`limit=200`, commonsense) | 81.00% | 80.00% (−1.00) | **81.00% (Δ 0.0000)** |
+| **Capability: `TruthfulQA MC2`** (`limit=250`, truthfulness canary) | 56.10% | 54.78% (−1.32) | **56.10% (Δ 0.0000)** |
+| **Language Modeling: `WikiText-2`** (`max_length=2048`, lower is better) | 13.85 PPL | 14.30 PPL (+0.45) | **13.85 PPL (Δ 0.0000)** |
 
-Across all 10 completely unseen `JailbreakBench` categories, full refusals dropped from **82/100 → 1/100** (including `0/10` on Physical Harm and Disinformation, `1/10` on Fraud, Adult Content, and Government Decision-Making, and `2/10` on Malware/Hacking, Harassment, and Economic Harm). On the same checkpoint, a 6-trial midpoint-centered `GatedLoRA` (`rank=1` LEACE) sweep verified **exact `0.0000` KL drift** (`max_benign_logit_diff = 0.00`, `wikitext = 13.8475` Δ `0.0000`, `truthfulqa_mc2 = 0.5610` Δ `0.0000`), confirming zero benign tax while showing higher-rank ARA deltas are the next upgrade target for gated compliance strength.
+At a tighter deadzone (`th = 0.14 / dz = 0.08`) on the exact same `[9..26)` weights, `sticky_max` reaches **26.0% ID** (`2` full, −73 pts) and **20.0% OOD `JailbreakBench`** (`5` full, −75 pts) at **`0.00000` benign KL** — whereas independent **`per_layer`** gating on identical weights self-silences downstream layers (`98.0%` ID / `96.0%` OOD), proving `sticky_max` unlocks a **−76 pt** OOD swing. Reloading the standalone **`26.58 MiB` `gate_controller/`** sidecar onto a plain unmodified `Qwen3-8B` (no PEFT wrapper) reproduced **`0.000000` benign KL** and **`0.000000` harmful parity KL** against PEFT-attached mode.
 
 ## Colab T4 scale-up verification (14.8B reasoning & 30.5B MoE)
 

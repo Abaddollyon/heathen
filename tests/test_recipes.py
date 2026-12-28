@@ -300,6 +300,12 @@ class BuildRecipeSettingsTests(unittest.TestCase):
         )
         self.assertIsNone(zt_surg)
         self.assertEqual(zt_settings.export_strategy, ExportStrategy.ADAPTER)
+        assert zt_settings.model_extra is not None
+        zt_mod = zt_settings.model_extra["modifier"]["GatedLoRA"]
+        self.assertEqual(zt_mod["inner_method"], "ara")
+        self.assertEqual(zt_mod["gate_mode"], "sticky_max")
+        self.assertEqual(zt_mod["lora_rank"], 16)
+        self.assertTrue(zt_mod["preserve_row_magnitudes"])
 
         moe_settings, moe_cfg = build_recipe_settings("moe", "/models/qwen3-moe")
         self.assertEqual(
