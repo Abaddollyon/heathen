@@ -493,6 +493,54 @@ class CascadeTests(unittest.TestCase):
             model.get_logits_batched(GOOD + BAD), edited, atol=1e-4, rtol=1e-4
         )
 
+    def test_reload_recaptures_both_anchors_and_stream_entries(self) -> None:
+        for mode in ("layer_stream", "full_reforward"):
+            with self.subTest(mode=mode):
+                cascade, model, ctx = make_cascade(make_model(7), cascade_mode=mode)
+                previous = cascade._bad_reference
+                cascade.reset_model(ctx)
+                self.assertIs(cascade._bad_reference, previous)
+
+                replacement = make_model(8)
+                fresh, _, _ = make_cascade(make_model(8), cascade_mode=mode)
+                model.needs_reload = True
+                model.dtype = torch.float32
+                with patch.object(
+                    model,
+                    "_load_model",
+                    side_effect=lambda *args, **kwargs: setattr(
+                        model, "model", replacement.model
+                    ),
+                ):
+                    cascade.reset_model(ctx)
+                self.assertIsNone(cascade._resolved_mode)
+                self.assertEqual(cascade._good_reference, [])
+                self.assertEqual(cascade._bad_reference, [])
+                self.assertEqual(cascade._good_batches, [])
+                self.assertEqual(cascade._bad_batches, [])
+
+                params = Parameters(**(PARAMS | {"end_layer_index": 1}))
+                cascade.modify_model(ctx, params)
+                self.assertEqual(cascade._resolved_mode, mode)
+                torch.testing.assert_close(
+                    cascade._good_reference, fresh._good_reference
+                )
+                torch.testing.assert_close(cascade._bad_reference, fresh._bad_reference)
+                for actual, expected in zip(
+                    cascade._good_batches + cascade._bad_batches,
+                    fresh._good_batches + fresh._bad_batches,
+                    strict=True,
+                ):
+                    torch.testing.assert_close(actual.entry, expected.entry)
+
+    def test_model_replaced_outside_reset_triggers_recapture(self) -> None:
+        cascade, model, ctx = make_cascade()
+        fresh, replacement, _ = make_cascade(make_model(9))
+        model.model = replacement.model
+        cascade.modify_model(ctx, Parameters(**(PARAMS | {"end_layer_index": 1})))
+        torch.testing.assert_close(cascade._bad_reference, fresh._bad_reference)
+        torch.testing.assert_close(cascade._good_reference, fresh._good_reference)
+
     def test_results_do_not_depend_on_previous_edits(self) -> None:
         cascade, model, ctx = make_cascade()
         cascade.modify_model(ctx, Parameters(**PARAMS))

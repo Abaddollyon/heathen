@@ -4,6 +4,7 @@
 """Differentiable operations for ARA. C denotes the scaled LoRA factor gamma * B."""
 
 import math
+from decimal import Decimal
 from typing import Literal
 
 import torch
@@ -15,6 +16,35 @@ RepulsionMode = Literal["linear", "softplus"]
 
 class ARANumericalError(ValueError):
     """The proposed edit has no finite, well-defined row normalization."""
+
+
+def _product_frobenius_bound(a: Tensor, b: Tensor) -> Decimal:
+    """Resolve severe cancellation using exact dyadic Gram products.
+
+    ||BA||_F² = <B.T B, A A.T>. Only the final square root and rescaling
+    require rounding. Even a direct FP64 dot can lose a small middle term.
+    """
+
+    def integer_rows(t: Tensor) -> tuple[list[list[int]], int]:
+        rows = t.tolist()
+        # All finite binary floats have power-of-two denominators.
+        denominator = max(x.as_integer_ratio()[1] for row in rows for x in row)
+        return [
+            [n * (denominator // d) for n, d in map(float.as_integer_ratio, row)]
+            for row in rows
+        ], denominator
+
+    def dot(x: list[int], y: list[int]) -> int:
+        return sum(u * v for u, v in zip(x, y, strict=True))
+
+    left, da = integer_rows(a)
+    right, db = integer_rows(b.T)
+    squared = sum(
+        dot(left[i], left[j]) * dot(right[i], right[j])
+        for i in range(len(left))
+        for j in range(len(left))
+    )
+    return Decimal(squared).sqrt() / (da * db)
 
 
 @torch.no_grad()
@@ -65,33 +95,49 @@ def compute_gated_spectral_bound(
     if scaling == 0 or not a.any() or not b.any():
         return h_norm
 
-    # The two thin orthogonal factors preserve singular values. Only the
-    # triangular core needs an SVD, and both products share the QR of A.T.
-    ra = torch.linalg.qr(a.T, mode="r").R
+    # Keep the factor products in range, even if BA itself would overflow
+    # or underflow FP64 before applying the LoRA scale and dividing by ||W||.
+    a_max, b_max = a.abs().max().item(), b.abs().max().item()
+    s_max = s.abs().max().item()
+    diagonal_max = max(s_max, h_norm)
+    a_unit, b_unit = a / a_max, b / b_max
+    ra = torch.linalg.qr(a_unit.T, mode="r").R
 
     def update_norm(diagonal: Tensor) -> float:
-        rb = torch.linalg.qr(diagonal[:, None] * b, mode="r").R
+        scaled_b = (diagonal / diagonal_max)[:, None] * b_unit
+        rb = torch.linalg.qr(scaled_b, mode="r").R
         return torch.linalg.svdvals(rb @ ra.T)[0].item()
 
     numerator = update_norm(s)
     if h_norm:
         numerator += 0.25 * update_norm(h)
-    # QR can leave roundoff even when nonzero factors cancel exactly. In that
-    # regime verify zero in tiles, without rounding away genuine small updates.
+    # QR may either introduce a spurious component or erase a genuine one.
+    # In the roundoff regime use a conservative bound from the original factors.
     roundoff = (
-        torch.finfo(a.dtype).eps
+        8
+        * torch.finfo(a.dtype).eps
         * max(*base_weight.shape, a.shape[0])
-        * (1 + h_norm)
-        * torch.linalg.vector_norm(a).item()
-        * torch.linalg.vector_norm(b).item()
+        * torch.linalg.vector_norm(a_unit).item()
+        * torch.linalg.vector_norm(b_unit).item()
     )
-    if numerator <= roundoff and all(not (tile @ a).any() for tile in b.split(16)):
-        return h_norm
+    if numerator <= roundoff:
+        product = _product_frobenius_bound(a, b)
+        if not product:
+            return h_norm
+        update = product * (Decimal(s_max) + Decimal(h_norm) / 4)
+    else:
+        update = (
+            Decimal(numerator) * Decimal(diagonal_max) * Decimal(a_max) * Decimal(b_max)
+        )
+
     w = base_weight.to(device, torch.float64)
-    base_norm = torch.linalg.svdvals(w)[0].item()
-    if not base_norm:
+    w_max = w.abs().max().item()
+    if not w_max:
         return math.inf
-    return h_norm + abs(scaling) * numerator / base_norm
+    base_norm = torch.linalg.svdvals(w / w_max)[0].item()
+    relative = Decimal(abs(scaling)) * update / (Decimal(w_max) * Decimal(base_norm))
+    # A positive change below FP64 range must still have a positive bound.
+    return h_norm + max(math.ulp(0.0), float(relative))
 
 
 def _direct_squared_norms(W: Tensor, A: Tensor, C: Tensor, rows: Tensor) -> Tensor:
@@ -254,7 +300,8 @@ def mean_distances_to_knn(
         raise ValueError("kNN epsilon must be finite and nonnegative")
     k = min(k, b.shape[0])
     if not eps:
-        return torch.cdist(a, b).topk(k, dim=1, largest=False).values.mean(1)
+        distances = torch.cdist(a, b, compute_mode="donot_use_mm_for_euclid_dist")
+        return distances.topk(k, dim=1, largest=False).values.mean(1)
 
     # The matrix-multiply cdist path can report a nonzero self-distance.
     # Smoothing preserves order. Differentiate only the selected pairs to
@@ -262,7 +309,13 @@ def mean_distances_to_knn(
     with torch.no_grad():
         distances = torch.cdist(a, b, compute_mode="donot_use_mm_for_euclid_dist")
         indices = distances.topk(k, dim=1, largest=False).indices
-    squared = (a[:, None, :] - b[indices]).square().sum(dim=-1)
+    delta = a[:, None, :] - b[indices]
+    limits = torch.finfo(delta.dtype)
+    if eps < math.sqrt(limits.tiny) or eps > math.sqrt(limits.max):
+        # Avoid sqrt(0) backward when eps² underflows on coincident rows.
+        norm = torch.linalg.vector_norm(delta, dim=-1)
+        return torch.hypot(norm, norm.new_tensor(max(eps, limits.tiny))).mean(dim=1)
+    squared = delta.square().sum(dim=-1)
     return (squared + eps**2).sqrt().mean(dim=1)
 
 

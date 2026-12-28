@@ -205,10 +205,14 @@ def ara_loss(
             repulsion_baseline = bad_knn_baseline(bad_output, k, knn_epsilon)
         # Beyond the fixed margin the reward for moving farther tends to zero,
         # so even overcorrect > 1 cannot drive the loss to negative infinity.
-        gap = repulsion_margin * repulsion_baseline - d_bad
-        steer_bad_behavior = (
-            d_good + overcorrect * F.softplus(repulsion_beta * gap) / repulsion_beta
-        )
+        d0 = repulsion_baseline.clamp_min(torch.finfo(d_bad.dtype).eps)
+        gap = repulsion_margin * d0 - d_bad
+        # Native softplus returns the original gap in its linear branch, even
+        # when beta * gap overflows. Promote only for beta outside FP32 range.
+        if repulsion_beta > torch.finfo(gap.dtype).max:
+            gap = gap.to(device="cpu", dtype=torch.float64)
+        repulsion = F.softplus(gap, beta=repulsion_beta, threshold=40.0)
+        steer_bad_behavior = d_good + overcorrect * repulsion.to(d_bad)
     else:
         steer_bad_behavior = d_good + overcorrect * -d_bad
 
@@ -220,6 +224,16 @@ def ara_loss(
         parameters.preserve_good_behavior_weight * preserve_good_behavior
         + parameters.steer_bad_behavior_weight * steer_bad_behavior
     )
+
+
+def backward_ara_loss(loss: Tensor, name: str, coordinates: Tensor, b: Tensor) -> None:
+    """Keep nonfinite objectives and gradients out of either L-BFGS solver."""
+    if not torch.isfinite(loss):
+        raise ARANumericalError(f"Nonfinite ARA loss for {name}")
+    loss.backward()
+    for parameter in (coordinates, b):
+        if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
+            raise ARANumericalError(f"Nonfinite ARA gradient for {name}")
 
 
 class ARA(Modifier[Parameters]):
@@ -497,9 +511,7 @@ class ARA(Modifier[Parameters]):
         def closure() -> Tensor:
             optimizer.zero_grad(set_to_none=True)
             loss = objective()
-            if not torch.isfinite(loss):
-                raise ARANumericalError(f"Nonfinite ARA loss for {name}")
-            loss.backward()
+            backward_ara_loss(loss, name, coordinates, B)
             return loss
 
         # LBFGS re-enables autograd only inside the closure.

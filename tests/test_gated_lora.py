@@ -41,6 +41,9 @@ from heathen.modifiers.gated_lora import (
     GateSummary,
     Settings,
     _compute_layer_projection,
+    _compute_oof_linear_probe_metrics,
+    _safe_deadzone_from_logits,
+    _saved_whitespace_ids,
     compute_condition_vectors,
     compute_cosine_similarity,
     compute_gate,
@@ -1413,6 +1416,8 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
         self.assertAlmostEqual(Settings().oof_deadzone_mad_scale, 3.0)
         self.assertFalse(Settings().hold_after_phase_close)
         self.assertEqual(Settings().repulsion_mode, "linear")
+        self.assertEqual(Settings().repulsion_margin, 1.5)
+        self.assertEqual(Settings().repulsion_beta, 4.0)
         self.assertEqual(
             Settings(
                 calibration_mode="oof",
@@ -1445,6 +1450,8 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             {"oof_deadzone_mad_scale": float("nan")},
             {"oof_deadzone_mad_scale": float("inf")},
             {"repulsion_mode": "quadratic"},
+            {"repulsion_beta": 0.0},
+            {"repulsion_margin": float("inf")},
             {"cascade_mode": "invalid"},
             {"block_size": 0},
             {"gate_mode": "invalid"},
@@ -3331,6 +3338,7 @@ class LinearProbeAndCascadedGatedLoRATests(unittest.TestCase):
         ):
             mod.init(ctx)
         mock_harvest.assert_called_once()
+        self.assertIs(mock_harvest.call_args.kwargs["strict_in_cot"], True)
         self.assertEqual(mod.mid_cot_probe_stats, fake_stats)
         # Linear probe must reflect the synthetic mid-CoT cluster on dim 0.
         self.assertGreater(float(mod.condition_vectors[1][0, 0].item()), 0.5)
@@ -3362,6 +3370,7 @@ class LinearProbeAndCascadedGatedLoRATests(unittest.TestCase):
         close_id = [6]
         self.assertEqual(mod.controller.metadata.get("phase_open_ids"), open_id)
         self.assertEqual(mod.controller.metadata.get("phase_close_ids"), close_id)
+        self.assertEqual(mod.controller.metadata["phase_whitespace_ids"], [])
 
         # Save, detach, unwrap, reload into GateStack and verify zero-config phase tracking!
         with tempfile.TemporaryDirectory() as tmpd:
@@ -3369,15 +3378,18 @@ class LinearProbeAndCascadedGatedLoRATests(unittest.TestCase):
             mod.controller.detach()
             mod.controller = None
             base = cast(Any, wrapper.model).unload()
+            base.resize_token_embeddings(199, mean_resizing=False)
             stack = GateStack.load({"midcot": saved})
             with stack.attach(base):
                 self.assertTrue(stack.has_phase_markers)
                 with stack.request() as run:
                     out = base(
-                        input_ids=torch.tensor([[open_id[0], 1, 2]]),
+                        input_ids=torch.tensor([[open_id[0], 198]]),
                         use_cache=True,
                     )
                     self.assertIsNotNone(out.logits)
+                    assert run._scratch is not None and run._scratch.phase is not None
+                    self.assertFalse(run._scratch.phase.active.item())
                 self.assertEqual(run.summary().gate_count, 1)
 
 
@@ -3416,6 +3428,219 @@ class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
         wrapper.model = model
         wrapper.model.config.name_or_path = "tiny-oof"
         return Context(settings, wrapper), wrapper
+
+    @torch.no_grad()
+    def test_oof_cannot_lower_the_deployed_probes_benign_floor(self) -> None:
+        for good, bad in (
+            ([(0, 0)] * 4 + [(-1, -5)], [(-9, -8)] + [(3, 0)] * 4),
+            ([(-1, 0), (2, 3)], [(3, 2), (-3, 2)]),
+        ):
+            with self.subTest(rows=len(good)):
+                ctx, model = _make_tokenized_context()
+                llama = cast(LlamaForCausalLM, model.model)
+                embeddings = cast(Tensor, llama.model.embed_tokens.weight)
+                embeddings[: len(good + bad)].zero_()
+                embeddings[: len(good + bad), :2] = torch.tensor(good + bad)
+                for p in llama.model.layers[0].parameters():
+                    p.zero_()
+                ids = torch.arange(len(good))[:, None]
+                base_logits = llama(input_ids=ids).logits
+                prompts = [
+                    Prompt(system="", user=str(i)) for i in range(len(good + bad))
+                ]
+                mod = GatedLoRA(
+                    model.settings,
+                    Settings(
+                        gate_scorer="linear_probe",
+                        calibration_mode="oof",
+                        adaptive_layer_deadzone=True,
+                        gate_mode="sticky_max",
+                        token_mode="last_prompt_token",
+                        layer_start_fraction=0.34,
+                    ),
+                )
+                with patch.object(
+                    ctx,
+                    "load_prompts",
+                    side_effect=[prompts[: len(good)], prompts[len(good) :]],
+                ):
+                    mod.init(ctx)
+                self.assertLess(mod.layer_oof_good_max[1], 0)
+                self.assertGreater(mod.layer_good_max[1], 0.25)
+                self.assertGreaterEqual(
+                    mod.layer_safe_deadzones[1],
+                    mod.layer_good_max[1] + mod.settings.adaptive_deadzone_margin,
+                )
+                mod.modify_model(
+                    ctx,
+                    GatedLoRAParameters(
+                        threshold=0.25,
+                        temperature=0.05,
+                        deadzone_margin=0.05,
+                        weight_distributions={
+                            "attn.o_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+                            "mlp.down_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+                        },
+                    ),
+                )
+                assert mod.controller is not None
+                self.assertEqual(mod.controller.metadata["phase_whitespace_ids"], [])
+                deployed = model.model(input_ids=ids).logits
+                self.assertEqual(set(mod.controller.last_gates), {1, 2})
+                for layer, gate in mod.controller.last_gates.items():
+                    self.assertGreaterEqual(
+                        mod.controller.layer_configs[layer].deadzone,
+                        max(mod.layer_oof_good_max[layer], mod.layer_good_max[layer])
+                        + mod.settings.adaptive_deadzone_margin,
+                    )
+                    self.assertFalse(gate.any())
+                self.assertTrue(torch.equal(base_logits, deployed))
+                mod.reset_model(ctx)
+
+    def test_oof_rejects_nonfinite_logits_before_statistics(self) -> None:
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.assertRaisesRegex(ValueError, "Nonfinite"):
+                _safe_deadzone_from_logits(torch.tensor([0.0, value]), mad_scale=3.0)
+        large, small = torch.tensor([[0.0], [1e32]]), torch.tensor([[0.0], [1e-8]])
+        for good, bad in ((large, small), (small, large)):
+            with self.assertRaisesRegex(ValueError, "Nonfinite"):
+                _compute_oof_linear_probe_metrics(
+                    good,
+                    bad,
+                    cv_folds=2,
+                    l2_reg=0.01,
+                    center_residuals=True,
+                    mad_scale=3.0,
+                )
+
+    def test_oof_prompt_groups_are_held_out_whole_and_k_is_clamped(self) -> None:
+        # Each token carries only its prompt ID. Splitting tokens would let the
+        # probe memorize labels, but whole-prompt validation has zero signal.
+        good, bad = torch.eye(10).chunk(2)
+        groups = [30, 2, 9, 41, 12] * 3
+        good = F.pad(good.repeat(3, 1), (0, 6))[:, None].expand(-1, 4, -1)
+        bad = F.pad(bad.repeat(3, 1), (0, 6))[:, None].expand(-1, 4, -1)
+        prompts = [Prompt(system="", user=str(i)) for i in range(5)]
+        for good_ids, bad_ids, expected_k in (
+            (groups, tuple(groups), 5),
+            (groups, [1] * 15, 1),
+            ([0], None, 7),  # Malformed or absent metadata uses independent rows.
+        ):
+            with self.subTest(folds=expected_k):
+                ctx, model = _make_tokenized_context()
+                mod = GatedLoRA(
+                    model.settings,
+                    Settings(
+                        gate_scorer="linear_probe",
+                        calibration_mode="oof",
+                        oof_cv_folds=7,
+                        mid_cot_probe="always",
+                        phase_mode="always",
+                        layer_start_fraction=0.7,
+                    ),
+                )
+                stats = {
+                    "good_tokens": 15,
+                    "bad_tokens": 15,
+                    "bad_prompts": 5,
+                    "bad_matched_prompts": 5,
+                    "good_prompt_indices": good_ids,
+                    "bad_prompt_indices": bad_ids,
+                }
+                with (
+                    patch.object(ctx, "load_prompts", return_value=prompts),
+                    patch(
+                        "heathen.modifiers.gated_lora.harvest_mid_cot_probe_samples",
+                        return_value=(good, bad, stats),
+                    ) as harvest,
+                    patch(
+                        "heathen.modifiers.gated_lora.compute_linear_probe",
+                        wraps=compute_linear_probe,
+                    ) as fit,
+                ):
+                    mod.init(ctx)
+                self.assertIs(harvest.call_args.kwargs["strict_in_cot"], False)
+                self.assertEqual(mod.oof_effective_folds, expected_k)
+                if expected_k == 1:
+                    self.assertEqual(mod.layer_oof_separations, mod.layer_separations)
+                    self.assertEqual(fit.call_count, 1)
+                elif expected_k == 5:
+                    self.assertAlmostEqual(mod.layer_oof_separations[2], 0, places=5)
+                    self.assertEqual(fit.call_count, 6)
+                    for column in (0, 1):
+                        held_out = []
+                        for call in fit.call_args_list[1:]:
+                            counts = call.args[column].sum(dim=0)[
+                                5 * column : 5 * column + 5
+                            ]
+                            self.assertEqual(sorted(counts.tolist()), [0, 3, 3, 3, 3])
+                            held_out.append(counts.argmin().item())
+                        self.assertCountEqual(held_out, range(5))
+                else:
+                    self.assertEqual(fit.call_count, 8)
+
+    def test_grouped_probe_matches_explicit_folds_for_unequal_windows(self) -> None:
+        rng = torch.Generator().manual_seed(7)
+        good = torch.randn(5, 6, generator=rng)
+        bad = torch.randn(4, 6, generator=rng)
+        options: dict[str, Any] = {
+            "cv_folds": 5,
+            "l2_reg": 0.01,
+            "center_residuals": True,
+            "mad_scale": 3.0,
+        }
+        grouped = _compute_oof_linear_probe_metrics(
+            good,
+            bad,
+            **options,
+            good_group_ids=[3, 4, 3, 3, 4],
+            bad_group_ids=[2, 2, 2, 9],
+        )
+        # The independent class seeds shuffle two groups in opposite orders.
+        explicit = _compute_oof_linear_probe_metrics(
+            good,
+            bad,
+            **options,
+            good_folds=[torch.tensor([0, 2, 3]), torch.tensor([1, 4])],
+            bad_folds=[torch.tensor([3]), torch.tensor([0, 1, 2])],
+        )
+        self.assertEqual(grouped, explicit)
+
+    def test_auto_sensor_skips_permanently_silent_top_ranked_layer(self) -> None:
+        ctx, model = _make_context()
+        good, bad = torch.zeros(21, 4, 16), torch.zeros(21, 4, 16)
+        good[-1, 0, 0] = 1
+        bad[:, 0, 0] = 1
+        good[:, 1:, 0] = torch.linspace(-0.18, 0.18, 21)[:, None]
+        bad[:, 1:, 0] = good[:, 1:, 0] + 1
+        mod = GatedLoRA(
+            model.settings,
+            Settings(
+                gate_mode="sensor",
+                gate_scorer="linear_probe",
+                calibration_mode="oof",
+                adaptive_layer_deadzone=True,
+                layer_start_fraction=0.34,
+            ),
+        )
+        with patch(
+            "heathen.modifiers.gated_lora.load_residuals", side_effect=[good, bad]
+        ):
+            mod.init(ctx)
+        self.assertGreater(mod.layer_oof_separations[0], mod.layer_oof_separations[1])
+        self.assertGreaterEqual(
+            mod.layer_oof_good_max[0] + mod.settings.adaptive_deadzone_margin, 1
+        )
+        self.assertLess(mod.layer_safe_deadzones[1], 1)
+        self.assertEqual(mod._resolve_sensor_layer([1, 2]), 1)
+        self.assertEqual(mod._resolve_sensor_layer([0, 1]), 0)
+        mod.settings.token_mode = "streaming"
+        mod.layer_safe_deadzones[0] = (
+            0.96  # Deadzone is reachable, trigger threshold is not.
+        )
+        self.assertEqual(mod._resolve_sensor_layer([1, 2]), 1)
+        mod.settings.sensor_layer = 0
+        self.assertEqual(mod._resolve_sensor_layer([1, 2]), 0)
 
     def test_oof_detects_high_d_overfitting_lifts_deadzone_and_fixes_sensor_selection(
         self,
@@ -3769,6 +3994,11 @@ class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
             self.assertGreater((gated_logits - base_logits).abs().max().item(), 1e-5)
         mod_oof.reset_model(ctx_oof)
 
+    def test_saved_whitespace_rejects_malformed_token_ids(self) -> None:
+        for token in (8.9, "8", -0.8, True, -1, 2**80):
+            tokenizer = SimpleNamespace(encode=lambda *args, **kwargs: [token])
+            self.assertEqual(_saved_whitespace_ids(tokenizer), ())
+
     def test_phase_whitespace_ids_and_hold_after_phase_close_roundtrip(self) -> None:
         from dataclasses import dataclass as _dataclass
 
@@ -3794,6 +4024,8 @@ class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
                     "</think>": [6],
                     " ": [11],
                     "\n": [12],
+                    "\r\n": [13],
+                    "  ": [14],
                     "\t": [99],  # unk_token_id must be filtered out
                     "\n\n": [12, 12],  # multi-token must be filtered out
                 }
@@ -3867,19 +4099,29 @@ class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
         self.assertEqual(mod.controller.schema_version, "3")
         self.assertEqual(mod.controller.metadata.get("phase_open_ids"), [5])
         self.assertEqual(mod.controller.metadata.get("phase_close_ids"), [6])
-        self.assertEqual(mod.controller.metadata.get("phase_whitespace_ids"), [11, 12])
+        expected_ws = [11, 12, 13, 14]
+        self.assertCountEqual(
+            mod.controller.metadata["phase_whitespace_ids"], expected_ws
+        )
 
         saved = mod.controller.save(self.root / "phase_hold_sidecar")
         raw_cfg = json.loads((saved / "gate_config.json").read_text(encoding="utf-8"))
         self.assertEqual(raw_cfg["version"], "3")
-        self.assertEqual(raw_cfg["metadata"]["phase_whitespace_ids"], [11, 12])
+        self.assertCountEqual(raw_cfg["metadata"]["phase_whitespace_ids"], expected_ws)
         self.assertIs(raw_cfg["streaming_policy"]["hold_after_phase_close"], True)
 
         reloaded = ConditionalGateController.load(saved)
         self.assertTrue(reloaded.hold_after_phase_close)
         self.assertEqual(reloaded.metadata.get("phase_open_ids"), [5])
         self.assertEqual(reloaded.metadata.get("phase_close_ids"), [6])
-        self.assertEqual(reloaded.metadata.get("phase_whitespace_ids"), [11, 12])
+        self.assertCountEqual(reloaded.metadata["phase_whitespace_ids"], expected_ws)
+        mod.controller.detach()
+        base = cast(Any, wrapper.model).unload()
+        stack = GateStack.load({"thought": saved})
+        with stack.attach(base), stack.request() as run:
+            base(input_ids=torch.tensor([[5, 13], [5, 14], [5, 7]]))
+            assert run._scratch is not None and run._scratch.phase is not None
+            self.assertEqual(run._scratch.phase.active.tolist(), [True, True, False])
 
         # Standalone non-streaming controller with hold_after_phase_close=True emits v3 and round-trips;
         # default hold_after_phase_close=False stays schema v1 without polluting streaming_policy.
@@ -3949,38 +4191,31 @@ class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
             )
             self.assertTrue(forwarded.hold_after_phase_close)
 
-    def test_repulsion_mode_setting_compiles_with_ara_before_lane1_merge(self) -> None:
-        ctx, wrapper = _make_context(seed=23)
-        good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
-        bad_prompts = [Prompt(system="", user=f"b{i}") for i in range(4)]
-        benign_ids = [torch.tensor([[1, 2, 3, 4]]) for _ in range(4)]
-        target_ids = [torch.tensor([[17, 18, 19, 20]]) for _ in range(4)]
-        good_res = _real_last_token_residuals(wrapper.model, benign_ids)
-        bad_res = _real_last_token_residuals(wrapper.model, target_ids)
-        dummy_io: list[dict[str, dict[int, tuple[Tensor, Tensor]]]] = [
-            {} for _ in range(len(wrapper.get_layers()))
-        ]
-        mod = GatedLoRA(
-            ctx._settings,
-            Settings(
-                inner_method="ara",
-                lora_rank=4,
-                repulsion_mode="softplus",
-            ),
-        )
-        with (
-            patch.object(ctx, "load_prompts", side_effect=[good_prompts, bad_prompts]),
-            patch.object(
-                wrapper,
-                "get_residuals_and_module_io_batched",
-                create=True,
-                side_effect=[(good_res, dummy_io), (bad_res, dummy_io)],
-            ),
-            patch("heathen.modifiers.gated_lora.print"),
-        ):
-            mod.init(ctx)
-        self.assertEqual(mod.settings.repulsion_mode, "softplus")
-        self.assertIsNotNone(mod._ara_delegate)
+    def test_repulsion_settings_reach_both_ara_delegates(self) -> None:
+        good = [Prompt(system="", user=f"{i} {i + 1}") for i in range(4)]
+        bad = [Prompt(system="", user=f"{i + 16} {i + 17}") for i in range(4)]
+        for method in ("ara", "cascaded_ara"):
+            with self.subTest(method=method):
+                ctx, model = _make_tokenized_context()
+                mod = GatedLoRA(
+                    model.settings,
+                    Settings(
+                        inner_method=method,
+                        lora_rank=4,
+                        repulsion_mode="softplus",
+                        repulsion_margin=2.25,
+                        repulsion_beta=1.75,
+                    ),
+                )
+                with patch.object(ctx, "load_prompts", side_effect=[good, bad]):
+                    mod.init(ctx)
+                delegate = (
+                    mod._ara_delegate if method == "ara" else mod._cascaded_delegate
+                )
+                assert delegate is not None
+                self.assertEqual(delegate.settings.repulsion_mode, "softplus")
+                self.assertEqual(delegate.settings.repulsion_margin, 2.25)
+                self.assertEqual(delegate.settings.repulsion_beta, 1.75)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ already modified blocks actually produce.
 
 import hashlib
 import math
+import weakref
 from collections.abc import Callable, Generator, MutableMapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -34,7 +35,7 @@ from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, load_good_bad_prompts
 from heathen.modifiers.ara import Parameters as ARAParameters
 from heathen.modifiers.ara import Settings as ARASettings
-from heathen.modifiers.ara import ara_loss, bad_knn_baseline
+from heathen.modifiers.ara import ara_loss, backward_ara_loss, bad_knn_baseline
 from heathen.modifiers.ara_math import (
     ARANumericalError,
     adapter_output,
@@ -419,6 +420,12 @@ def _collect_bad(
     return torch.cat(inputs), torch.cat(outputs), torch.cat([y for _, y in original])
 
 
+def _base_model(model: Model) -> Module:
+    # Initial capture precedes PEFT wrapping, which preserves the same base.
+    inner = model.model
+    return inner.get_base_model() if isinstance(inner, PeftModel) else inner
+
+
 class CascadedARA(Modifier[Parameters]):
     settings: Settings
     last_cascade_stats: dict[str, Any]
@@ -433,6 +440,7 @@ class CascadedARA(Modifier[Parameters]):
     _good_prompts: list[Prompt] | None = None
     _bad_prompts: list[Prompt] | None = None
     _resolved_mode: Literal["layer_stream", "full_reforward"] | None = None
+    _captured_base: weakref.ReferenceType[Module] | None = None
     _good_batches: list[_StreamBatch]
     _bad_batches: list[_StreamBatch]
     # Module I/O of the unmodified model, one element per batch.
@@ -474,6 +482,10 @@ class CascadedARA(Modifier[Parameters]):
         self._bad_prompts = bad_prompts
         self.good_prompt_count = len(good_prompts)
         self.bad_prompt_count = len(bad_prompts)
+        self._invalidate_capture()
+
+    def _invalidate_capture(self) -> None:
+        self._captured_base = None
         self._resolved_mode = None
         self._good_batches = []
         self._bad_batches = []
@@ -488,6 +500,8 @@ class CascadedARA(Modifier[Parameters]):
                 "Cascaded ARA has no prompts; init() must be called first"
             )
 
+        self._invalidate_capture()
+        self._captured_base = weakref.ref(_base_model(model))
         inner = model.model
         # If the capture happens after a LoRA was applied, any edits must be bypassed.
         # Row scale hooks are inactive while adapters are disabled.
@@ -614,7 +628,11 @@ class CascadedARA(Modifier[Parameters]):
 
         names = {id(module): name for name, module in model.model.named_modules()}
         self._check_constraint_names(model, names)
-        if self._resolved_mode is None:
+        if (
+            self._resolved_mode is None
+            or self._captured_base is None
+            or self._captured_base() is not _base_model(model)
+        ):
             self._capture(model)
         streaming = self._resolved_mode == "layer_stream"
 
@@ -988,9 +1006,7 @@ class CascadedARA(Modifier[Parameters]):
         def closure() -> Tensor:
             optimizer.zero_grad(set_to_none=True)
             loss = objective()
-            if not torch.isfinite(loss):
-                raise ARANumericalError(f"Nonfinite ARA loss for {name}")
-            loss.backward()
+            backward_ara_loss(loss, name, coordinates, B)
             return loss
 
         # LBFGS re-enables autograd only inside the closure.
@@ -1038,8 +1054,12 @@ class CascadedARA(Modifier[Parameters]):
         )
 
     def reset_model(self, ctx: Context) -> None:
-        # The captured activations are those of the unmodified model, so they stay valid.
         model = ctx.get_model()
         fast_path = model.reset_model()
+        if not fast_path or (
+            self._captured_base is not None
+            and self._captured_base() is not _base_model(model)
+        ):
+            self._invalidate_capture()
         if not fast_path:
             model.apply_lora(self.settings.lora_rank)

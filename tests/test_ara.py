@@ -7,8 +7,15 @@ from typing import Any
 
 import torch
 
-from heathen.modifiers.ara import Parameters, Settings, ara_loss
+from heathen.modifiers.ara import (
+    Parameters,
+    Settings,
+    ara_loss,
+    backward_ara_loss,
+    bad_knn_baseline,
+)
 from heathen.modifiers.ara_math import (
+    ARANumericalError,
     compute_gated_spectral_bound,
     mean_distances_to_knn,
 )
@@ -73,6 +80,37 @@ class SpectralBoundTests(unittest.TestCase):
         b[0, 1] += 1e-14
         self.assertGreater(
             compute_gated_spectral_bound(torch.eye(4, 7), a, b, 1.0), 0.0
+        )
+
+    def test_spectral_bound_survives_extreme_factor_scales(self) -> None:
+        for value in (1e-200, 1e200):
+            with self.subTest(value=value):
+                w = torch.tensor([[value]], dtype=torch.float64)
+                bound = compute_gated_spectral_bound(w, w, w, 1 / value)
+                self.assertAlmostEqual(bound, 1.0, places=14)
+                scaled = compute_gated_spectral_bound(
+                    w, w, w, 1 / value, torch.tensor([2.0])
+                )
+                self.assertAlmostEqual(scaled, 3.25, places=14)
+
+    def test_spectral_bound_keeps_independent_component_and_small_dot_term(
+        self,
+    ) -> None:
+        # The first column survives cancellation of the large terms in column two.
+        for dtype in (torch.float32, torch.bfloat16):
+            a = torch.tensor([[1, 2**55], [0, 2**55]], dtype=dtype)
+            b = torch.tensor([[1, -1]], dtype=dtype)
+            w = torch.tensor([[1, 0]], dtype=dtype)
+            self.assertEqual(compute_gated_spectral_bound(w, a, b, 1.0), 1.0)
+
+        # Even a direct FP64 matrix product can round away the middle term.
+        high, low = 2**15, 2**-13
+        a = torch.tensor([[high], [low], [high]], dtype=torch.float16)
+        b = torch.tensor([[high, low, -high]], dtype=torch.float16)
+        w = torch.ones(1, 1)
+        self.assertEqual(compute_gated_spectral_bound(w, a, b, 1 / low**2), 1.0)
+        self.assertEqual(
+            compute_gated_spectral_bound(w * 0, a, b, 1 / low**2), math.inf
         )
 
     def test_invalid_factors_and_row_scales(self) -> None:
@@ -165,6 +203,60 @@ class RepulsionTests(unittest.TestCase):
                 self.assertGreater(gradient.item(), 0)
         far = torch.tensor([[1e6]], dtype=torch.float64)
         self.assertLess(ara_loss(good, bad, good, far, params).item(), -1e5)
+
+    def test_zero_epsilon_duplicates_across_cdist_cutoff(self) -> None:
+        params = Parameters(0, 1, 1.0, 1.0, 1.0, 1)
+        floor = torch.finfo(torch.float32).eps
+        for n in (25, 26, 27):
+            with self.subTest(n=n):
+                bad = torch.tensor([[271.28, -1272.92]]).repeat(n, 1)
+                query = bad[:1].clone().requires_grad_()
+                self.assertEqual(bad_knn_baseline(bad, 1, 0).item(), floor)
+                self.assertEqual(mean_distances_to_knn(query, bad, 1, 0).item(), 0)
+                for mode in ("linear", "softplus"):
+                    loss = ara_loss(
+                        bad[:1],
+                        bad,
+                        bad[:1],
+                        query,
+                        params,
+                        knn_epsilon=0,
+                        repulsion_mode=mode,
+                    )
+                    expected = (
+                        0 if mode == "linear" else math.log1p(math.exp(6 * floor)) / 4
+                    )
+                    self.assertAlmostEqual(loss.item(), expected)
+                    (grad,) = torch.autograd.grad(loss, (query,))
+                    self.assertFalse(grad.any())
+
+    def test_softplus_extreme_beta_and_tiny_smoothing_have_finite_gradients(
+        self,
+    ) -> None:
+        good = torch.tensor([[-2.0]])
+        bad = torch.tensor([[0.0], [16.0]])
+        for beta, epsilon in ((1e38, 1e-6), (1e200, 0.0), (4.0, 1e-25)):
+            with self.subTest(beta=beta, epsilon=epsilon):
+                query = torch.zeros(1, 1, requires_grad=True)
+                loss = ara_loss(
+                    good,
+                    bad,
+                    good,
+                    query,
+                    Parameters(0, 1, 1.0, 1.0, 1.0, 2),
+                    knn_epsilon=epsilon,
+                    repulsion_mode="softplus",
+                    repulsion_beta=beta,
+                )
+                self.assertAlmostEqual(loss.item(), 6.0, places=5)
+                (grad,) = torch.autograd.grad(loss, (query,))
+                self.assertAlmostEqual(grad.item(), 1.5, places=5)
+
+    def test_finite_loss_with_nonfinite_gradient_is_rejected(self) -> None:
+        coordinates = torch.ones(1, requires_grad=True)
+        b = torch.zeros(1, requires_grad=True)
+        with self.assertRaisesRegex(ARANumericalError, "Nonfinite ARA gradient"):
+            backward_ara_loss((coordinates + b.sqrt()).sum(), "writer", coordinates, b)
 
     def test_softplus_positive_scale_for_coincident_neighbors(self) -> None:
         bad = torch.zeros(1, 4, dtype=torch.float64)

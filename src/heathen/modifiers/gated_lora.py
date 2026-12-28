@@ -67,6 +67,7 @@ from heathen.gate_runtime import GateRun, GateStack, GateSummary, _controller_di
 from heathen.harvest import (
     harvest_mid_cot_probe_samples,
     resolve_cot_phase_token_ids,
+    resolve_whitespace_token_ids,
 )
 from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, Serializable
@@ -330,9 +331,9 @@ class Settings(BaseModel):
     calibration_mode: CalibrationMode = Field(
         default="in_sample",
         description=(
-            "Probe separation and deadzone calibration strategy: 'in_sample' uses "
-            "full-set probe scores; 'oof' runs deterministic stratified K-fold "
-            "out-of-fold linear probe calibration with fold-local centering."
+            "'oof' requires gate_scorer='linear_probe' and uses stratified K-fold "
+            "scores for automatic sensor selection. Enable adaptive_layer_deadzone "
+            "to apply the OOF and full-fit benign floors to deployed gates."
         ),
     )
 
@@ -340,8 +341,8 @@ class Settings(BaseModel):
         default=5,
         description=(
             "Number of stratified cross-validation folds when calibration_mode='oof' "
-            "(clamped to min(oof_cv_folds, n_good, n_bad); falls back to in-sample "
-            "when fewer than 2 folds are available)."
+            "(clamped to distinct prompts per class when IDs are available, otherwise "
+            "rows; falls back to in-sample when fewer than 2 folds are available)."
         ),
     )
 
@@ -361,6 +362,20 @@ class Settings(BaseModel):
             "Bad-sample repulsion loss shape forwarded to ARA / CascadedARA when "
             "supported: 'linear' or 'softplus'."
         ),
+    )
+
+    repulsion_margin: float = Field(
+        default=1.5,
+        gt=0,
+        allow_inf_nan=False,
+        description="Softplus margin as a multiple of the original bad-to-bad kNN distance.",
+    )
+
+    repulsion_beta: float = Field(
+        default=4.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Sharpness of the softplus transition at the repulsion margin.",
     )
 
     cascade_mode: CascadeMode = Field(
@@ -553,7 +568,7 @@ class Settings(BaseModel):
         default=False,
         description=(
             "Opt-in strict zero-trigger mode: lift each layer's deadzone (and threshold by the "
-            "same margin) above that layer's calibration benign maximum cosine "
+            "same margin) above that layer's calibration benign maximum score "
             "(good_max + adaptive_deadzone_margin) so noisy early layers stay 100% silent "
             "(0.00 max_diff) under sticky_max, at the cost of higher early-layer thresholds."
         ),
@@ -565,7 +580,7 @@ class Settings(BaseModel):
         le=0.5,
         allow_inf_nan=False,
         description=(
-            "Safety margin added above calibration benign max cosine when "
+            "Safety margin added above calibration benign max score when "
             "adaptive_layer_deadzone=True."
         ),
     )
@@ -698,32 +713,25 @@ def _build_streaming_policy(
     return StreamingPolicy(**policy_kwargs)
 
 
-def _resolve_phase_whitespace_token_ids(tokenizer: Any) -> tuple[int, ...]:
-    """Return unique non-negative single-token IDs for common whitespace strings."""
-    if tokenizer is None or not callable(getattr(tokenizer, "encode", None)):
-        return ()
-    unk_id = getattr(tokenizer, "unk_token_id", None)
-    found: set[int] = set()
-    for text in (" ", "\n", "\t", "\n\n"):
-        try:
-            raw = tokenizer.encode(text, add_special_tokens=False)
-        except (TypeError, ValueError, RuntimeError):
-            continue
-        if (
-            isinstance(raw, Sequence)
-            and not isinstance(raw, (str, bytes))
-            and len(raw) == 1
-        ):
-            raw_id = raw[0]
-            if isinstance(raw_id, bool):
-                continue
+def _saved_whitespace_ids(tokenizer: Any) -> tuple[int, ...]:
+    """Include the merged suffixes also recognized at request time."""
+    ids = list(resolve_whitespace_token_ids(tokenizer))
+    # Older harvest resolvers only probe space, LF, tab and double LF.
+    encode = getattr(tokenizer, "encode", None)
+    if callable(encode):
+        for text in ("  ", "\r\n"):
             try:
-                token_id = int(raw_id)
-            except (TypeError, ValueError):
+                (token,) = encode(text, add_special_tokens=False)
+            except (TypeError, ValueError, RuntimeError):
                 continue
-            if token_id >= 0 and token_id != unk_id:
-                found.add(token_id)
-    return tuple(sorted(found))
+            if (
+                type(token) is int
+                and token >= 0
+                and token != getattr(tokenizer, "unk_token_id", None)
+                and token not in ids
+            ):
+                ids.append(token)
+    return tuple(token for token in ids if token <= torch.iinfo(torch.int64).max)
 
 
 def _linear_probe_logits(
@@ -741,7 +749,10 @@ def _linear_probe_logits(
         w_f32 = weight.detach().to(device="cpu", dtype=torch.float32)
         if w_f32.ndim == 1:
             w_f32 = w_f32.unsqueeze(0)
-        return (F.linear(h_f32, w_f32) + float(bias)).max(dim=-1).values
+        logits = F.linear(h_f32, w_f32) + float(bias)
+        if not torch.isfinite(logits).all():
+            raise ValueError("Nonfinite linear probe calibration logits")
+        return logits.max(dim=-1).values
 
 
 def _safe_deadzone_from_logits(
@@ -751,6 +762,8 @@ def _safe_deadzone_from_logits(
 ) -> float:
     """Compute conformal logit-space deadzone above benign max mapped via tanh."""
     logits64 = good_logits.detach().to(device="cpu", dtype=torch.float64)
+    if not torch.isfinite(logits64).all():
+        raise ValueError("Nonfinite benign calibration logits")
     med = float(logits64.quantile(0.5).item())
     mad = float((logits64 - med).abs().quantile(0.5).item())
     sigma_mad = _MAD_TO_SIGMA * mad
@@ -759,11 +772,48 @@ def _safe_deadzone_from_logits(
     return float(math.tanh(z_dz))
 
 
-def _stratified_kfold_indices(n: int, k: int, *, seed: int) -> list[Tensor]:
-    """Deterministically partition ``0..n-1`` into ``k`` balanced folds."""
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    perm = torch.randperm(n, generator=gen)
-    return [perm[fold::k] for fold in range(k)]
+def _prompt_group_ids(ids: object, n: int) -> Sequence[int] | None:
+    if (
+        isinstance(ids, Sequence)
+        and not isinstance(ids, (str, bytes))
+        and len(ids) == n
+    ):
+        return ids
+    return None
+
+
+def _stratified_probe_folds(
+    n_good: int,
+    n_bad: int,
+    cv_folds: int,
+    *,
+    good_group_ids: Sequence[int] | None = None,
+    bad_group_ids: Sequence[int] | None = None,
+) -> tuple[list[Tensor], list[Tensor]]:
+    """Split independent prompts within each class, keeping all their tokens together."""
+
+    def groups(n: int, prompt_ids: Sequence[int] | None) -> list[list[int]]:
+        if prompt_ids is None:
+            return [[i] for i in range(n)]
+        by_prompt: dict[int, list[int]] = {}
+        for i, prompt in enumerate(prompt_ids):
+            by_prompt.setdefault(prompt, []).append(i)
+        return list(by_prompt.values())
+
+    good, bad = groups(n_good, good_group_ids), groups(n_bad, bad_group_ids)
+    k = min(cv_folds, len(good), len(bad))
+
+    def partition(rows: list[list[int]], seed: int) -> list[Tensor]:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        order = torch.randperm(len(rows), generator=gen).tolist()
+        return [
+            torch.tensor(
+                [i for group in order[fold::k] for i in rows[group]], dtype=torch.long
+            )
+            for fold in range(k)
+        ]
+
+    return partition(good, 0), partition(bad, 1)
 
 
 def _compute_oof_linear_probe_metrics(
@@ -774,6 +824,8 @@ def _compute_oof_linear_probe_metrics(
     l2_reg: float,
     center_residuals: bool,
     mad_scale: float,
+    good_group_ids: Sequence[int] | None = None,
+    bad_group_ids: Sequence[int] | None = None,
     good_folds: Sequence[Tensor] | None = None,
     bad_folds: Sequence[Tensor] | None = None,
 ) -> tuple[float, float, float]:
@@ -784,19 +836,30 @@ def _compute_oof_linear_probe_metrics(
     """
     n_good = int(good.shape[0])
     n_bad = int(bad.shape[0])
-    k = min(int(cv_folds), n_good, n_bad)
-    if k < 2:
+    if (good_group_ids is not None and good_folds is not None) or (
+        bad_group_ids is not None and bad_folds is not None
+    ):
+        raise ValueError("Provide either prompt IDs or precomputed folds per class")
+    if good_folds is None or bad_folds is None:
+        default_good, default_bad = _stratified_probe_folds(
+            n_good,
+            n_bad,
+            cv_folds,
+            good_group_ids=_prompt_group_ids(good_group_ids, n_good),
+            bad_group_ids=_prompt_group_ids(bad_group_ids, n_bad),
+        )
+        if good_folds is None:
+            good_folds = default_good
+        if bad_folds is None:
+            bad_folds = default_bad
+    k = len(good_folds)
+    if k < 2 or k != len(bad_folds):
         raise ValueError("Stratified OOF calibration requires at least 2 folds")
-
-    if good_folds is None:
-        good_folds = _stratified_kfold_indices(n_good, k, seed=0)
-    if bad_folds is None:
-        bad_folds = _stratified_kfold_indices(n_bad, k, seed=1)
 
     good_cpu = good.detach().to(device="cpu", dtype=torch.float32)
     bad_cpu = bad.detach().to(device="cpu", dtype=torch.float32)
-    oof_good_logits = torch.empty(n_good, dtype=torch.float32)
-    oof_bad_logits = torch.empty(n_bad, dtype=torch.float32)
+    oof_good_logits = torch.full((n_good,), math.nan, dtype=torch.float32)
+    oof_bad_logits = torch.full((n_bad,), math.nan, dtype=torch.float32)
 
     for fold in range(k):
         g_val_idx = good_folds[fold]
@@ -838,6 +901,10 @@ def _compute_oof_linear_probe_metrics(
             center=fold_center,
         )
 
+    if not (
+        torch.isfinite(oof_good_logits).all() and torch.isfinite(oof_bad_logits).all()
+    ):
+        raise ValueError("Nonfinite or missing out-of-fold calibration logits")
     oof_good_scores = torch.tanh(oof_good_logits)
     oof_bad_scores = torch.tanh(oof_bad_logits)
     oof_sep = float(
@@ -1835,18 +1902,17 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 f"got good={tuple(good.shape)} and bad={tuple(bad.shape)}"
             )
 
-        self.mid_cot_probe_stats: dict[str, int] | None = None
+        self.mid_cot_probe_stats: Mapping[str, object] | None = None
         tokenizer = getattr(model, "tokenizer", None)
         self._phase_markers: tuple[tuple[int, ...], tuple[int, ...]] | None = (
             resolve_cot_phase_token_ids(tokenizer)
             if self.settings.phase_mode == "inside_think"
             else None
         )
-        self._phase_whitespace_ids: tuple[int, ...] = (
-            _resolve_phase_whitespace_token_ids(tokenizer)
-            if self.settings.phase_mode == "inside_think"
-            else ()
+        self._phase_whitespace_ids = (
+            _saved_whitespace_ids(tokenizer) if tokenizer is not None else None
         )
+        harvest_stats: Mapping[str, object] = {}
         probe_good = good
         probe_bad = bad
         if (
@@ -1868,6 +1934,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 probe_bad_prompts[:n_sample],
                 max_new_tokens=int(self.settings.mid_cot_max_new_tokens),
                 window_after=max(0, int(self.settings.mid_cot_window) - 1),
+                strict_in_cot=self.settings.phase_mode == "inside_think",
             )
             self.mid_cot_probe_stats = cot_stats
             if (
@@ -1880,6 +1947,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             ):
                 probe_good = cot_good
                 probe_bad = cot_bad
+                harvest_stats = cot_stats
                 print(
                     f"* Mid-CoT probe samples: [bold]{cot_stats['good_tokens']}[/] benign tokens / "
                     f"[bold]{cot_stats['bad_tokens']}[/] onset tokens "
@@ -1990,21 +2058,41 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             self.settings.calibration_mode == "oof"
             and self.settings.gate_scorer == "linear_probe"
         )
-        oof_k = min(
-            int(self.settings.oof_cv_folds),
-            int(probe_good.shape[0]),
-            int(probe_bad.shape[0]),
-        )
-        oof_good_folds = (
-            _stratified_kfold_indices(int(probe_good.shape[0]), oof_k, seed=0)
-            if (run_oof and oof_k >= 2)
-            else None
-        )
-        oof_bad_folds = (
-            _stratified_kfold_indices(int(probe_bad.shape[0]), oof_k, seed=1)
-            if (run_oof and oof_k >= 2)
-            else None
-        )
+        oof_good_folds, oof_bad_folds = [], []
+        if run_oof:
+            good_ids = _prompt_group_ids(
+                harvest_stats.get("good_prompt_indices"), len(probe_good)
+            )
+            bad_ids = _prompt_group_ids(
+                harvest_stats.get("bad_prompt_indices"), len(probe_bad)
+            )
+            if harvest_stats and (good_ids is None or bad_ids is None):
+                print(
+                    "* Missing or mismatched mid-CoT prompt IDs. OOF uses row indices for affected classes."
+                )
+            oof_good_folds, oof_bad_folds = _stratified_probe_folds(
+                probe_good.shape[0],
+                probe_bad.shape[0],
+                self.settings.oof_cv_folds,
+                good_group_ids=good_ids,
+                bad_group_ids=bad_ids,
+            )
+        self.oof_effective_folds = len(oof_good_folds)
+        if self.settings.calibration_mode == "oof":
+            if not run_oof:
+                print(
+                    "* OOF requires gate_scorer='linear_probe'; using in-sample scores."
+                )
+            elif self.oof_effective_folds < 2:
+                print(
+                    "* Fewer than two independent folds; using in-sample probe calibration."
+                )
+            else:
+                print(f"* OOF calibration: {self.oof_effective_folds} folds.")
+            if run_oof and not self.settings.adaptive_layer_deadzone:
+                print(
+                    "* Enable adaptive_layer_deadzone to apply OOF floors to deployed gates."
+                )
 
         for layer_idx in condition_indices:
             bank = self.condition_vectors[layer_idx]
@@ -2041,29 +2129,33 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             self.layer_good_max[layer_idx] = float(sim_g.max().item())
 
             if run_oof:
-                if oof_k >= 2:
+                if self.oof_effective_folds >= 2:
                     oof_sep, oof_gmax, safe_dz = _compute_oof_linear_probe_metrics(
                         probe_good[:, layer_idx],
                         probe_bad[:, layer_idx],
-                        cv_folds=oof_k,
+                        cv_folds=self.oof_effective_folds,
                         l2_reg=self.settings.probe_l2,
                         center_residuals=self.settings.center_residuals,
                         mad_scale=self.settings.oof_deadzone_mad_scale,
                         good_folds=oof_good_folds,
                         bad_folds=oof_bad_folds,
                     )
-                    self.layer_oof_separations[layer_idx] = oof_sep
-                    self.layer_oof_good_max[layer_idx] = oof_gmax
-                    self.layer_safe_deadzones[layer_idx] = safe_dz
                 else:
                     assert logits_g is not None
-                    self.layer_oof_separations[layer_idx] = self.layer_separations[
-                        layer_idx
-                    ]
-                    self.layer_oof_good_max[layer_idx] = self.layer_good_max[layer_idx]
-                    self.layer_safe_deadzones[layer_idx] = _safe_deadzone_from_logits(
+                    oof_sep = self.layer_separations[layer_idx]
+                    oof_gmax = self.layer_good_max[layer_idx]
+                    safe_dz = _safe_deadzone_from_logits(
                         logits_g, mad_scale=self.settings.oof_deadzone_mad_scale
                     )
+                self.layer_oof_separations[layer_idx] = oof_sep
+                self.layer_oof_good_max[layer_idx] = oof_gmax
+                # The installed probe was trained on every row. Its benign
+                # scores can exceed all held-out scores, including at zero MAD.
+                good_max = max(oof_gmax, self.layer_good_max[layer_idx])
+                self.layer_safe_deadzones[layer_idx] = min(
+                    1.0 + 1e-6,
+                    max(safe_dz, good_max + self.settings.adaptive_deadzone_margin),
+                )
 
         self._ara_delegate: ARA | None = None
         self._cascaded_delegate: CascadedARA | None = None
@@ -2198,7 +2290,18 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             weight_distributions=suggest_weight_distributions(model, trial),
         )
 
-    def _resolve_sensor_layer(self, active_layers: Sequence[int]) -> int | None:
+    def _adaptive_deadzone(self, idx: int) -> float:
+        """Use the same reachable score range for sensor selection and deployment."""
+        if self.settings.calibration_mode == "oof" and idx in self.layer_safe_deadzones:
+            return self.layer_safe_deadzones[idx]
+        good_max = self.layer_good_max.get(idx, -math.inf)
+        return min(1.0 + 1e-6, good_max + self.settings.adaptive_deadzone_margin)
+
+    def _resolve_sensor_layer(
+        self,
+        active_layers: Sequence[int],
+        parameters: GatedLoRAParameters | None = None,
+    ) -> int | None:
         if self.settings.gate_mode != "sensor":
             return None
         first_active = min(active_layers)
@@ -2215,6 +2318,28 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         ]
         if not candidates:
             return first_active
+        if self.settings.adaptive_layer_deadzone:
+            usable = [idx for idx in candidates if self._adaptive_deadzone(idx) < 1.0]
+            if usable:
+                candidates = usable
+                if self.settings.token_mode == "streaming":
+                    # Streaming also requires reaching the lifted threshold.
+                    margin = (
+                        parameters.deadzone_margin
+                        if parameters
+                        else self.settings.deadzone_margin
+                    )
+                    reachable = [
+                        idx
+                        for idx in usable
+                        if self._adaptive_deadzone(idx) + margin <= 1.0
+                    ]
+                    if reachable:
+                        candidates = reachable
+                    else:
+                        print("* No adaptive sensor can reach the streaming threshold.")
+            else:
+                print("* All eligible adaptive sensors are permanently silent.")
         separations = (
             self.layer_oof_separations
             if (self.settings.calibration_mode == "oof" and self.layer_oof_separations)
@@ -2314,7 +2439,9 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     )
 
             if active_conditions:
-                sensor_layer = self._resolve_sensor_layer(sorted(active_conditions))
+                sensor_layer = self._resolve_sensor_layer(
+                    sorted(active_conditions), parameters
+                )
                 if sensor_layer is not None and sensor_layer not in active_conditions:
                     active_conditions[sensor_layer] = self.condition_vectors[
                         sensor_layer
@@ -2350,27 +2477,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                                 deadzone=base_dz,
                             )
                             continue
-                        if (
-                            self.settings.calibration_mode == "oof"
-                            and idx in self.layer_safe_deadzones
-                        ):
-                            good_max = self.layer_oof_good_max.get(idx, float("-inf"))
-                            lifted_dz = min(
-                                1.0 + 1e-6,
-                                max(
-                                    self.layer_safe_deadzones[idx],
-                                    good_max + self.settings.adaptive_deadzone_margin,
-                                ),
-                            )
-                        else:
-                            good_max = self.layer_good_max.get(idx, float("-inf"))
-                            # Clamp slightly above 1.0 (FP32 cosine max) so genuinely
-                            # unseparated layers stay mathematically silent (g == 0.0)
-                            # instead of falsely latching sticky_max.
-                            lifted_dz = min(
-                                1.0 + 1e-6,
-                                good_max + self.settings.adaptive_deadzone_margin,
-                            )
+                        lifted_dz = self._adaptive_deadzone(idx)
                         if lifted_dz > base_dz:
                             safe_dz = lifted_dz
                             safe_th = max(base_th, safe_dz + parameters.deadzone_margin)
@@ -2384,7 +2491,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                         ):
                             print(
                                 f"* Note: adaptive_layer_deadzone lifted sensor layer {idx} "
-                                f"threshold to {safe_th:.3f} (good_max={good_max:.3f}) above "
+                                f"threshold to {safe_th:.3f} (deadzone={safe_dz:.3f}) above "
                                 f"threshold_max={self.settings.threshold_max:.3f}."
                             )
                         layer_configs[idx] = LayerGateConfig(
@@ -2393,15 +2500,16 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                             deadzone=safe_dz,
                         )
                 ctrl_metadata: dict[str, Any] = {}
-                if self.settings.phase_mode == "inside_think":
-                    if getattr(self, "_phase_markers", None) is not None:
-                        assert self._phase_markers is not None
-                        open_ids, close_ids = self._phase_markers
-                        ctrl_metadata["phase_open_ids"] = list(open_ids)
-                        ctrl_metadata["phase_close_ids"] = list(close_ids)
-                    whitespace_ids = getattr(self, "_phase_whitespace_ids", ())
-                    if whitespace_ids:
-                        ctrl_metadata["phase_whitespace_ids"] = list(whitespace_ids)
+                if self._phase_markers is not None:
+                    open_ids, close_ids = self._phase_markers
+                    ctrl_metadata["phase_open_ids"] = list(open_ids)
+                    ctrl_metadata["phase_close_ids"] = list(close_ids)
+                # None means no tokenizer. An empty set explicitly disables
+                # vocabulary-specific fallback IDs on ID-only requests.
+                if self._phase_whitespace_ids is not None:
+                    ctrl_metadata["phase_whitespace_ids"] = list(
+                        self._phase_whitespace_ids
+                    )
                 controller = ConditionalGateController(
                     condition_vectors=active_conditions,
                     threshold=parameters.threshold,
