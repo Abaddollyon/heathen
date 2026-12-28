@@ -35,6 +35,7 @@ from .export import (
     merge_safetensors_streaming,
     write_gguf_cvector,
 )
+from .export.gguf_lora import resolve_gguf_lora_output_path
 from .model import Model
 from .modifier import ModifierEntry, load_and_init_modifiers
 from .modifiers.ara_math import ARANumericalError
@@ -353,7 +354,9 @@ class HeathenSession:
         ):
             extra = (
                 " (and will omit gated fixed-magnitude row scales)"
-                if getattr(gate_controller, "row_scales", None)
+                # GGUF export refits the controller's row scales into the factors.
+                if resolved_strategy != ExportStrategy.GGUF_LORA
+                and getattr(gate_controller, "row_scales", None)
                 else ""
             )
             warnings.warn(
@@ -488,14 +491,10 @@ class HeathenSession:
                 )
 
             case ExportStrategy.GGUF_LORA:
-                gguf_path = (
-                    out_path / "adapter.gguf"
-                    if (out_path.is_dir() or out_path.suffix.lower() != ".gguf")
-                    else out_path
-                )
+                kwargs.setdefault("gate_controller", gate_controller)
                 return export_peft_to_gguf_lora(
                     self.model,
-                    gguf_path,
+                    resolve_gguf_lora_output_path(out_path),
                     **kwargs,
                 )
 

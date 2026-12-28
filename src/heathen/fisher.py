@@ -7,13 +7,10 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
-import shutil
-import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import torch
@@ -22,6 +19,14 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
+
+from ._safe_io import (
+    atomic_replace_files,
+    atomic_write_bundle,
+    reject_duplicate_keys,
+    validate_relative_child,
+    validate_safe_path,
+)
 
 __all__ = [
     "FISHER_FORMAT_VERSION",
@@ -77,13 +82,6 @@ class ModuleCurvature:
                 and self.n_grad > 0
             )
         return True
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in JSON object")
-    return result
 
 
 def _validate_curvature(curvature: ModuleCurvature) -> None:
@@ -156,32 +154,6 @@ def _validate_curvature(curvature: ModuleCurvature) -> None:
             raise ValueError("input_factors eigenvalues must be non-negative")
 
 
-def _validate_safe_path(path: Path) -> None:
-    raw = str(path)
-    if "\x00" in raw:
-        raise ValueError("Path must not contain null bytes")
-    if path.is_symlink():
-        raise ValueError(f"Refusing to operate on symbolic link {path}")
-
-
-def _validate_relative_filename(filename: str, base_dir: Path) -> Path:
-    if not isinstance(filename, str) or not filename or "\x00" in filename:
-        raise ValueError(f"Invalid filename {filename!r}")
-    if "\\" in filename:
-        raise ValueError(f"Filename {filename!r} must not contain backslashes")
-    rel = PurePosixPath(filename)
-    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) != 1:
-        raise ValueError(f"Unsafe relative path {filename!r}")
-    target = base_dir / rel.name
-    if target.is_symlink():
-        raise ValueError(f"Refusing to follow symbolic link {target}")
-    resolved_base = base_dir.resolve()
-    resolved_target = target.resolve()
-    if not resolved_target.is_relative_to(resolved_base):
-        raise ValueError(f"Path {filename!r} escapes directory {base_dir}")
-    return target
-
-
 @dataclass(frozen=True)
 class FisherProfile:
     """Collection of per-module curvature estimates with atomic serialization."""
@@ -199,7 +171,7 @@ class FisherProfile:
         tensor file alongside a sibling ``.json`` metadata file).
         """
         target_path = Path(path)
-        _validate_safe_path(target_path)
+        validate_safe_path(target_path)
 
         if not math.isfinite(self.damping) or self.damping < 0.0:
             raise ValueError(
@@ -268,138 +240,80 @@ class FisherProfile:
             )
 
         is_file_mode = target_path.suffix == ".safetensors"
-        if is_file_mode:
-            if target_path.exists() and target_path.is_dir():
-                raise IsADirectoryError(f"{target_path} is a directory")
-            weights_file = target_path
-            meta_file = target_path.with_suffix(".json")
-            _validate_safe_path(meta_file)
-            weights_file.parent.mkdir(parents=True, exist_ok=True)
-            metadata = {
-                "format_version": FISHER_FORMAT_VERSION,
-                "mode": self.mode,
-                "n_prompts": int(self.n_prompts),
-                "damping": float(self.damping),
-                "weights_file": weights_file.name,
-                "modules": module_entries,
-            }
-            tmp_weights = weights_file.with_name(
-                f".{weights_file.name}.tmp-{uuid.uuid4().hex}"
+        metadata_text = (
+            json.dumps(
+                {
+                    "format_version": FISHER_FORMAT_VERSION,
+                    "mode": self.mode,
+                    "n_prompts": int(self.n_prompts),
+                    "damping": float(self.damping),
+                    "weights_file": target_path.name
+                    if is_file_mode
+                    else _DIR_WEIGHTS_NAME,
+                    "modules": module_entries,
+                },
+                indent=2,
             )
-            tmp_meta = meta_file.with_name(f".{meta_file.name}.tmp-{uuid.uuid4().hex}")
-            try:
-                save_file(
-                    tensors,
-                    str(tmp_weights),
-                    metadata={
-                        "format_version": FISHER_FORMAT_VERSION,
-                        "mode": self.mode,
-                    },
-                )
-                tmp_meta.write_text(
-                    json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
-                )
-                os.replace(tmp_weights, weights_file)
-                os.replace(tmp_meta, meta_file)
-            finally:
-                tmp_weights.unlink(missing_ok=True)
-                tmp_meta.unlink(missing_ok=True)
-            return weights_file
+            + "\n"
+        )
 
-        # Directory mode
-        if target_path.exists() and not target_path.is_dir():
-            raise FileExistsError(
-                f"Output path {target_path} exists and is not a directory"
-            )
-        metadata = {
-            "format_version": FISHER_FORMAT_VERSION,
-            "mode": self.mode,
-            "n_prompts": int(self.n_prompts),
-            "damping": float(self.damping),
-            "weights_file": _DIR_WEIGHTS_NAME,
-            "modules": module_entries,
-        }
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        can_stage_dir = (not target_path.exists()) or (not any(target_path.iterdir()))
-        if can_stage_dir:
-            staging_dir = (
-                target_path.parent / f".{target_path.name}.tmp-{uuid.uuid4().hex}"
-            )
-            staging_dir.mkdir()
-            try:
-                save_file(
-                    tensors,
-                    str(staging_dir / _DIR_WEIGHTS_NAME),
-                    metadata={
-                        "format_version": FISHER_FORMAT_VERSION,
-                        "mode": self.mode,
-                    },
-                )
-                (staging_dir / _DIR_META_NAME).write_text(
-                    json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
-                )
-                if target_path.exists():
-                    target_path.rmdir()
-                staging_dir.rename(target_path)
-            except BaseException:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                raise
-            return target_path
-
-        # Existing non-empty directory: atomically replace both files after checking symlinks.
-        weights_file = _validate_relative_filename(_DIR_WEIGHTS_NAME, target_path)
-        meta_file = _validate_relative_filename(_DIR_META_NAME, target_path)
-        tmp_weights = target_path / f".{_DIR_WEIGHTS_NAME}.tmp-{uuid.uuid4().hex}"
-        tmp_meta = target_path / f".{_DIR_META_NAME}.tmp-{uuid.uuid4().hex}"
-        try:
+        def write_weights(path: Path) -> None:
             save_file(
                 tensors,
-                str(tmp_weights),
+                str(path),
                 metadata={"format_version": FISHER_FORMAT_VERSION, "mode": self.mode},
             )
-            tmp_meta.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp_weights, weights_file)
-            os.replace(tmp_meta, meta_file)
-        finally:
-            tmp_weights.unlink(missing_ok=True)
-            tmp_meta.unlink(missing_ok=True)
+
+        def write_metadata(path: Path) -> None:
+            path.write_text(metadata_text, encoding="utf-8")
+
+        if not is_file_mode:
+            return atomic_write_bundle(
+                target_path,
+                {_DIR_WEIGHTS_NAME: write_weights, _DIR_META_NAME: write_metadata},
+            )
+
+        if target_path.is_dir():
+            raise IsADirectoryError(f"{target_path} is a directory")
+        meta_file = target_path.with_suffix(".json")
+        validate_safe_path(meta_file)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_replace_files({target_path: write_weights, meta_file: write_metadata})
         return target_path
 
     @classmethod
     def load(cls, path: str | Path) -> FisherProfile:
         """Load and strictly validate a saved ``FisherProfile``."""
         source_path = Path(path)
-        _validate_safe_path(source_path)
+        validate_safe_path(source_path)
         if not source_path.exists():
             raise FileNotFoundError(f"FisherProfile path {source_path} does not exist")
 
         if source_path.is_dir():
             base_dir = source_path
-            meta_file = _validate_relative_filename(_DIR_META_NAME, base_dir)
+            meta_file = validate_relative_child(_DIR_META_NAME, base_dir)
             if not meta_file.is_file():
                 raise FileNotFoundError(f"Missing metadata file {meta_file}")
             raw_meta = json.loads(
                 meta_file.read_text(encoding="utf-8"),
-                object_pairs_hook=_reject_duplicate_keys,
+                object_pairs_hook=reject_duplicate_keys,
             )
             weights_name = raw_meta.get("weights_file", _DIR_WEIGHTS_NAME)
-            weights_file = _validate_relative_filename(weights_name, base_dir)
+            weights_file = validate_relative_child(weights_name, base_dir)
         elif source_path.suffix == ".safetensors":
             base_dir = source_path.parent
             weights_file = source_path
             meta_file = source_path.with_suffix(".json")
-            _validate_safe_path(meta_file)
+            validate_safe_path(meta_file)
             if not meta_file.is_file():
                 raise FileNotFoundError(f"Missing metadata file {meta_file}")
             raw_meta = json.loads(
                 meta_file.read_text(encoding="utf-8"),
-                object_pairs_hook=_reject_duplicate_keys,
+                object_pairs_hook=reject_duplicate_keys,
             )
             declared_weights = raw_meta.get("weights_file")
             if declared_weights is not None:
-                resolved_declared = _validate_relative_filename(
-                    declared_weights, base_dir
-                )
+                resolved_declared = validate_relative_child(declared_weights, base_dir)
                 if resolved_declared.resolve() != weights_file.resolve():
                     raise ValueError(
                         f"Metadata weights_file {declared_weights!r} does not match {weights_file.name!r}"
@@ -409,12 +323,12 @@ class FisherProfile:
             meta_file = source_path
             raw_meta = json.loads(
                 meta_file.read_text(encoding="utf-8"),
-                object_pairs_hook=_reject_duplicate_keys,
+                object_pairs_hook=reject_duplicate_keys,
             )
             weights_name = raw_meta.get("weights_file")
             if not isinstance(weights_name, str):
                 raise ValueError(f"{meta_file} missing valid 'weights_file'")
-            weights_file = _validate_relative_filename(weights_name, base_dir)
+            weights_file = validate_relative_child(weights_name, base_dir)
         else:
             raise ValueError(
                 f"Unsupported FisherProfile path {source_path}: expected directory, "

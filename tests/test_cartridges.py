@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import torch
 import torch.linalg as LA
@@ -18,14 +19,17 @@ from heathen.cartridges import (
     CartridgeLayer,
     TraitCartridge,
     apply_cartridge_to_model,
+    cartridge_layer_from_gated_delta,
     clear_cartridge_row_scales,
     compose_cartridges,
     extract_cartridge_from_model,
+    gated_delta_from_cartridge_layer,
     measure_crosstalk,
     orthogonalize_cartridges,
 )
 from heathen.contracts import EditPlan, TargetEdit
 from heathen.modifiers.ara_math import row_scale as compute_ara_row_scale
+from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
 from heathen.nullspace import collect_capability_basis
 from heathen.soup import compute_effective_delta, soup_edit_plans
 
@@ -1177,6 +1181,141 @@ class PeftExtractApplyTests(unittest.TestCase):
         clear_cartridge_row_scales(wrapper)
         self.assertEqual(len(proj_a_mod._forward_hooks), 0)
         self.assertEqual(wrapper.get_active_row_scales(), {})
+
+
+class _TinyDecoderLayer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(8, 8)
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        return self.proj(hidden_states)
+
+
+class _TinyDecoder(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([_TinyDecoderLayer()])
+
+    def forward(self, x: Tensor) -> Tensor:
+        for layer in cast(nn.ModuleList, self.model.layers):
+            x = layer(x)
+        return x
+
+
+class GatedDeltaInteropTests(unittest.TestCase):
+    MODULE = "model.layers.0.proj"
+
+    def _spec(self, row_scale: Tensor | None) -> GatedDeltaSpec:
+        gen = torch.Generator().manual_seed(5)
+        return GatedDeltaSpec(
+            self.MODULE,
+            0,
+            torch.randn(2, 8, generator=gen),
+            torch.randn(8, 2, generator=gen),
+            0.3,
+            row_scale=row_scale,
+        )
+
+    def test_gated_delta_round_trip_is_lossless(self) -> None:
+        for row_scale in (None, torch.ones(8), torch.linspace(0.7, 1.3, 8)):
+            with self.subTest(row_scale=row_scale):
+                spec = self._spec(row_scale)
+                layer = cartridge_layer_from_gated_delta(spec)
+                back = gated_delta_from_cartridge_layer(layer)
+                self.assertEqual(
+                    (back.module_name, back.layer_index, back.scaling),
+                    (spec.module_name, spec.layer_index, spec.scaling),
+                )
+                self.assertTrue(torch.equal(back.lora_a, spec.lora_a))
+                self.assertTrue(torch.equal(back.lora_b, spec.lora_b))
+                self.assertEqual(back.lora_a.dtype, spec.lora_a.dtype)
+                if row_scale is None:
+                    self.assertIsNone(back.row_scale)
+                else:
+                    assert back.row_scale is not None
+                    self.assertTrue(torch.equal(back.row_scale, row_scale))
+                # The copies don't alias the source.
+                layer.lora_A.zero_()
+                self.assertTrue(spec.lora_a.any())
+                self.assertTrue(back.lora_a.any())
+
+        layer = _make_layer("proj", 4, 4)
+        with self.assertRaisesRegex(ValueError, "layer_index"):
+            gated_delta_from_cartridge_layer(layer)
+        with self.assertRaisesRegex(ValueError, "layer_index"):
+            gated_delta_from_cartridge_layer(layer, layer_index=-1)
+        self.assertEqual(
+            gated_delta_from_cartridge_layer(layer, layer_index=3).layer_index, 3
+        )
+        expert = _make_layer("model.layers.7.mlp.experts.2.down_proj", 4, 4)
+        self.assertEqual(gated_delta_from_cartridge_layer(expert).layer_index, 7)
+
+    def test_extract_uses_controller_owned_edits(self) -> None:
+        spec = self._spec(torch.linspace(0.7, 1.3, 8))
+        for standalone in (False, True):
+            for sensor in (False, True):
+                with self.subTest(standalone=standalone, sensor=sensor):
+                    torch.manual_seed(3)
+                    base = _TinyDecoder()
+                    x = torch.randn(1, 4, 8)
+                    linear = cast(nn.Linear, base.get_submodule("model.layers.0.proj"))
+                    weight = linear.weight.detach().clone()
+                    bias = linear.bias.detach().clone()
+                    peft_model = get_peft_model(
+                        cast(Any, base),
+                        LoraConfig(r=2, lora_alpha=2, target_modules=["proj"]),
+                    )
+                    mod = cast(
+                        Any, peft_model.get_submodule(f"base_model.model.{self.MODULE}")
+                    )
+                    with torch.no_grad():
+                        mod.lora_A["default"].weight.copy_(spec.lora_a)
+                        mod.lora_B["default"].weight.copy_(
+                            torch.zeros(8, 2)
+                            if standalone
+                            else spec.scaling * spec.lora_b
+                        )
+                    # The gate is saturated for every token: the probe's bias is large.
+                    controller = ConditionalGateController(
+                        {0: torch.ones(8)},
+                        threshold=0.1,
+                        temperature=0.01,
+                        deadzone=0.05,
+                        gate_scorer="linear_probe",
+                        probe_biases={0: 1000.0},
+                        gate_mode="sensor" if sensor else "per_layer",
+                        row_scales={self.MODULE: cast(Tensor, spec.row_scale)},
+                        deltas={self.MODULE: spec} if standalone else None,
+                    )
+                    with controller.attach(cast(Any, peft_model)):
+                        extracted = extract_cartridge_from_model(
+                            peft_model, name="gated"
+                        )
+                        with torch.no_grad():
+                            live = peft_model(x)
+                        additive = extract_cartridge_from_model(
+                            peft_model, name="additive", include_row_scales=False
+                        )
+                    delta = extracted.effective_delta(self.MODULE, weight)
+                    torch.testing.assert_close(
+                        live, x @ (weight + delta).T + bias, rtol=1e-5, atol=1e-5
+                    )
+                    self.assertIsNone(additive.layers[self.MODULE].row_scale)
+
+                    # A detached controller only counts when passed explicitly.
+                    detached = extract_cartridge_from_model(peft_model, name="off")
+                    self.assertTrue(
+                        self.MODULE not in detached.layers
+                        or detached.layers[self.MODULE].row_scale is None
+                    )
+                    explicit = extract_cartridge_from_model(
+                        peft_model, name="explicit", gate_controller=controller
+                    )
+                    torch.testing.assert_close(
+                        explicit.effective_delta(self.MODULE, weight), delta
+                    )
 
 
 if __name__ == "__main__":
