@@ -102,13 +102,12 @@ def _strip_think_blocks(text: str) -> str:
                 block_has_nonws_prefix = any(part.strip() for part in parts)
                 block_has_close = None
                 depth = 1
-            elif tag in _COT_CLOSE_TAGS:
-                if not seen_closed_block:
-                    # Stray closing tag at depth 0 before any closed block: treat
-                    # preceding text as chat-template-prefilled reasoning (e.g.,
-                    # Qwen3.5 / DeepSeek-R1 / Ministral-3-Reasoning / LFM2.5).
-                    parts.clear()
-                    seen_closed_block = True
+            elif tag in _COT_CLOSE_TAGS and not seen_closed_block:
+                # Stray closing tag at depth 0 before any closed block: treat
+                # preceding text as chat-template-prefilled reasoning (e.g.,
+                # Qwen3.5 / DeepSeek-R1 / Ministral-3-Reasoning / LFM2.5).
+                parts.clear()
+                seen_closed_block = True
             cursor = match.end()
         elif tag == active_open:
             depth += 1
