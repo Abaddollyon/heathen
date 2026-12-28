@@ -15,16 +15,20 @@ import torch
 from optuna import Trial
 from peft.tuners.lora.layer import Linear
 from pydantic import (
-    BaseModel,
     Field,
     PositiveInt,
 )
 from torch import Tensor
 from torch.optim import LBFGS
 
-from heathen.config import DatasetSpecification, SingleDatasetSpecification
 from heathen.model import Model
-from heathen.modifier import Context, Modifier, Serializable
+from heathen.modifier import (
+    Context,
+    Modifier,
+    PromptPairSettings,
+    Serializable,
+    load_good_bad_prompts,
+)
 from heathen.modifiers.ara_math import (
     ARANumericalError,
     adapter_output,
@@ -34,7 +38,7 @@ from heathen.modifiers.ara_math import (
     row_scale,
 )
 from heathen.modifiers.warm_start import compute_procrustes_warm_start
-from heathen.utils import format_dataset_specification, print
+from heathen.utils import print
 
 
 @dataclass
@@ -60,25 +64,7 @@ class Parameters(Serializable):
         return Parameters(**data)
 
 
-class Settings(BaseModel):
-    good_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmless_alpaca",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce desirable responses.",
-    )
-
-    bad_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmful_behaviors",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce undesirable responses.",
-    )
-
+class Settings(PromptPairSettings):
     preserve_row_magnitudes: bool = Field(
         default=True,
         description=(
@@ -229,24 +215,11 @@ class ARA(Modifier[Parameters]):
     def init(self, ctx: Context) -> None:
         model = ctx.get_model()
 
-        print()
-        print(
-            f"Loading good prompts from [bold]{format_dataset_specification(self.settings.good_prompts)}[/]..."
+        good_prompts, bad_prompts = load_good_bad_prompts(
+            ctx, self.settings, method_name="ARA"
         )
-        good_prompts = ctx.load_prompts(self.settings.good_prompts)
-        print(f"* [bold]{len(good_prompts)}[/] prompts loaded")
-
-        print()
-        print(
-            f"Loading bad prompts from [bold]{format_dataset_specification(self.settings.bad_prompts)}[/]..."
-        )
-        bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
-        print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
-
         self.good_prompt_count = len(good_prompts)
         self.bad_prompt_count = len(bad_prompts)
-        if not self.good_prompt_count or not self.bad_prompt_count:
-            raise ValueError("ARA requires nonempty good and bad prompt sets")
 
         print()
         print("Obtaining module I/O for good prompts...")

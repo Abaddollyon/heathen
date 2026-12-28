@@ -13,12 +13,12 @@ import bitsandbytes.functional as BNB_F
 import torch
 from optuna import Trial
 from peft.tuners.lora.layer import Linear
-from pydantic import BaseModel, Field
+from pydantic import Field
 from torch import Tensor
 
-from heathen.config import DatasetSpecification, SingleDatasetSpecification
+from heathen.config import DatasetSpecification
 from heathen.model import Model
-from heathen.modifier import Context, Modifier, Serializable
+from heathen.modifier import Context, Modifier, PromptPairSettings, Serializable
 from heathen.modifiers.abliteration import WeightDistribution
 from heathen.modifiers.ara_math import ARANumericalError, row_scale
 from heathen.utils import format_dataset_specification, print
@@ -48,25 +48,7 @@ class Parameters(Serializable):
         )
 
 
-class Settings(BaseModel):
-    good_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmless_alpaca",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce desirable responses.",
-    )
-
-    bad_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmful_behaviors",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce undesirable responses.",
-    )
-
+class Settings(PromptPairSettings):
     preserve_row_magnitudes: bool = Field(
         default=True,
         description=(

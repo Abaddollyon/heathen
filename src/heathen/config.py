@@ -93,14 +93,7 @@ DatasetSpecification: TypeAlias = (
 )
 
 
-class ScorerConfig(BaseModel):
-    """
-    Configuration for a scorer plugin.
-
-    TOML format:
-    - { plugin = "<plugin>", optimization = "<optimization>", instance_name = "<optional>" }
-    """
-
+class _PluginConfigBase(BaseModel):
     plugin: str = Field(
         description=(
             "Plugin to load. Either a file path with class name "
@@ -108,6 +101,37 @@ class ScorerConfig(BaseModel):
             "(`module.submodule.ClassName`)."
         ),
     )
+
+    instance_name: str | None = Field(
+        default=None,
+        description="Optional name to distinguish multiple instances of the same plugin class.",
+    )
+
+    @field_validator("instance_name")
+    @classmethod
+    def validate_instance_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+
+        if not value.strip():
+            raise ValueError("cannot be empty or whitespace")
+
+        if "." in value:
+            raise ValueError("'.' is not allowed")
+
+        if any(char.isspace() for char in value):
+            raise ValueError("whitespace is not allowed")
+
+        return value
+
+
+class ScorerConfig(_PluginConfigBase):
+    """
+    Configuration for a scorer plugin.
+
+    TOML format:
+    - { plugin = "<plugin>", optimization = "<optimization>", instance_name = "<optional>" }
+    """
 
     optimization: Literal["minimize", "maximize", "none"] = Field(
         description=(
@@ -125,39 +149,14 @@ class ScorerConfig(BaseModel):
         ),
     )
 
-    @field_validator("instance_name")
-    @classmethod
-    def validate_instance_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
 
-        if not value.strip():
-            raise ValueError("cannot be empty or whitespace")
-
-        if "." in value:
-            raise ValueError("'.' is not allowed")
-
-        if any(char.isspace() for char in value):
-            raise ValueError("whitespace is not allowed")
-
-        return value
-
-
-class ModifierConfig(BaseModel):
+class ModifierConfig(_PluginConfigBase):
     """
     Configuration for a modifier plugin.
 
     TOML format:
     - { plugin = "<plugin>", instance_name = "<optional>" }
     """
-
-    plugin: str = Field(
-        description=(
-            "Plugin to load. Either a file path with class name "
-            "(`path/to/plugin.py:ClassName`) or a fully-qualified import path "
-            "(`module.submodule.ClassName`)."
-        ),
-    )
 
     instance_name: str | None = Field(
         default=None,
@@ -166,23 +165,6 @@ class ModifierConfig(BaseModel):
             "Instance-specific settings live under `[modifier.<ClassName>_<instance_name>]`."
         ),
     )
-
-    @field_validator("instance_name")
-    @classmethod
-    def validate_instance_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-
-        if not value.strip():
-            raise ValueError("cannot be empty or whitespace")
-
-        if "." in value:
-            raise ValueError("'.' is not allowed")
-
-        if any(char.isspace() for char in value):
-            raise ValueError("whitespace is not allowed")
-
-        return value
 
 
 class BenchmarkSpecification(BaseModel):
@@ -198,17 +180,12 @@ class BenchmarkSpecification(BaseModel):
 
 
 def _config_path() -> str:
-    if "HEATHEN_CONFIG_FILE" in os.environ:
-        path = os.environ["HEATHEN_CONFIG_FILE"]
-        if not os.path.isfile(path):
-            raise SystemExit(f"heathen: configuration file {path} does not exist")
-        return path
-
-    if "HERETIC_CONFIG_FILE" in os.environ:
-        path = os.environ["HERETIC_CONFIG_FILE"]
-        if not os.path.isfile(path):
-            raise SystemExit(f"heathen: configuration file {path} does not exist")
-        return path
+    for env_var in ("HEATHEN_CONFIG_FILE", "HERETIC_CONFIG_FILE"):
+        if env_var in os.environ:
+            path = os.environ[env_var]
+            if not os.path.isfile(path):
+                raise SystemExit(f"heathen: configuration file {path} does not exist")
+            return path
 
     return "config.toml"
 

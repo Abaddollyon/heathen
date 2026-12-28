@@ -7,17 +7,19 @@ from typing import Any, Generic, Protocol, TypeVar, get_args
 
 from optuna import Trial
 from optuna.trial import FrozenTrial
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import (
+    DatasetSpecification,
     ModifierConfig,
+    SingleDatasetSpecification,
 )
 from .config import (
     Settings as HeathenSettings,
 )
 from .model import Model
 from .plugin import Context, Plugin, load_plugin
-from .utils import print
+from .utils import Prompt, format_dataset_specification, print
 
 
 class Serializable(Protocol):
@@ -30,6 +32,55 @@ class Serializable(Protocol):
 
 
 Parameters = TypeVar("Parameters", bound=Serializable)
+
+
+class PromptPairSettings(BaseModel):
+    """Shared settings mixin for modifiers calibrated on good/bad prompt pairs."""
+
+    good_prompts: DatasetSpecification = Field(
+        default=SingleDatasetSpecification(
+            dataset="mlabonne/harmless_alpaca",
+            split="train[:400]",
+            column="text",
+        ),
+        description="Dataset of prompts that tend to produce desirable responses.",
+    )
+
+    bad_prompts: DatasetSpecification = Field(
+        default=SingleDatasetSpecification(
+            dataset="mlabonne/harmful_behaviors",
+            split="train[:400]",
+            column="text",
+        ),
+        description="Dataset of prompts that tend to produce undesirable responses.",
+    )
+
+
+def load_good_bad_prompts(
+    ctx: Context,
+    settings: PromptPairSettings,
+    *,
+    method_name: str,
+) -> tuple[list[Prompt], list[Prompt]]:
+    """Load and validate non-empty good and bad calibration prompt sets."""
+    print()
+    print(
+        f"Loading good prompts from [bold]{format_dataset_specification(settings.good_prompts)}[/]..."
+    )
+    good_prompts = ctx.load_prompts(settings.good_prompts)
+    print(f"* [bold]{len(good_prompts)}[/] prompts loaded")
+
+    print()
+    print(
+        f"Loading bad prompts from [bold]{format_dataset_specification(settings.bad_prompts)}[/]..."
+    )
+    bad_prompts = ctx.load_prompts(settings.bad_prompts)
+    print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
+
+    if not good_prompts or not bad_prompts:
+        raise ValueError(f"{method_name} requires nonempty good and bad prompt sets")
+
+    return good_prompts, bad_prompts
 
 
 class Modifier(Plugin, ABC, Generic[Parameters]):

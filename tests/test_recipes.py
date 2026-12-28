@@ -305,7 +305,44 @@ class BuildRecipeSettingsTests(unittest.TestCase):
         self.assertEqual(zt_mod["inner_method"], "ara")
         self.assertEqual(zt_mod["gate_mode"], "sticky_max")
         self.assertEqual(zt_mod["lora_rank"], 16)
+        self.assertEqual(zt_mod["threshold_max"], 0.40)
+        self.assertEqual(zt_mod["probe_l2"], 0.01)
+        self.assertNotIn("gate_scorer", zt_mod)
         self.assertTrue(zt_mod["preserve_row_magnitudes"])
+
+        zt_probe, _ = build_recipe_settings(
+            "zero-tax",
+            "org/model",
+            extra_settings={"modifier": {"GatedLoRA": {"gate_scorer": "linear_probe"}}},
+        )
+        assert zt_probe.model_extra is not None
+        self.assertEqual(
+            zt_probe.model_extra["modifier"]["GatedLoRA"]["gate_scorer"],
+            "linear_probe",
+        )
+        self.assertEqual(
+            zt_probe.model_extra["modifier"]["GatedLoRA"]["threshold_max"],
+            0.60,
+        )
+
+        # Explicit threshold_max override is respected even when gate_scorer is linear_probe.
+        zt_probe_custom, _ = build_recipe_settings(
+            "zero-tax",
+            "org/model",
+            extra_settings={
+                "modifier": {
+                    "GatedLoRA": {
+                        "gate_scorer": "linear_probe",
+                        "threshold_max": 0.55,
+                    }
+                }
+            },
+        )
+        assert zt_probe_custom.model_extra is not None
+        self.assertEqual(
+            zt_probe_custom.model_extra["modifier"]["GatedLoRA"]["threshold_max"],
+            0.55,
+        )
 
         moe_settings, moe_cfg = build_recipe_settings("moe", "/models/qwen3-moe")
         self.assertEqual(

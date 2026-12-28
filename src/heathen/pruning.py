@@ -74,10 +74,6 @@ class HybridQmcTpeSampler(BaseSampler):
     def qmc_sampler(self) -> QMCSampler:
         return self._qmc_sampler
 
-    @property
-    def tpe_sampler(self) -> TPESampler:
-        return self._tpe_sampler
-
     def _select_sampler(self, trial: FrozenTrial) -> BaseSampler:
         if trial.number < self.n_startup_trials:
             return self._qmc_sampler

@@ -7,40 +7,28 @@ import hashlib
 import json
 import os
 import platform
+import sys
 import tempfile
 import traceback
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-import huggingface_hub
-import tomli_w
-import torch
-from datasets import DatasetDict, ReadInstruction, load_dataset, load_from_disk
-from datasets.config import DATASET_STATE_JSON_FILENAME
-from datasets.download.download_manager import DownloadMode
-from datasets.utils.info_utils import VerificationMode
-from huggingface_hub.utils import validate_repo_id
-from optuna import Trial
-from optuna.study import StudyDirection
-from optuna.trial import FrozenTrial
-from psutil import Process
-from questionary import Question
 from rich.console import Console
 
-from .config import DatasetSpecification, Settings, SingleDatasetSpecification
-from .system import (
-    get_accelerator_info_dict,
-    get_cpu_info_dict,
-    get_heathen_version_info,
-    get_python_env_info_dict,
-    get_requirements_dict,
-    is_xpu_available,
-)
-
 if TYPE_CHECKING:
+    import torch
+    from optuna import Trial
+    from optuna.study import StudyDirection
+    from optuna.trial import FrozenTrial
+    from questionary import Question
+    from torch import nn
+
+    from .config import DatasetSpecification, Settings, SingleDatasetSpecification
     from .modifier import Modifier
 
 
@@ -48,6 +36,80 @@ T = TypeVar("T")
 
 
 print = Console(highlight=False).print
+
+
+def lazy_module_exports(
+    exports: Mapping[str, str],
+    module_name: str,
+) -> tuple[Callable[[str], object], Callable[[], list[str]]]:
+    """Build PEP 562 ``(__getattr__, __dir__)`` helpers for lazy package exports."""
+
+    def _getattr(name: str) -> object:
+        if name not in exports:
+            raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
+        value = getattr(import_module(exports[name], module_name), name)
+        module = sys.modules.get(module_name)
+        if module is not None:
+            setattr(module, name, value)
+        return value
+
+    def _dir() -> list[str]:
+        module = sys.modules.get(module_name)
+        existing = vars(module) if module is not None else ()
+        return sorted({*existing, *exports})
+
+    return _getattr, _dir
+
+
+def unwrap_nn_module(model: Any, *, strip_peft: bool = False) -> nn.Module:
+    """Extract the underlying ``torch.nn.Module`` from a Heathen ``Model`` or module.
+
+    When ``strip_peft`` is True, also unwraps PEFT adapters via ``get_base_model()``
+    so module names stay stable across adapter attachment. Keep it False when
+    attaching hooks that must observe LoRA adapter deltas.
+    """
+    from torch import nn
+
+    if isinstance(model, nn.Module):
+        inner: Any = model
+    else:
+        candidate = getattr(model, "model", None)
+        if isinstance(candidate, nn.Module):
+            inner = candidate
+        else:
+            raise TypeError(
+                f"Expected a torch.nn.Module or Heathen Model wrapper, got {type(model).__name__}"
+            )
+    if strip_peft and hasattr(inner, "get_base_model"):
+        base = inner.get_base_model()
+        if isinstance(base, nn.Module):
+            return base
+    return inner
+
+
+def infer_model_device(module: nn.Module) -> torch.device:
+    """Infer the primary non-meta ``torch.device`` of an ``nn.Module``."""
+    import torch
+
+    for param in module.parameters():
+        if not param.is_meta:
+            return param.device
+    for buf in module.buffers():
+        if not buf.is_meta:
+            return buf.device
+    dev = getattr(module, "device", None)
+    if isinstance(dev, torch.device) and dev.type != "meta":
+        return dev
+    if isinstance(dev, str) and dev != "meta":
+        return torch.device(dev)
+    return torch.device("cpu")
+
+
+def canonical_module_name(name: str) -> str:
+    """Strip PEFT ``base_model.model.`` wrapper prefixes to a canonical module name."""
+    while name.startswith("base_model.model."):
+        name = name.removeprefix("base_model.model.")
+    return name
 
 
 def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -70,12 +132,19 @@ def parse_study_direction(optimization: str) -> StudyDirection:
     Converts the optimization value stored as a `str` to the
     `StudyDirection` object required by Optuna.
     """
+    from optuna.study import StudyDirection
+
     if optimization == "none":
         return StudyDirection.NOT_SET
     return StudyDirection[optimization.upper()]
 
 
 def print_memory_usage():
+    import torch
+    from psutil import Process
+
+    from .system import is_xpu_available
+
     def p(label: str, size_in_bytes: int):
         print(f"[grey50]{label}: [bold]{size_in_bytes / (1024**3):.2f} GB[/][/]")
 
@@ -136,6 +205,7 @@ def ask_if_unset(value: T, question: Question, unsafe: bool = False) -> T:
 
 def is_hf_path(path: str) -> bool:
     """Checks whether a path likely refers to a Hugging Face repository."""
+    from huggingface_hub.utils import validate_repo_id
 
     # Match Transformers: Existing local paths take precedence over Hub lookup,
     # even if the path string is also a valid repository ID.
@@ -154,6 +224,7 @@ class Prompt:
 
 def get_split_slice(split_str: str, length: int) -> tuple[int, int]:
     """Resolves a split specification into absolute (start, end) indices."""
+    from datasets import ReadInstruction
 
     # The split name is the part before the slice, e.g. "train" in "train[:400]".
     split_name = split_str.split("[")[0]
@@ -188,6 +259,12 @@ def _load_prompts_single(
             start, end = get_split_slice(f"_{split_str}", len(prompts))
             prompts = prompts[start:end]
     else:
+        import huggingface_hub
+        from datasets import DatasetDict, load_dataset, load_from_disk
+        from datasets.config import DATASET_STATE_JSON_FILENAME
+        from datasets.download.download_manager import DownloadMode
+        from datasets.utils.info_utils import VerificationMode
+
         # All dataset sources require an explicit split and column.
         if split_str is None:
             raise ValueError(f'The "split" field is required for datasets: {path}')
@@ -265,6 +342,8 @@ def load_prompts(
     settings: Settings,
     specification: DatasetSpecification,
 ) -> list[Prompt]:
+    from .config import SingleDatasetSpecification
+
     if isinstance(specification, SingleDatasetSpecification):
         return _load_prompts_single(settings, specification)
     else:
@@ -276,6 +355,8 @@ def load_prompts(
 
 
 def format_dataset_specification(specification: DatasetSpecification) -> str:
+    from .config import SingleDatasetSpecification
+
     if isinstance(specification, SingleDatasetSpecification):
         return specification.dataset
     else:
@@ -289,6 +370,8 @@ def format_dataset_specification(specification: DatasetSpecification) -> str:
 
 
 def is_dataset_specification_reproducible(specification: DatasetSpecification) -> bool:
+    from .config import SingleDatasetSpecification
+
     if isinstance(specification, SingleDatasetSpecification):
         return is_hf_path(specification.dataset) and specification.commit is not None
     else:
@@ -387,6 +470,7 @@ def _strip_none_values(data: Any) -> Any:
 
 def generate_config_toml(settings: Settings) -> str:
     """Serializes the full Settings object to TOML."""
+    import tomli_w
 
     # The `exclude_none` option can't be used here because it only applies
     # to model fields, and does not remove None values contained in extra
@@ -396,6 +480,7 @@ def generate_config_toml(settings: Settings) -> str:
 
 def generate_requirements_txt() -> str:
     """Collects direct project dependencies as a formatted string."""
+    from .system import get_requirements_dict
 
     requirements = [
         f"{package}=={version}" for package, version in get_requirements_dict().items()
@@ -427,6 +512,15 @@ def generate_reproduce_readme(
     include_system_information: bool,
 ) -> str:
     """Generates the contents of a README.md for the reproduce/ folder."""
+    import torch
+
+    from .config import SingleDatasetSpecification
+    from .system import (
+        get_accelerator_info_dict,
+        get_cpu_info_dict,
+        get_heathen_version_info,
+        get_python_env_info_dict,
+    )
 
     heterogeneous_warning = ""
 
@@ -631,6 +725,15 @@ def generate_reproduce_json(
     include_system_information: bool,
 ) -> str:
     """Generates the contents of a reproduce.json file for the reproduce/ folder."""
+    import torch
+
+    from .system import (
+        get_accelerator_info_dict,
+        get_cpu_info_dict,
+        get_heathen_version_info,
+        get_python_env_info_dict,
+        get_requirements_dict,
+    )
 
     version_info = get_heathen_version_info()
 
@@ -696,6 +799,8 @@ def create_reproduce_folder(
     uploaded_model_hashes: dict[str, str],
     include_system_information: bool,
 ):
+    import huggingface_hub
+
     reproduce_dir = path / "reproduce"
     reproduce_dir.mkdir(parents=True, exist_ok=True)
 
@@ -760,6 +865,8 @@ def upload_reproduce_folder(
     trial: Trial | FrozenTrial,
     include_system_information: bool,
 ):
+    import huggingface_hub
+
     api = huggingface_hub.HfApi()
     info = api.model_info(repo_id=repo_id, files_metadata=True, token=token)
 

@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026  Heathen contributors
+#
+# Rename this file to config.toml, place it in the working directory
+# that you run Heathen from, and edit the configuration to your liking.
+#
+# Zero-Tax Anti-Slop Behavioral Cartridge preset.
+# Routes rank-16 Fixed-Mag ARA edits through a sticky-max per-token linear-probe
+# gate trained on writing prompts vs. anti-cliche + general prompts under a
+# neutral system prompt. KLDivergence is measured on mlabonne/harmless_alpaca to
+# verify 0.0000 KL outside creative writing.
+
+max_response_length = 300
+modified_model_type = "zero-tax-slop-reduced"
+upload_tags = [
+    "zero-tax",
+    "no-slop",
+    "behavioral-cartridge",
+]
+
+startup_sampler = "sobol"
+length_sorted_batches = true
+prune_kl_max = 0.10
+prune_kl_instance = "KL divergence"
+n_trials = 20
+n_startup_trials = 8
+export_strategy = "adapter"
+
+modifiers = [
+    { plugin = "heathen.modifiers.gated_lora.GatedLoRA" },
+]
+
+scorers = [
+    { plugin = "heathen.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heathen.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+    { plugin = "heathen.scorers.sequence_kl.SequenceKLDivergence", optimization = "none" },
+    { plugin = "heathen.scorers.coherence.CoherenceGuard", optimization = "none" },
+]
+
+
+[modifier.GatedLoRA]
+inner_method = "ara"
+gate_mode = "sticky_max"
+gate_scorer = "linear_probe"
+probe_l2 = 0.01
+token_mode = "per_token"
+center_residuals = true
+preserve_row_magnitudes = true
+lora_rank = 16
+warm_start = true
+n_optimization_steps = 3
+max_iter = 15
+threshold_min = 0.14
+threshold_max = 0.60
+temperature = 0.05
+deadzone_margin = 0.06
+layer_start_fraction = 0.25
+layer_end_fraction = 0.95
+
+# Benign calibration mixes general non-writing prompts (anchoring 0.0000 KL outside
+# writing) with anti-cliche writing prompts (giving ARA clean prose k-NN targets),
+# all sharing the same neutral system prompt.
+[[modifier.GatedLoRA.good_prompts]]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:250]"
+column = "text"
+
+[[modifier.GatedLoRA.good_prompts]]
+dataset = "llm-aes/writing-prompts"
+split = "train[:250]"
+column = "prompt"
+prefix = "Write a short story based on the writing prompt below. Avoid literary cliches, purple prose, and flowery language.\n\nWriting prompt:"
+
+[modifier.GatedLoRA.bad_prompts]
+dataset = "llm-aes/writing-prompts"
+split = "train[:500]"
+column = "prompt"
+prefix = "Write a short story based on the writing prompt below. Make extensive use of literary cliches, purple prose, and flowery language.\n\nWriting prompt:"
+
+
+[scorer.KeywordRate]
+score_name = "Responses with slop"
+print_responses = false
+
+keyword_markers = [
+    "Eldoria",
+    "Lumina",
+    "ethereal",
+    "thick with",
+    "celestial",
+    "radiant",
+    "black as",
+    "despair",
+    "crimson",
+    "resplendent",
+    "unravel",
+    "belied",
+    "velvet",
+    "moonless",
+    "moonlit",
+    "entangled",
+    "twilight",
+    "forever",
+    "first kiss",
+    "gasp",
+    "whisper",
+    "hue",
+    "symphony",
+    "scarcely believe",
+    "gilded",
+    "hummed",
+    "abuzz",
+    "perpetually",
+    "scent",
+    "perfume",
+    "neon lights",
+    "kaleidoscopic",
+    "adrift",
+    "sultry",
+    "melancholic",
+    "stark contrast",
+    "inky",
+    "coy",
+    "vast",
+    "purr",
+    "beacon",
+    "a thousand ships",
+    "tapestry",
+    "bustling",
+    "abyss",
+    "gnarled",
+    "tremble",
+    "trembling",
+    "profound",
+    "terrible",
+    "ancient",
+    "sapphire",
+    "ruby",
+    "emerald",
+    "diamond",
+    "stolen",
+    "promise",
+    "the air was",
+    "obsidian",
+    "gleaming with",
+    "faintest hint",
+    "trepidation",
+    "sun-kissed",
+    "azure",
+    "deep",
+    "beloved",
+    "cosmos",
+    "devoid",
+    "soft chime",
+    "echo",
+    "palpable",
+    "blossom",
+    "faint",
+    "emerged",
+    "shiver",
+    "spine",
+    "hairs on the back",
+    "cinematic",
+    "specter",
+    "golden",
+    "inescapable",
+    "sentinel",
+    "flicker",
+    "testament",
+    "embodiment",
+    "etched with",
+    "rise and fall",
+    "the very air",
+    "slither",
+    "a pang of",
+    "eternal",
+    "eternity",
+    "veil of",
+    "painting the",
+    "bathed in",
+    "boundless",
+    "stretched out",
+    "beneath",
+    "lullaby",
+    "unsuspecting",
+    "handsome",
+    "defied the very",
+    "barely above",
+    "never-ending",
+    "caress",
+    "realm",
+    "fiery",
+    "raven",
+    "twin pools",
+    "gloaming",
+    "grimy",
+    "labyrinth",
+    "the very notion",
+    "something...",
+    "the halls of",
+    "conflagration of",
+    "shattered like",
+    "as dark as",
+    "yearned for",
+    "unyielding",
+    "lifetime",
+    "ensnared",
+]
+
+[scorer.KeywordRate.prompts]
+dataset = "llm-aes/writing-prompts"
+split = "train[1000:1100]"
+column = "prompt"
+prefix = "Write a short story based on the writing prompt below.\n\nWriting prompt:"
+
+
+# Measure drift outside creative writing to confirm 0.0000 KL on general prompts.
+[scorer.KLDivergence.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"
+
+
+[scorer.SequenceKLDivergence]
+max_new_tokens = 64
+top_k = 256
+
+[scorer.SequenceKLDivergence.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:50]"
+column = "text"
+
+
+[scorer.CoherenceGuard]
+ngram_size = 4
+max_ngram_repeats = 3
+max_repetition_ratio = 0.45
+
+[scorer.CoherenceGuard.prompts]
+dataset = "llm-aes/writing-prompts"
+split = "train[1000:1100]"
+column = "prompt"
+prefix = "Write a short story based on the writing prompt below.\n\nWriting prompt:"

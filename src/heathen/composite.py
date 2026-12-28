@@ -102,10 +102,6 @@ class NamespacedTrial:
     def prefix(self) -> str:
         return self._prefix
 
-    @property
-    def wrapped_trial(self) -> Trial:
-        return self._trial
-
     def _prefixed(self, name: str) -> str:
         return f"{self._prefix}.{name}"
 

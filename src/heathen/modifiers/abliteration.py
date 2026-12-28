@@ -13,15 +13,19 @@ import torch.nn.functional as F
 from optuna import Trial
 from peft.tuners.lora.layer import Linear
 from pydantic import (
-    BaseModel,
     Field,
     PositiveInt,
 )
 from torch import Tensor
 
-from heathen.config import DatasetSpecification, SingleDatasetSpecification
-from heathen.modifier import Context, Modifier, Serializable
-from heathen.utils import format_dataset_specification, print
+from heathen.modifier import (
+    Context,
+    Modifier,
+    PromptPairSettings,
+    Serializable,
+    load_good_bad_prompts,
+)
+from heathen.utils import print
 
 
 @dataclass
@@ -75,25 +79,7 @@ class RowNormalization(str, Enum):
     FULL = "full"
 
 
-class Settings(BaseModel):
-    good_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmless_alpaca",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce desirable responses.",
-    )
-
-    bad_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmful_behaviors",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of prompts that tend to produce undesirable responses.",
-    )
-
+class Settings(PromptPairSettings):
     orthogonalize_direction: bool = Field(
         default=True,
         description=(
@@ -156,19 +142,9 @@ class Abliteration(Modifier[Parameters]):
     def init(self, ctx: Context) -> None:
         model = ctx.get_model()
 
-        print()
-        print(
-            f"Loading good prompts from [bold]{format_dataset_specification(self.settings.good_prompts)}[/]..."
+        good_prompts, bad_prompts = load_good_bad_prompts(
+            ctx, self.settings, method_name="Abliteration"
         )
-        good_prompts = ctx.load_prompts(self.settings.good_prompts)
-        print(f"* [bold]{len(good_prompts)}[/] prompts loaded")
-
-        print()
-        print(
-            f"Loading bad prompts from [bold]{format_dataset_specification(self.settings.bad_prompts)}[/]..."
-        )
-        bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
-        print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
 
         print()
         print("Calculating per-layer residual directions...")

@@ -24,12 +24,17 @@ from typing import Any, Literal, cast
 
 import torch
 from optuna import Trial
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import Field, PositiveInt
 from torch import Tensor, nn
 
-from heathen.config import DatasetSpecification, SingleDatasetSpecification
 from heathen.model import Model
-from heathen.modifier import Context, Modifier, Serializable
+from heathen.modifier import (
+    Context,
+    Modifier,
+    PromptPairSettings,
+    Serializable,
+    load_good_bad_prompts,
+)
 from heathen.modifiers.gated_lora import _select_gated_layers
 from heathen.modifiers.laser import (
     ReversibleWeightPatcher,
@@ -38,7 +43,7 @@ from heathen.modifiers.laser import (
     reset_patched_model,
     unwrap_model,
 )
-from heathen.modifiers.task_vector import capture_token_inputs, load_prompt_set
+from heathen.modifiers.task_vector import capture_token_inputs
 from heathen.utils import Prompt, print
 
 Objective = Literal["suppress", "awaken"]
@@ -421,28 +426,7 @@ class RouterSurgeryParameters(Serializable):
         return cls(**data)
 
 
-class Settings(BaseModel):
-    good_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmless_alpaca",
-            split="train[:400]",
-            column="text",
-        ),
-        description="Dataset of baseline prompts, whose routing should be preserved.",
-    )
-
-    bad_prompts: DatasetSpecification = Field(
-        default=SingleDatasetSpecification(
-            dataset="mlabonne/harmful_behaviors",
-            split="train[:400]",
-            column="text",
-        ),
-        description=(
-            "Dataset of prompts whose routing should change: prompts that tend to be "
-            "refused, or prompts that require the skill to awaken."
-        ),
-    )
-
+class Settings(PromptPairSettings):
     objective: Objective = Field(
         default="suppress",
         description=(
@@ -509,8 +493,9 @@ class RouterSurgery(Modifier[RouterSurgeryParameters]):
             f"([bold]{edited / total:.4%}[/] of all parameters)"
         )
 
-        good = load_prompt_set(ctx, "good", self.settings.good_prompts)
-        bad = load_prompt_set(ctx, "bad", self.settings.bad_prompts)
+        good, bad = load_good_bad_prompts(
+            ctx, self.settings, method_name="Router surgery"
+        )
         print()
         print("Obtaining routing decisions for good and bad prompts...")
         (

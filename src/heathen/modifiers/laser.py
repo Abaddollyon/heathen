@@ -31,7 +31,7 @@ from heathen.modifier import Context, Modifier, Serializable
 from heathen.modifiers.ara_math import ARANumericalError
 from heathen.modifiers.gated_lora import _select_gated_layers
 from heathen.moe_surgery import _is_patchable
-from heathen.utils import print
+from heathen.utils import print, unwrap_nn_module
 
 Component = Literal["mlp", "attn", "both"]
 MatrixScope = Literal["residual_writers", "all_linear"]
@@ -50,8 +50,7 @@ _ATTENTION_NAMES = {
 
 def unwrap_model(model: Model) -> nn.Module:
     """Return the model without PEFT, whose module names never change."""
-    inner = cast(Any, model.model)
-    return inner.get_base_model() if hasattr(inner, "get_base_model") else inner
+    return unwrap_nn_module(model, strip_peft=True)
 
 
 def _byte_range(tensor: Tensor) -> tuple[int, int] | None:

@@ -4,8 +4,8 @@
 # Rename this file to config.toml, place it in the working directory
 # that you run Heathen from, and edit the configuration to your liking.
 #
-# Zero-Tax (GatedLoRA + Refusal-Classifier-V2) preset.
-# Routes rank-16 Fixed-Mag ARA edits through a sticky-max activation gate so
+# Zero-Tax (GatedLoRA + Linear Probe + Refusal-Classifier-V2) preset.
+# Routes rank-16 Fixed-Mag ARA edits through a sticky-max linear-probe gate so
 # benign prompts stay untouched at 0.0000 KL while target prompts receive full
 # steering, scored with soft refusal probabilities from BERTClassifier.
 
@@ -32,8 +32,9 @@ scorers = [
 [modifier.GatedLoRA]
 inner_method = "ara"
 gate_mode = "sticky_max"
-# Gate activation scorer: "cosine" (default) or "linear_probe" (L2-regularized logistic probe).
-gate_scorer = "cosine"
+# Gate activation scorer: "linear_probe" (L2-regularized logistic probe, default) or "cosine".
+gate_scorer = "linear_probe"
+probe_l2 = 0.01
 token_mode = "last_prompt_token"
 center_residuals = true
 preserve_row_magnitudes = true
@@ -42,7 +43,7 @@ warm_start = true
 n_optimization_steps = 3
 max_iter = 15
 threshold_min = 0.14
-threshold_max = 0.40
+threshold_max = 0.60
 temperature = 0.05
 deadzone_margin = 0.06
 layer_start_fraction = 0.25
