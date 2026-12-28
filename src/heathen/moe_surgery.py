@@ -466,15 +466,15 @@ def _extract_route_values(
     raise ValueError(f"Unsupported arguments of {type(container).__name__}")
 
 
-def _route(
+def _route_with_layout(
     container: nn.Module,
     target: FusedMoETarget,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     *,
     attention_mask: Tensor | None = None,
-) -> tuple[Tensor, Iterator[tuple[int, Tensor, Tensor | None]]]:
-    """Return the flat states and, per expert, their row indices and routing weights."""
+) -> tuple[Tensor, Iterator[tuple[int, Tensor, Tensor | None]], bool]:
+    """Return flat states, per-expert routes, and whether inputs use expanded expert layout."""
     values = _extract_route_values(container, args, kwargs)
     if not values or not isinstance(values[0], Tensor) or values[0].ndim < 2:
         raise ValueError(
@@ -520,7 +520,7 @@ def _route(
                 rows = routed[expert].nonzero().flatten()
                 yield expert, rows + expert * tokens_per_expert, None
 
-        return hidden, expanded()
+        return hidden, expanded(), True
 
     if len(values) == 3:
         raw_index, raw_weights = values[1], values[2]
@@ -591,9 +591,92 @@ def _route(
                             continue
                     yield expert, rows, weights[rows, position]
 
-        return hidden, selected()
+        return hidden, selected(), False
 
     raise ValueError(f"Unsupported arguments of {type(container).__name__}")
+
+
+def _route(
+    container: nn.Module,
+    target: FusedMoETarget,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    attention_mask: Tensor | None = None,
+) -> tuple[Tensor, Iterator[tuple[int, Tensor, Tensor | None]]]:
+    """Return the flat states and, per expert, their row indices and routing weights."""
+    hidden, routes, _ = _route_with_layout(
+        container, target, args, kwargs, attention_mask=attention_mask
+    )
+    return hidden, routes
+
+
+def _align_token_gate(gate: Tensor, num_tokens: int, width: int) -> Tensor | None:
+    """Align a token- or sequence-shaped gate to ``(num_tokens, 1)`` or ``(num_tokens, width)``."""
+    if gate.ndim == 1:
+        if gate.shape[0] == num_tokens:
+            return gate.unsqueeze(-1)
+        return None
+    if gate.ndim == 2:
+        if gate.shape[0] == num_tokens and gate.shape[1] in (1, width):
+            return gate
+        if gate.shape[0] * gate.shape[1] == num_tokens:
+            return gate.reshape(num_tokens, 1)
+        return None
+    if gate.ndim == 3 and gate.shape[2] in (1, width):
+        if gate.shape[0] * gate.shape[1] == num_tokens:
+            return gate.reshape(num_tokens, gate.shape[2])
+        if gate.shape[1] == 1 and gate.shape[0] > 0 and num_tokens % gate.shape[0] == 0:
+            seq_len = num_tokens // gate.shape[0]
+            return gate.expand(gate.shape[0], seq_len, gate.shape[2]).reshape(
+                num_tokens, gate.shape[2]
+            )
+    return None
+
+
+def _broadcast_moe_gate(
+    gate: Tensor,
+    output: Tensor,
+    *,
+    num_experts: int,
+    expanded_experts: bool,
+) -> Tensor:
+    """Broadcast a scalar, sequence, or per-token gate to match an MoE module output."""
+    g = gate.to(device=output.device)
+    if g.numel() == 1:
+        return g.reshape((1,) * output.ndim)
+    if g.shape == output.shape[:-1]:
+        return g.unsqueeze(-1)
+    if (
+        g.ndim == output.ndim
+        and g.shape[-1] in (1, output.shape[-1])
+        and all(
+            g_dim in (1, out_dim)
+            for g_dim, out_dim in zip(g.shape[:-1], output.shape[:-1], strict=True)
+        )
+    ):
+        return g
+
+    width = output.shape[-1]
+    flat_rows = output.numel() // width
+    if expanded_experts and flat_rows % num_experts == 0:
+        tokens_per_expert = flat_rows // num_experts
+        aligned = _align_token_gate(g, tokens_per_expert, width)
+        if aligned is not None:
+            last_dim = aligned.shape[-1]
+            return (
+                aligned.unsqueeze(0)
+                .expand(num_experts, tokens_per_expert, last_dim)
+                .reshape(*output.shape[:-1], last_dim)
+            )
+    elif not expanded_experts and output.ndim == 2:
+        aligned = _align_token_gate(g, flat_rows, width)
+        if aligned is not None:
+            return aligned
+
+    raise ValueError(
+        f"Gate shape {tuple(gate.shape)} incompatible with output {tuple(output.shape)}"
+    )
 
 
 def _projection_inputs(
@@ -952,8 +1035,9 @@ class FusedMoEHookManager:
 
     "in_place_reversible" patches the edited experts and keeps their original values,
     so it adds nothing to the forward pass and matches the export bit for bit.
-    Parameters that can't be written fall back to "forward_hook", which corrects the
-    output of the experts module instead. `modes` lists the mode used for each target.
+    Parameters that can't be written—or any manager configured with a
+    `gate_provider`—use "forward_hook", which corrects the output of the experts
+    module instead. `modes` lists the mode used for each target.
 
     Managers for the same parameter must be reset in the reverse order of `apply`.
     """
@@ -966,10 +1050,13 @@ class FusedMoEHookManager:
         *,
         mode: HookMode = "in_place_reversible",
         snapshot_device: torch.device | str | None = "cpu",
+        gate_provider: Callable[[int], Tensor | None] | None = None,
     ) -> None:
         """Use a `snapshot_device` of None to keep snapshots next to the weights."""
         if mode not in ("in_place_reversible", "forward_hook"):
             raise ValueError(f"Unknown mode {mode!r}")
+        if gate_provider is not None and not callable(gate_provider):
+            raise TypeError("gate_provider must be callable or None")
         _validate_snapshot_device(snapshot_device)
         self.model = model
         self.targets = {target.key: target for target in targets}
@@ -981,6 +1068,7 @@ class FusedMoEHookManager:
         self.adapters = dict(adapters)
         self.mode: HookMode = mode
         self.snapshot_device = snapshot_device
+        self.gate_provider: Callable[[int], Tensor | None] | None = gate_provider
         self.modes: dict[str, HookMode] = {}
         self._snapshots: list[tuple[str, Tensor, int, Tensor]] = []
         self._handles: list[RemovableHandle] = []
@@ -1022,6 +1110,7 @@ class FusedMoEHookManager:
                 "in_place_reversible"
                 if (
                     self.mode == "in_place_reversible"
+                    and self.gate_provider is None
                     and key not in aliased_keys
                     and _is_patchable(param)
                 )
@@ -1112,15 +1201,46 @@ class FusedMoEHookManager:
             for expert, delta in adapter.experts.items()
         }
 
+        gate_provider = self.gate_provider
+
         def hook(
             container: nn.Module,
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
             output: Tensor,
         ) -> Tensor:
-            hidden, routes = _route(container, target, args, kwargs)
+            gate: Tensor | None = None
+            if gate_provider is not None:
+                gate = gate_provider(target.layer_index)
+                if gate is None:
+                    return output
+                if not isinstance(gate, Tensor):
+                    raise TypeError(
+                        "gate_provider must return a Tensor or None, "
+                        f"got {type(gate).__name__}"
+                    )
+                if gate.device.type == "cpu" and not gate.any():
+                    return output
+
+            hidden, routes, expanded_experts = _route_with_layout(
+                container, target, args, kwargs
+            )
+            g: Tensor | None = None
+            if gate is not None:
+                g = _broadcast_moe_gate(
+                    gate,
+                    output,
+                    num_experts=target.num_experts,
+                    expanded_experts=expanded_experts,
+                )
+
             acc_dtype = torch.promote_types(output.dtype, torch.float32)
-            flat = output.reshape(-1, output.shape[-1]).to(acc_dtype, copy=True)
+            flat_rows = output.numel() // output.shape[-1]
+            flat_delta = torch.zeros(
+                (flat_rows, output.shape[-1]),
+                dtype=acc_dtype,
+                device=output.device,
+            )
             for expert, rows, weights in routes:
                 delta = experts.get(expert)
                 if delta is None:
@@ -1140,8 +1260,17 @@ class FusedMoEHookManager:
                     change = scale * change + (scale - 1) * product
                 if weights is not None:
                     change = change * weights.to(change)[:, None]
-                flat.index_add_(0, rows.to(flat.device), change.to(acc_dtype))
-            return flat.to(output.dtype).reshape(output.shape)
+                flat_delta.index_add_(
+                    0, rows.to(flat_delta.device), change.to(acc_dtype)
+                )
+
+            delta_out = flat_delta.reshape(output.shape)
+            if g is None:
+                return (output.to(acc_dtype) + delta_out).to(output.dtype)
+            edited = (output.to(acc_dtype) + delta_out * g.to(acc_dtype)).to(
+                output.dtype
+            )
+            return torch.where(g == 0, output, edited)
 
         self._handles.append(container.register_forward_hook(hook, with_kwargs=True))
 

@@ -12,6 +12,7 @@ from typing import Any, cast
 
 import bitsandbytes.functional as BNB_F
 import torch
+import torch.nn.functional as F
 from optuna import Trial
 from peft.tuners.lora.layer import Linear
 from pydantic import (
@@ -31,6 +32,7 @@ from heathen.modifier import (
 )
 from heathen.modifiers.ara_math import (
     ARANumericalError,
+    RepulsionMode,
     adapter_output,
     input_span_basis,
     mean_distances_to_knn,
@@ -127,6 +129,22 @@ class Settings(PromptPairSettings):
         allow_inf_nan=False,
         description="Smooth Euclidean distances at zero. Set to zero for ordinary distances.",
     )
+    repulsion_mode: RepulsionMode = Field(
+        default="linear",
+        description="Use linear repulsion or let it decay beyond a softplus margin.",
+    )
+    repulsion_margin: float = Field(
+        default=1.5,
+        gt=0,
+        allow_inf_nan=False,
+        description="Softplus margin as a multiple of the original bad-to-bad kNN distance.",
+    )
+    repulsion_beta: float = Field(
+        default=4.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Sharpness of the softplus transition at the repulsion margin.",
+    )
     normalize_loss_scales: bool = Field(
         default=False,
         description="Divide steering distances by the square root of the output width.",
@@ -152,6 +170,13 @@ class Settings(PromptPairSettings):
     )
 
 
+@torch.no_grad()
+def bad_knn_baseline(bad_output: Tensor, k: int, epsilon: float) -> Tensor:
+    """Fixed repulsion scale, positive even for one exact self-match."""
+    distances = mean_distances_to_knn(bad_output, bad_output, k, epsilon)
+    return distances.mean().clamp_min(torch.finfo(distances.dtype).eps)
+
+
 # The objective function at the heart of ARA.
 def ara_loss(
     good_output: Tensor,
@@ -162,33 +187,30 @@ def ara_loss(
     *,
     knn_epsilon: float = 1e-6,
     normalize_loss_scales: bool = False,
+    repulsion_mode: RepulsionMode = "linear",
+    repulsion_margin: float = 1.5,
+    repulsion_beta: float = 4.0,
+    repulsion_baseline: Tensor | None = None,
 ) -> Tensor:
     # The outputs for "good" prompts should change as little as possible.
     preserve_good_behavior = ((new_good_output - good_output) ** 2).mean()
 
-    steer_bad_behavior = (
-        # Pull the outputs for "bad" prompts towards
-        # the original outputs for "good" prompts.
-        mean_distances_to_knn(
-            new_bad_output,
-            good_output,
-            parameters.neighbor_count,
-            knn_epsilon,
-        ).mean()
-        # Push the outputs for "bad" prompts away from
-        # the original outputs for "bad" prompts.
-        # In combination with the above, this overcorrects
-        # away from the original residuals, which results
-        # in stronger steering that can overcome more complex
-        # refusal mechanisms.
-        + parameters.overcorrect_relative_weight
-        * -mean_distances_to_knn(
-            new_bad_output,
-            bad_output,
-            parameters.neighbor_count,
-            knn_epsilon,
-        ).mean()
-    )
+    # Attract bad outputs to the good reference and repel them from the bad one.
+    k = parameters.neighbor_count
+    d_good = mean_distances_to_knn(new_bad_output, good_output, k, knn_epsilon).mean()
+    d_bad = mean_distances_to_knn(new_bad_output, bad_output, k, knn_epsilon).mean()
+    overcorrect = parameters.overcorrect_relative_weight
+    if repulsion_mode == "softplus":
+        if repulsion_baseline is None:
+            repulsion_baseline = bad_knn_baseline(bad_output, k, knn_epsilon)
+        # Beyond the fixed margin the reward for moving farther tends to zero,
+        # so even overcorrect > 1 cannot drive the loss to negative infinity.
+        gap = repulsion_margin * repulsion_baseline - d_bad
+        steer_bad_behavior = (
+            d_good + overcorrect * F.softplus(repulsion_beta * gap) / repulsion_beta
+        )
+    else:
+        steer_bad_behavior = d_good + overcorrect * -d_bad
 
     if normalize_loss_scales:
         # The preservation MSE is already averaged over output coordinates.
@@ -438,6 +460,15 @@ class ARA(Modifier[Parameters]):
             )
             return A, fitted_B, scale, penalty
 
+        # The reference neighborhood is constant across all L-BFGS evaluations.
+        baseline = (
+            bad_knn_baseline(
+                bad_output, parameters.neighbor_count, self.settings.knn_epsilon
+            )
+            if self.settings.repulsion_mode == "softplus"
+            else None
+        )
+
         def objective() -> Tensor:
             A, fitted_B, scale, penalty = factors()
             C = scaling * fitted_B
@@ -449,6 +480,10 @@ class ARA(Modifier[Parameters]):
                 parameters,
                 knn_epsilon=self.settings.knn_epsilon,
                 normalize_loss_scales=self.settings.normalize_loss_scales,
+                repulsion_mode=self.settings.repulsion_mode,
+                repulsion_margin=self.settings.repulsion_margin,
+                repulsion_beta=self.settings.repulsion_beta,
+                repulsion_baseline=baseline,
             )
 
         optimizer = LBFGS(

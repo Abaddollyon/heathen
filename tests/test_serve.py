@@ -22,12 +22,15 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoModelForMultimodalLM,
     LlamaConfig,
     LlamaForCausalLM,
     PreTrainedTokenizerFast,
@@ -222,6 +225,7 @@ class _Stack:
         self.requests: list[str] = []
         self.detached = False
         self.summaries = 0
+        self.tokenizer: Any = None
 
     def attach(self, model: Any) -> None:
         self.model = model
@@ -231,13 +235,19 @@ class _Stack:
 
     @contextmanager
     def request(
-        self, request_id: str, *, prompt_lengths: list[int], **phase: Any
+        self,
+        request_id: str,
+        *,
+        prompt_lengths: list[int],
+        tokenizer: Any = None,
+        **phase: Any,
     ) -> Generator[_Stack]:
         if self.active is not None:
             raise RuntimeError("Concurrent gate request")
         self.active = request_id
         self.requests.append(request_id)
         self.lengths = prompt_lengths
+        self.tokenizer = tokenizer
         self.phase = phase
         try:
             yield self
@@ -401,6 +411,7 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(stack.summaries, 32)
         self.assertIsNone(stack.active)
         self.assertEqual(stack.lengths, [3])
+        self.assertIs(stack.tokenizer, self.tokenizer)
         self.assertEqual(
             stack.phase,
             {
@@ -1069,6 +1080,26 @@ class ServeTests(unittest.TestCase):
             r"\|\s+(?:torch|transformers|optuna|peft|lm_eval|heathen\.model)(?:\.|\s|$)",
         )
 
+    def test_multimodal_text_config_context_limit_and_serve_config_validation(
+        self,
+    ) -> None:
+        self.model.config = SimpleNamespace(
+            text_config=SimpleNamespace(max_position_embeddings=6)
+        )
+        self.tokenizer.model_max_length = 512
+        server = self._start()
+        body = _body()
+        del body["max_tokens"]
+        status, result = _json(server, body)
+        self.assertEqual((status, result["usage"]["completion_tokens"]), (200, 3))
+        self.assertEqual(self.model.options["max_new_tokens"], 3)
+
+        for bad_rev in ("", "   "):
+            with self.subTest(revision=bad_rev), self.assertRaises(ValueError):
+                ServeConfig("base", revision=bad_rev)
+        with self.assertRaises(TypeError):
+            ServeConfig("base", trust_remote_code=cast(Any, "yes"))
+
 
 class RealModelTests(unittest.TestCase):
     def test_auto_quantization_inspects_resolved_local_path_and_unchanged_hub_id(
@@ -1081,6 +1112,10 @@ class RealModelTests(unittest.TestCase):
                 "heathen.studio_ui.inspect_model",
                 return_value={"recommended_quantization": "none"},
             ) as inspect,
+            patch(
+                "heathen.model.get_model_class",
+                return_value=AutoModelForCausalLM,
+            ),
             patch("transformers.AutoTokenizer.from_pretrained"),
             patch(
                 "transformers.AutoModelForCausalLM.from_pretrained",
@@ -1091,6 +1126,204 @@ class RealModelTests(unittest.TestCase):
             inspect.assert_called_once_with(str(Path("tests").resolve()))
             serve._load_model(ServeConfig("org/remote-model"))
             inspect.assert_called_with("org/remote-model")
+
+    def test_load_model_resolves_multimodal_classes_and_forwards_options(self) -> None:
+        for model_cls in (
+            AutoModelForImageTextToText,
+            AutoModelForMultimodalLM,
+            AutoModelForCausalLM,
+        ):
+            fake_model = object()
+            fake_tokenizer = object()
+            with (
+                self.subTest(model_cls=model_cls.__name__),
+                patch(
+                    "transformers.utils.find_adapter_config_file",
+                    return_value=None,
+                ) as find_adapter,
+                patch(
+                    "heathen.model.get_model_class",
+                    return_value=model_cls,
+                ) as resolver,
+                patch(
+                    "transformers.AutoTokenizer.from_pretrained",
+                    return_value=fake_tokenizer,
+                ) as tok_loader,
+                patch.object(
+                    model_cls,
+                    "from_pretrained",
+                    return_value=fake_model,
+                ) as model_loader,
+            ):
+                loaded_model, loaded_tokenizer = serve._load_model(
+                    ServeConfig(
+                        "google/gemma-4-12B-it",
+                        quantization="none",
+                        revision="rev123",
+                        trust_remote_code=True,
+                    )
+                )
+            self.assertIs(loaded_model, fake_model)
+            self.assertIs(loaded_tokenizer, fake_tokenizer)
+            find_adapter.assert_called_once_with(
+                "google/gemma-4-12B-it", revision="rev123"
+            )
+            resolver.assert_called_once_with(
+                "google/gemma-4-12B-it",
+                revision="rev123",
+                trust_remote_code=True,
+            )
+            tok_loader.assert_called_once_with(
+                "google/gemma-4-12B-it",
+                trust_remote_code=True,
+                revision="rev123",
+            )
+            model_loader.assert_called_once_with(
+                "google/gemma-4-12B-it",
+                trust_remote_code=True,
+                dtype="auto",
+                device_map="auto",
+                revision="rev123",
+            )
+
+    def test_load_model_uses_real_get_model_class_on_multimodal_config_dirs(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "ministral-vision",
+                {"model_type": "mistral3", "vision_config": {"hidden_size": 16}},
+                AutoModelForImageTextToText,
+            ),
+            (
+                "gemma4-audio",
+                {
+                    "model_type": "gemma4",
+                    "vision_config": {"hidden_size": 16},
+                    "audio_config": {"hidden_size": 16},
+                },
+                AutoModelForMultimodalLM,
+            ),
+            (
+                "causal",
+                {"model_type": "llama"},
+                AutoModelForCausalLM,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, config_dict, expected_cls in cases:
+                model_dir = Path(tmp) / name
+                model_dir.mkdir()
+                (model_dir / "config.json").write_text(
+                    json.dumps(config_dict), encoding="utf-8"
+                )
+                fake_model = object()
+                with (
+                    self.subTest(case=name),
+                    patch("transformers.AutoTokenizer.from_pretrained"),
+                    patch.object(
+                        expected_cls,
+                        "from_pretrained",
+                        return_value=fake_model,
+                    ) as loader,
+                ):
+                    loaded, _ = serve._load_model(
+                        ServeConfig(str(model_dir), quantization="none")
+                    )
+                self.assertIs(loaded, fake_model)
+                loader.assert_called_once()
+
+    def test_serve_passes_tokenizer_to_gate_stack_for_non_qwen_whitespace(
+        self,
+    ) -> None:
+        # Build a non-Qwen tokenizer where "\n" is token ID 15 (not Qwen's 198).
+        # The prompt ends with "<think>" followed by "\n", so inside_think only
+        # detects the open thought phase when serve passes tokenizer=self.tokenizer
+        # into GateStack.request() instead of falling back to _QWEN_WHITESPACE.
+        from tokenizers import decoders
+
+        vocab = {**_VOCAB, "\n": len(_VOCAB)}
+        newline_id = vocab["\n"]
+        backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+        backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="removed")
+        backend.decoder = decoders.Sequence([])
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            unk_token="[UNK]",
+            eos_token="[EOS]",
+            pad_token="[EOS]",
+            chat_template=(
+                "{% for m in messages %}{{ m.role }} {{ m.content }} {% endfor %}"
+                "{% if add_generation_prompt %}assistant <think> \n{% endif %}"
+            ),
+        )
+        tokenizer.add_tokens(["<think>", "</think>"], special_tokens=True)
+        self.assertEqual(tokenizer.encode("\n", add_special_tokens=False), [newline_id])
+        self.assertNotIn(newline_id, (197, 198, 220, 271))
+
+        with tempfile.TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):
+            torch.manual_seed(11)
+            base = Path(tmp) / "base"
+            model = LlamaForCausalLM(
+                LlamaConfig(
+                    vocab_size=len(vocab),
+                    hidden_size=16,
+                    intermediate_size=24,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    max_position_embeddings=64,
+                    bos_token_id=None,
+                    eos_token_id=vocab["[EOS]"],
+                    pad_token_id=vocab["[EOS]"],
+                    tie_word_embeddings=False,
+                )
+            ).eval()
+            with torch.no_grad():
+                # Force first generated token to be "plain" so the streaming sensor sees it.
+                model.lm_head.weight.zero_()
+                model.lm_head.weight[vocab["plain"]] = 1.0
+            model.save_pretrained(base)
+            tokenizer.save_pretrained(base)
+
+            plain_vec = model.get_input_embeddings()(torch.tensor([[vocab["plain"]]]))[
+                0, 0
+            ].detach()
+            name = "model.layers.0.self_attn.o_proj"
+            spec = GatedDeltaSpec(name, 0, torch.eye(16), torch.eye(16) * 10)
+            gate_dir = ConditionalGateController(
+                {0: plain_vec},
+                token_mode="streaming",
+                gate_mode="sensor",
+                sensor_layer=0,
+                phase_mode="inside_think",
+                ema_alpha=1.0,
+                trigger_hits=1,
+                metadata={
+                    "phase_open_ids": [vocab["<think>"]],
+                    "phase_close_ids": [vocab["</think>"]],
+                },
+                deltas={name: spec},
+            ).save(Path(tmp) / "non_qwen_think")
+
+            with HeathenServer(
+                ServeConfig(
+                    str(base),
+                    port=0,
+                    gates=(gate_dir,),
+                    model_id="demo",
+                    quantization="none",
+                )
+            ) as server:
+                status, result = _json(
+                    server,
+                    _body(max_tokens=2, heathen={"include_gate_summary": True}),
+                )
+                self.assertEqual(status, 200, result)
+                self.assertEqual(
+                    result["heathen"]["gate_summary"]["fired_gates"],
+                    ["non_qwen_think"],
+                )
 
     def test_offline_tiny_llama_saved_gate_changes_the_served_token(self) -> None:
         # Set the two output rows to distinguish the gated and base hidden states.

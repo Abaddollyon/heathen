@@ -69,6 +69,8 @@ class ServeConfig:
     request_timeout: float = 300.0
     response_prefix: str | None = None
     allowed_hosts: tuple[str, ...] = ()
+    revision: str | None = None
+    trust_remote_code: bool = False
 
     def __post_init__(self) -> None:
         canonical_host(self.host)
@@ -91,6 +93,12 @@ class ServeConfig:
                 raise ValueError("Queue and token limits must be positive integers")
         if not math.isfinite(self.request_timeout) or self.request_timeout <= 0:
             raise ValueError("request_timeout must be positive and finite")
+        if self.revision is not None and (
+            not isinstance(self.revision, str) or not self.revision.strip()
+        ):
+            raise ValueError("revision must be nonempty")
+        if not isinstance(self.trust_remote_code, bool):
+            raise TypeError("trust_remote_code must be boolean")
 
 
 @dataclass(eq=False)
@@ -268,10 +276,15 @@ def _load_stack(config: ServeConfig) -> Any:
 
 def _load_model(config: ServeConfig) -> tuple[Any, Any]:
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoTokenizer, BitsAndBytesConfig
     from transformers.utils import find_adapter_config_file
 
-    if find_adapter_config_file(config.model) is not None:
+    from .model import get_model_class
+
+    adapter_options: dict[str, Any] = {}
+    if config.revision is not None:
+        adapter_options["revision"] = config.revision
+    if find_adapter_config_file(config.model, **adapter_options) is not None:
         raise ValueError(
             "Serve a plain base model and pass gate directories with --gate"
         )
@@ -283,6 +296,8 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
         target = str(path.resolve()) if path.exists() else config.model
         quant = inspect_model(target)["recommended_quantization"]
     options: dict[str, Any] = {"dtype": "auto", "device_map": "auto"}
+    if config.revision is not None:
+        options["revision"] = config.revision
     if quant == "bnb_4bit":
         options["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -290,9 +305,17 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
         )
-    tokenizer = AutoTokenizer.from_pretrained(config.model, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(
-        config.model, trust_remote_code=False, **options
+    tokenizer_options: dict[str, Any] = {"trust_remote_code": config.trust_remote_code}
+    if config.revision is not None:
+        tokenizer_options["revision"] = config.revision
+    tokenizer = AutoTokenizer.from_pretrained(config.model, **tokenizer_options)
+    model_cls = get_model_class(
+        config.model,
+        revision=config.revision,
+        trust_remote_code=config.trust_remote_code,
+    )
+    model = model_cls.from_pretrained(
+        config.model, trust_remote_code=config.trust_remote_code, **options
     )
     if getattr(model, "_hf_peft_config_loaded", False):
         raise ValueError("Cannot serve an active PEFT adapter")
@@ -343,11 +366,15 @@ class _Inference:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.supports_system_role = chat_template_supports_system_role(self.tokenizer)
         self.eos = _eos_token_id_set(self, self.model)
+        text_config = getattr(self.model.config, "text_config", None)
+        max_position_embeddings = getattr(
+            self.model.config, "max_position_embeddings", None
+        ) or getattr(text_config, "max_position_embeddings", None)
         self.context = min(
             n
             for n in (
                 config.max_prompt_tokens + config.max_tokens,
-                getattr(self.model.config, "max_position_embeddings", None),
+                max_position_embeddings,
                 getattr(self.tokenizer, "model_max_length", None),
             )
             if isinstance(n, int) and n > 0
@@ -477,7 +504,10 @@ class _Inference:
         stack = self.stack
         request = (
             stack.request(
-                request_id=job.request_id, prompt_lengths=[length], **self.phase
+                request_id=job.request_id,
+                prompt_lengths=[length],
+                tokenizer=self.tokenizer,
+                **self.phase,
             )
             if stack is not None
             else nullcontext()

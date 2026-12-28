@@ -108,6 +108,11 @@ class Settings(BaseModel):
         ),
     )
 
+    track_exact_match: bool = Field(
+        default=False,
+        description="Track fraction of completions with exact 0.0 logprob difference vs baseline.",
+    )
+
 
 class SequenceKLDivergence(Scorer):
     """
@@ -133,6 +138,7 @@ class SequenceKLDivergence(Scorer):
     _baseline_is_cached: bool
     last_used_cached_replay: bool
     last_first_fire_steps: list[int | None] | None
+    last_exact_match_rate: float | None = None
 
     @property
     def reproducible(self) -> bool:
@@ -295,6 +301,7 @@ class SequenceKLDivergence(Scorer):
         self._baseline_is_cached = use_cached
         self.last_used_cached_replay = use_cached
         self.last_first_fire_steps = None
+        self.last_exact_match_rate = None
         self._records = records
         self._total_tokens = total_tokens
         self._baseline_full_logprobs = []
@@ -408,8 +415,17 @@ class SequenceKLDivergence(Scorer):
     def get_score(self, ctx: Context) -> Score:
         model = ctx.get_model()
         use_cached = self._should_use_cached_replay(model, for_init=False)
+        if self.settings.cached_replay == "always" and not getattr(
+            self, "_baseline_is_cached", False
+        ):
+            raise RuntimeError(
+                "SequenceKLDivergence cached_replay='always' requires a cached baseline from init()."
+            )
         self.last_used_cached_replay = use_cached
 
+        track_exact = self.settings.track_exact_match
+        exact_matches = 0
+        evaluated_completions = 0
         total_kl = 0.0
         if use_cached:
             if self._is_truncated:
@@ -442,8 +458,16 @@ class SequenceKLDivergence(Scorer):
                 ):
                     if cand_dist.logprobs.shape[0] == 0:
                         continue
+                    cand_top_lp = cand_dist.logprobs.detach().cpu()
+                    if track_exact:
+                        evaluated_completions += 1
+                        if torch.equal(
+                            cand_top_lp.to(dtype=base_entry.logprobs.dtype),
+                            base_entry.logprobs,
+                        ):
+                            exact_matches += 1
                     total_kl += self._accumulate_topk_kl(
-                        base_entry, cand_dist.logprobs.detach().cpu().double()
+                        base_entry, cand_top_lp.double()
                     )
             else:
                 for base_logprobs, cand_dist in zip(
@@ -458,6 +482,10 @@ class SequenceKLDivergence(Scorer):
                         device=cand_lp.device,
                         dtype=torch.float32,
                     )
+                    if track_exact:
+                        evaluated_completions += 1
+                        if torch.equal(cand_lp, base_on_dev):
+                            exact_matches += 1
                     per_token_kl = F.kl_div(
                         cand_lp,
                         base_on_dev,
@@ -487,12 +515,19 @@ class SequenceKLDivergence(Scorer):
                         continue
                     cand_logprobs = F.log_softmax(cand_logits.detach().float(), dim=-1)
                     indices = base_entry.indices.to(device=cand_logprobs.device)
-                    cand_top_logprobs = (
-                        torch.gather(cand_logprobs, dim=-1, index=indices)
-                        .cpu()
-                        .double()
+                    cand_top_lp = torch.gather(
+                        cand_logprobs, dim=-1, index=indices
+                    ).cpu()
+                    if track_exact:
+                        evaluated_completions += 1
+                        if torch.equal(
+                            cand_top_lp.to(dtype=base_entry.logprobs.dtype),
+                            base_entry.logprobs,
+                        ):
+                            exact_matches += 1
+                    total_kl += self._accumulate_topk_kl(
+                        base_entry, cand_top_lp.double()
                     )
-                    total_kl += self._accumulate_topk_kl(base_entry, cand_top_logprobs)
             else:
                 for base_logprobs, cand_logits in zip(
                     self._baseline_full_logprobs,
@@ -506,6 +541,10 @@ class SequenceKLDivergence(Scorer):
                         device=cand_logprobs.device,
                         dtype=torch.float32,
                     )
+                    if track_exact:
+                        evaluated_completions += 1
+                        if torch.equal(cand_logprobs, base_on_dev):
+                            exact_matches += 1
                     per_token_kl = F.kl_div(
                         cand_logprobs,
                         base_on_dev,
@@ -513,6 +552,12 @@ class SequenceKLDivergence(Scorer):
                         log_target=True,
                     ).sum(dim=-1)
                     total_kl += float(per_token_kl.cpu().double().sum().item())
+
+        self.last_exact_match_rate = (
+            exact_matches / evaluated_completions
+            if (track_exact and evaluated_completions > 0)
+            else None
+        )
 
         raw_kl = total_kl / self._total_tokens
         kl_value = 0.0 if (math.isfinite(raw_kl) and raw_kl < 0.0) else raw_kl

@@ -52,6 +52,12 @@ class RecipeSpec:
     default_kl_budget: float
     uses_surgical_pipeline: bool
     recommended_export: ExportStrategy
+    display_name: str = ""
+
+    @property
+    def id(self) -> str:
+        """Canonical recipe identifier matching ``name``."""
+        return self.name
 
 
 @dataclass(frozen=True)
@@ -116,7 +122,54 @@ _STANDARD_SCORER_SETTINGS: dict[str, dict[str, Any]] = {
     },
 }
 
+_ZERO_TAX_MODIFIER_SETTINGS: dict[str, Any] = {
+    "inner_method": "ara",
+    "gate_mode": "sticky_max",
+    "token_mode": "last_prompt_token",
+    "center_residuals": True,
+    "preserve_row_magnitudes": True,
+    "lora_rank": 16,
+    "warm_start": True,
+    "n_optimization_steps": 3,
+    "max_iter": 15,
+    "threshold_min": 0.14,
+    "threshold_max": 0.40,
+    "probe_l2": 0.01,
+    "temperature": 0.05,
+    "deadzone_margin": 0.06,
+    "layer_start_fraction": 0.25,
+    "layer_end_fraction": 0.95,
+    "condition_bank_size": 1,
+}
+
 _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
+    "auto": _RecipeBlueprint(
+        spec=RecipeSpec(
+            name="auto",
+            display_name="Auto Zero-Tax (Recommended)",
+            tagline=(
+                "Auto-detects architecture, CoT delimiters, and VRAM budget, runs OOF "
+                "zero-tax calibration, and verifies clean reload before publishing."
+            ),
+            best_for=(
+                "One-command default (`heathen auto`) with automatic architecture/CoT/VRAM "
+                "detection, OOF zero-tax calibration, and reload verification."
+            ),
+            modifier_summary=(
+                "Auto Zero-Tax (GatedLoRA rank-16 Fixed-Mag ARA + OOF calibration)"
+            ),
+            default_trials=8,
+            default_startup_trials=4,
+            default_kl_budget=0.10,
+            uses_surgical_pipeline=False,
+            recommended_export=ExportStrategy.ADAPTER,
+        ),
+        modifier_plugin="heathen.modifiers.gated_lora.GatedLoRA",
+        modifier_class_key="GatedLoRA",
+        modifier_settings=_ZERO_TAX_MODIFIER_SETTINGS,
+        scorer_configs=_STANDARD_SCORERS,
+        scorer_settings=_STANDARD_SCORER_SETTINGS,
+    ),
     "fast": _RecipeBlueprint(
         spec=RecipeSpec(
             name="fast",
@@ -257,25 +310,7 @@ _BLUEPRINTS: dict[str, _RecipeBlueprint] = {
         ),
         modifier_plugin="heathen.modifiers.gated_lora.GatedLoRA",
         modifier_class_key="GatedLoRA",
-        modifier_settings={
-            "inner_method": "ara",
-            "gate_mode": "sticky_max",
-            "token_mode": "last_prompt_token",
-            "center_residuals": True,
-            "preserve_row_magnitudes": True,
-            "lora_rank": 16,
-            "warm_start": True,
-            "n_optimization_steps": 3,
-            "max_iter": 15,
-            "threshold_min": 0.14,
-            "threshold_max": 0.40,
-            "probe_l2": 0.01,
-            "temperature": 0.05,
-            "deadzone_margin": 0.06,
-            "layer_start_fraction": 0.25,
-            "layer_end_fraction": 0.95,
-            "condition_bank_size": 1,
-        },
+        modifier_settings=_ZERO_TAX_MODIFIER_SETTINGS,
         scorer_configs=_STANDARD_SCORERS,
         scorer_settings=_STANDARD_SCORER_SETTINGS,
     ),
@@ -476,7 +511,7 @@ def build_recipe_settings(
             and "prune_kl_instance" not in extra_plain
         ):
             payload["prune_kl_instance"] = None
-        if spec.name == "zero-tax":
+        if spec.name in ("auto", "zero-tax"):
             extra_mod = extra_plain.get("modifier")
             extra_gated = (
                 extra_mod.get("GatedLoRA") if isinstance(extra_mod, Mapping) else None
@@ -948,7 +983,7 @@ def render_recipes_table() -> str:
             f"<= {spec.default_kl_budget:.2f}",
             "Yes" if spec.uses_surgical_pipeline else "No",
             f"`{spec.recommended_export.value}`"
-            + (" + `gate_controller/`" if spec.name == "zero-tax" else ""),
+            + (" + `gate_controller/`" if spec.name in ("auto", "zero-tax") else ""),
             spec.best_for,
         )
         lines.append("| " + " | ".join(row) + " |")

@@ -12,9 +12,11 @@ chat comparison, and 1-click exports.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
 import html
+import importlib
 import json
 import math
 import os
@@ -90,7 +92,27 @@ _FORBIDDEN_EXPORT_ROOTS = frozenset(
     }
 )
 
+_AUTO_STAGE_PERCENT: dict[str, float] = {
+    "RESOLVE": 15.0,
+    "BASELINE": 35.0,
+    "SEARCH": 65.0,
+    "VERIFY": 88.0,
+    "PASS": 100.0,
+    "HOLD": 100.0,
+}
+
 STUDIO_RECIPES: dict[str, dict[str, Any]] = {
+    "auto": {
+        "id": "auto",
+        "name": "Auto Zero-Tax (Recommended)",
+        "short_name": "Auto Zero-Tax",
+        "badge": "Recommended",
+        "modifier": "Auto GatedLoRA (OOF)",
+        "description": (
+            "Auto-detects architecture, CoT delimiters, and VRAM budget, runs OOF "
+            "zero-tax calibration, and verifies clean reload before publishing."
+        ),
+    },
     "fast": {
         "id": "fast",
         "name": "Fast (LEACE)",
@@ -275,6 +297,60 @@ def validate_export_dir(
             )
 
     return resolved
+
+
+def _load_auto_module() -> Any:
+    """Lazily import ``heathen.auto`` on demand."""
+    try:
+        return importlib.import_module("heathen.auto")
+    except ModuleNotFoundError as error:
+        if error.name == "heathen.auto":
+            raise _StudioHttpError(
+                501, "Auto Unlock pipeline (heathen.auto) is not available"
+            ) from error
+        raise
+
+
+def _normalize_auto_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _normalize_auto_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_auto_value(v) for v in value]
+    if callable(getattr(value, "to_dict", None)):
+        return _normalize_auto_value(value.to_dict())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _normalize_auto_value(dataclasses.asdict(value))
+    return value
+
+
+def _serialize_auto_object(obj: Any) -> dict[str, Any]:
+    normalized = _normalize_auto_value(obj)
+    if not isinstance(normalized, Mapping):
+        normalized = {
+            k: _normalize_auto_value(v)
+            for k, v in vars(obj).items()
+            if not k.startswith("_")
+        }
+    return cast(dict[str, Any], _json_safe(dict(normalized)))
+
+
+def _validate_auto_model_input(model: Any) -> str:
+    if not isinstance(model, str) or not model.strip():
+        raise _StudioHttpError(400, "model must be a non-empty path or Hugging Face ID")
+    cleaned = model.strip()
+    if len(cleaned) > 4096:
+        raise _StudioHttpError(400, "model exceeds maximum allowed length")
+    if "\x00" in cleaned or any(ord(ch) < 32 for ch in cleaned):
+        raise _StudioHttpError(400, "model contains invalid control characters")
+    if ".." in Path(cleaned).parts:
+        raise _StudioHttpError(
+            400, "model must not contain parent-directory traversal ('..')"
+        )
+    if cleaned.startswith("~"):
+        return str(validate_local_path(cleaned, field_name="model"))
+    return cleaned
 
 
 def _validate_hf_repo_id(repo_id: str) -> bool:
@@ -1049,6 +1125,7 @@ def _demo_trial_blueprint(
     """Generate deterministic, realistic multi-objective demo trials."""
     seed_bytes = hashlib.sha256(f"{model}|{recipe}".encode()).digest()
     recipe_kl_scale = {
+        "auto": 0.65,
         "fast": 1.12,
         "balanced": 0.92,
         "surgical": 0.78,
@@ -1279,7 +1356,7 @@ def _write_demo_export_artifacts(
         cv_path.write_text(
             _json_text(cv_meta, indent=2, sort_keys=True), encoding="utf-8"
         )
-    if recipe == "zero-tax":
+    if recipe in ("auto", "zero-tax"):
         sidecar = out_dir / "gate_controller"
         sidecar.mkdir()
         (sidecar / "demo.json").write_text('{"demo_mode":true}', encoding="utf-8")
@@ -1405,6 +1482,10 @@ class StudioState:
         self._logs: list[dict[str, Any]] = []
         self._error: str | None = None
         self._last_inspect: dict[str, Any] | None = None
+        self._last_auto_plan: dict[str, Any] | None = None
+        self._auto_stage: str | None = None
+        self._auto_stages: list[dict[str, Any]] = []
+        self._auto_result: dict[str, Any] | None = None
         self._exports: list[dict[str, Any]] = []
         self._started_at: float | None = None
         self._finished_at: float | None = None
@@ -1441,7 +1522,7 @@ class StudioState:
         self._emit_locked("log", entry)
 
     def _is_gated(self) -> bool:
-        if self._recipe == "zero-tax":
+        if self._recipe in ("auto", "zero-tax"):
             return True
         from .composite import _is_gated_modifier
 
@@ -1507,6 +1588,12 @@ class StudioState:
                 "last_inspect": dict(self._last_inspect)
                 if self._last_inspect
                 else None,
+                "last_auto_plan": dict(self._last_auto_plan)
+                if self._last_auto_plan
+                else None,
+                "auto_stage": self._auto_stage,
+                "auto_stages": list(self._auto_stages),
+                "auto_result": dict(self._auto_result) if self._auto_result else None,
                 "exports": list(self._exports[-10:]),
             }
 
@@ -1607,7 +1694,7 @@ class StudioState:
                 400, "gate_scorer must be 'cosine' or 'linear_probe'"
             )
         resolved_gate_scorer: GateScorer = (
-            gate_scorer if recipe == "zero-tax" else "cosine"
+            gate_scorer if recipe in ("auto", "zero-tax") else "cosine"
         )
 
         local_snapshot = False
@@ -1653,6 +1740,9 @@ class StudioState:
                 self._baseline = _empty_baseline()
                 self._exports = []
                 self._logs = []
+                self._auto_stage = None
+                self._auto_stages = []
+                self._auto_result = None
                 self._started_at = time.time()
                 self._finished_at = None
                 self._progress = {
@@ -1714,6 +1804,415 @@ class StudioState:
                 }
         finally:
             self._model_lock.release()
+
+    def auto_plan(
+        self,
+        *,
+        model: str,
+        available_vram_gib: float | None = None,
+        available_ram_gib: float | None = None,
+    ) -> dict[str, Any]:
+        cleaned_model = _validate_auto_model_input(model)
+        if available_vram_gib is not None and (
+            isinstance(available_vram_gib, bool)
+            or not isinstance(available_vram_gib, (int, float))
+            or not math.isfinite(float(available_vram_gib))
+            or float(available_vram_gib) <= 0.0
+        ):
+            raise _StudioHttpError(
+                400, "available_vram_gib must be a positive finite number"
+            )
+        if available_ram_gib is not None and (
+            isinstance(available_ram_gib, bool)
+            or not isinstance(available_ram_gib, (int, float))
+            or not math.isfinite(float(available_ram_gib))
+            or float(available_ram_gib) <= 0.0
+        ):
+            raise _StudioHttpError(
+                400, "available_ram_gib must be a positive finite number"
+            )
+
+        auto_mod = _load_auto_module()
+        kwargs: dict[str, Any] = {}
+        if available_vram_gib is not None:
+            kwargs["available_vram_gib"] = float(available_vram_gib)
+        if available_ram_gib is not None:
+            kwargs["available_ram_gib"] = float(available_ram_gib)
+
+        profile = auto_mod.profile_model_spec(cleaned_model, **kwargs)
+        serialized = _serialize_auto_object(profile)
+        with self._state_lock:
+            self._last_auto_plan = serialized
+            self._log_locked(
+                f"Auto plan for {serialized.get('model_id', cleaned_model)}: "
+                f"family={serialized.get('family', 'unknown')}, "
+                f"route={serialized.get('recommended_route', 'unknown')}, "
+                f"quant={serialized.get('recommended_quantization', 'auto')}."
+            )
+        return serialized
+
+    def start_auto_run(
+        self,
+        *,
+        model: str,
+        out_dir: str | None = None,
+        preset: str | None = None,
+        plan_only: bool = False,
+        max_trials: int | None = None,
+        max_rank: int | None = None,
+        seed: int | None = None,
+        quantization: str | None = None,
+        batch_size: int | None = None,
+        allow_gguf: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_model = _validate_auto_model_input(model)
+        resolved_preset = "zero-tax" if preset is None else preset
+        if not isinstance(resolved_preset, str) or not resolved_preset.strip():
+            raise _StudioHttpError(400, "preset must be a non-empty string")
+        cleaned_preset = resolved_preset.strip()
+        if "\x00" in cleaned_preset or any(ord(ch) < 32 for ch in cleaned_preset):
+            raise _StudioHttpError(400, "preset contains invalid control characters")
+        if not isinstance(plan_only, bool):
+            raise _StudioHttpError(400, "plan_only must be a boolean")
+        if not isinstance(allow_gguf, bool):
+            raise _StudioHttpError(400, "allow_gguf must be a boolean")
+
+        resolved_trials = 8 if max_trials is None else max_trials
+        if (
+            not isinstance(resolved_trials, int)
+            or isinstance(resolved_trials, bool)
+            or not (1 <= resolved_trials <= 100)
+        ):
+            raise _StudioHttpError(
+                400, "max_trials must be an integer between 1 and 100"
+            )
+
+        resolved_rank = 32 if max_rank is None else max_rank
+        if (
+            not isinstance(resolved_rank, int)
+            or isinstance(resolved_rank, bool)
+            or not (1 <= resolved_rank <= 256)
+        ):
+            raise _StudioHttpError(400, "max_rank must be an integer between 1 and 256")
+
+        resolved_seed = 42 if seed is None else seed
+        if (
+            not isinstance(resolved_seed, int)
+            or isinstance(resolved_seed, bool)
+            or resolved_seed < 0
+        ):
+            raise _StudioHttpError(400, "seed must be a non-negative integer")
+
+        resolved_quant: str | None
+        if quantization is None or quantization == "auto":
+            resolved_quant = None
+        elif quantization in (
+            QuantizationMethod.NONE.value,
+            QuantizationMethod.BNB_4BIT.value,
+        ):
+            resolved_quant = quantization
+        else:
+            raise _StudioHttpError(
+                400, "quantization must be None, 'auto', 'none', or 'bnb_4bit'"
+            )
+
+        if batch_size is not None and (
+            not isinstance(batch_size, int)
+            or isinstance(batch_size, bool)
+            or not (1 <= batch_size <= 256)
+        ):
+            raise _StudioHttpError(
+                400, "batch_size must be an integer between 1 and 256"
+            )
+
+        job_id = secrets.token_hex(8)
+        raw_out_dir: str
+        if out_dir is None or (isinstance(out_dir, str) and not out_dir.strip()):
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(cleaned_model).name).strip("-")
+            raw_out_dir = str(
+                Path.cwd() / f"heathen-auto-{slug or 'model'}-{job_id[:6]}"
+            )
+        elif isinstance(out_dir, str):
+            raw_out_dir = out_dir
+        else:
+            raise _StudioHttpError(400, "out_dir must be a string")
+
+        try:
+            resolved_out_dir = validate_export_dir(
+                raw_out_dir, source_model_path=cleaned_model
+            )
+        except (TypeError, ValueError) as error:
+            raise _StudioHttpError(400, str(error)) from error
+
+        auto_mod = _load_auto_module()
+        try:
+            config = auto_mod.AutoConfig(
+                model=cleaned_model,
+                out_dir=resolved_out_dir,
+                preset=cleaned_preset,
+                plan_only=plan_only,
+                max_trials=resolved_trials,
+                max_rank=resolved_rank,
+                seed=resolved_seed,
+                quantization=resolved_quant,
+                batch_size=batch_size,
+                allow_gguf=allow_gguf,
+                json_output=False,
+            )
+        except (TypeError, ValueError) as error:
+            raise _StudioHttpError(400, str(error)) from error
+
+        if not self._model_lock.acquire(blocking=False):
+            raise _StudioHttpError(409, "A study or model operation is already running")
+        try:
+            with self._state_lock:
+                if self._status == "running":
+                    raise _StudioHttpError(409, "A study job is already running")
+                self._cancel_event.clear()
+                self._status = "running"
+                self._job_id = job_id
+                self._model = cleaned_model
+                self._recipe = "auto"
+                self._demo_mode = False
+                self._n_trials = resolved_trials
+                self._kl_budget = recipes.RECIPES["auto"].default_kl_budget
+                self._quantization = resolved_quant or "auto"
+                self._use_classifier = False
+                self._gate_scorer = "linear_probe"
+                self._trials = []
+                self._pareto_trial_numbers = []
+                self._selected_trial_number = None
+                self._error = None
+                self._trial_objects = {}
+                self._session = None
+                self._pipeline = None
+                self._local_snapshot = False
+                self._baseline = _empty_baseline()
+                self._exports = []
+                self._logs = []
+                self._auto_stage = "RESOLVE"
+                self._auto_stages = []
+                self._auto_result = None
+                self._started_at = time.time()
+                self._finished_at = None
+                self._progress = {
+                    "completed_trials": 0,
+                    "total_trials": resolved_trials,
+                    "percent": 0.0,
+                    "stage": "RESOLVE",
+                    "message": f"Starting Auto Unlock for {cleaned_model}...",
+                }
+                self._emit_locked(
+                    "status",
+                    {
+                        "job_id": job_id,
+                        "status": "running",
+                        "mode": "auto",
+                        "model": cleaned_model,
+                        "recipe": "auto",
+                        "demo_mode": False,
+                        "kl_budget": self._kl_budget,
+                        "out_dir": str(resolved_out_dir),
+                        **self._progress,
+                    },
+                )
+                self._log_locked(self._progress["message"])
+
+                worker = threading.Thread(
+                    target=self._run_auto_worker,
+                    args=(job_id, auto_mod, config),
+                    name=f"heathen-studio-auto-{job_id}",
+                    daemon=True,
+                )
+                self._worker_thread = worker
+                worker.start()
+
+                return {
+                    "job_id": job_id,
+                    "status": "running",
+                    "mode": "auto",
+                    "model": cleaned_model,
+                    "out_dir": str(resolved_out_dir),
+                    "preset": cleaned_preset,
+                    "plan_only": plan_only,
+                    "max_trials": resolved_trials,
+                    "max_rank": resolved_rank,
+                    "seed": resolved_seed,
+                    "quantization": resolved_quant or "auto",
+                    "batch_size": batch_size,
+                    "allow_gguf": allow_gguf,
+                }
+        finally:
+            self._model_lock.release()
+
+    def _record_auto_stage_locked(
+        self,
+        stage: str,
+        details: Mapping[str, Any] | None = None,
+        *,
+        auto_result: dict[str, Any] | None = None,
+    ) -> None:
+        stage_name = str(stage).strip().upper()
+        safe_details = _serialize_auto_object(details) if details is not None else {}
+        raw_percent = safe_details.get("percent")
+        percent = (
+            float(raw_percent)
+            if isinstance(raw_percent, (int, float))
+            and not isinstance(raw_percent, bool)
+            and math.isfinite(float(raw_percent))
+            else _AUTO_STAGE_PERCENT.get(
+                stage_name, float(self._progress.get("percent", 0.0))
+            )
+        )
+        message = str(
+            safe_details.get("message")
+            or safe_details.get("detail")
+            or f"Auto Unlock stage: {stage_name}"
+        )
+        entry = {
+            "stage": stage_name,
+            "percent": percent,
+            "message": message,
+            "details": safe_details,
+            "ts": datetime.now(UTC).strftime("%H:%M:%S"),
+        }
+        self._auto_stage = stage_name
+        self._auto_stages.append(entry)
+        self._progress.update(
+            stage=stage_name,
+            percent=percent,
+            message=message,
+        )
+        level = (
+            "success"
+            if stage_name == "PASS"
+            else ("warn" if stage_name == "HOLD" else "info")
+        )
+        self._log_locked(f"[Auto:{stage_name}] {message}", level=level)
+        payload: dict[str, Any] = {
+            "status": "completed" if stage_name in ("PASS", "HOLD") else "running",
+            "mode": "auto",
+            "stage": stage_name,
+            "auto_stage": stage_name,
+            "percent": percent,
+            "message": message,
+            "details": safe_details,
+        }
+        if auto_result is not None:
+            payload["auto_result"] = auto_result
+        self._emit_locked("auto_stage", payload)
+
+    def _run_auto_worker(self, job_id: str, auto_mod: Any, config: Any) -> None:
+        try:
+            with self._model_lock:
+                if self._check_cancelled():
+                    return
+
+                def on_stage(stage: str, details: dict[str, Any]) -> None:
+                    with self._state_lock:
+                        if self._job_id != job_id:
+                            return
+                        self._record_auto_stage_locked(stage, details)
+
+                pipeline = auto_mod.AutoPipeline(config)
+                result = pipeline.run(progress_callback=on_stage)
+
+                if self._check_cancelled():
+                    return
+
+                result_dict = _serialize_auto_object(result)
+                raw_status = str(result_dict.get("status") or "").strip().upper()
+                if raw_status not in ("PASS", "HOLD"):
+                    raw_status = (
+                        "PASS" if int(result_dict.get("exit_code", 0)) == 0 else "HOLD"
+                    )
+                hold_reason = result_dict.get("hold_reason")
+                bundle_dir = result_dict.get("bundle_dir")
+                if raw_status == "PASS":
+                    summary = (
+                        f"Auto Unlock PASS — bundle ready at {bundle_dir}"
+                        if bundle_dir
+                        else "Auto Unlock PASS"
+                    )
+                else:
+                    summary = (
+                        f"Auto Unlock HOLD ({hold_reason})"
+                        if hold_reason
+                        else "Auto Unlock HOLD"
+                    )
+
+                with self._state_lock:
+                    if self._job_id != job_id:
+                        return
+                    self._auto_result = result_dict
+                    last_emitted = (
+                        self._auto_stages[-1]["stage"] if self._auto_stages else None
+                    )
+                    if last_emitted != raw_status:
+                        self._record_auto_stage_locked(
+                            raw_status,
+                            {
+                                "message": summary,
+                                "hold_reason": hold_reason,
+                                "bundle_dir": bundle_dir,
+                                "serve_command": result_dict.get("serve_command"),
+                                "metrics": result_dict.get("metrics") or {},
+                            },
+                            auto_result=result_dict,
+                        )
+                    self._auto_stage = raw_status
+                    self._status = "completed"
+                    self._finished_at = time.time()
+                    self._progress.update(
+                        percent=100.0,
+                        stage=raw_status,
+                        message=summary,
+                    )
+                    self._emit_locked(
+                        "complete",
+                        {
+                            "status": "completed",
+                            "mode": "auto",
+                            "auto_status": raw_status,
+                            "auto_stage": raw_status,
+                            "auto_result": result_dict,
+                            "hold_reason": hold_reason,
+                            "bundle_dir": bundle_dir,
+                            "serve_command": result_dict.get("serve_command"),
+                            "metrics": result_dict.get("metrics") or {},
+                            "counts": {
+                                "total": len(self._trials),
+                                "complete": sum(not t["pruned"] for t in self._trials),
+                                "pruned": sum(t["pruned"] for t in self._trials),
+                                "pareto": len(self._pareto_trial_numbers),
+                            },
+                            "pareto_trial_numbers": self._pareto_trial_numbers,
+                            "recommended_trial_number": None,
+                            "selected_trial_number": None,
+                            "selected_trial": None,
+                            "supported_export_strategies": [],
+                            "summary": summary,
+                        },
+                    )
+        except Exception as error:
+            with self._state_lock:
+                if self._job_id != job_id:
+                    return
+                self._status = "failed"
+                self._finished_at = time.time()
+                clean_msg = (
+                    str(error).strip().splitlines()[0]
+                    if str(error).strip()
+                    else type(error).__name__
+                )
+                self._error = clean_msg[:300]
+                self._progress["stage"] = "failed"
+                self._progress["message"] = f"Auto Unlock failed: {self._error}"
+                self._log_locked(self._progress["message"], level="error")
+                self._emit_locked(
+                    "error",
+                    {"job_id": job_id, "status": "failed", "error": self._error},
+                )
 
     def cancel_run(self) -> dict[str, Any]:
         with self._state_lock:
@@ -1926,7 +2425,7 @@ class StudioState:
             quantization = inspect_model(model, hardware=self._hardware)[
                 "recommended_quantization"
             ]
-        if recipe == "zero-tax" and gate_scorer != "cosine":
+        if recipe in ("auto", "zero-tax") and gate_scorer != "cosine":
             settings, surgical_config = recipes.build_recipe_settings(
                 recipe,
                 model,
@@ -2535,6 +3034,15 @@ textarea.field { display: block; min-height: 84px; resize: vertical; line-height
 .launch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--p-space-3) var(--p-space-4); margin-top: var(--p-space-5); }
 .launch-copy { flex: 1 1 280px; min-width: 0; font-size: 14px; }
 .launch-copy p { overflow-wrap: anywhere; }
+.auto-card { margin-bottom: var(--p-space-4); }
+.auto-stages { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 12px var(--p-space-5); border-bottom: 1px solid var(--line); }
+.auto-stage-pill { display: inline-flex; align-items: center; padding: 2px 10px; border: 1px solid var(--line-hi); border-radius: var(--p-radius-full); font: 600 12px/18px var(--font-mono); color: var(--ink-soft); }
+.auto-stage-pill[data-state="active"] { color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-wash); }
+.auto-stage-pill[data-state="done"] { color: var(--good); border-color: var(--good-line); background: var(--good-wash); }
+.auto-stage-pill[data-state="hold"] { color: var(--bad); border-color: var(--bad-line); background: var(--bad-wash); }
+.auto-body { padding: 12px var(--p-space-5); font-size: 13.5px; color: var(--ink-soft); }
+.auto-body p + p { margin-top: 6px; }
+.auto-cmd { display: block; margin-top: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--p-radius-md); background: var(--surface-hi); font: 400 12.5px/1.5 var(--font-mono); color: var(--ink); overflow-wrap: anywhere; }
 
 /* Step 3 */
 .progress { display: flex; align-items: center; gap: var(--p-space-4); margin-bottom: var(--p-space-4); }
@@ -2736,6 +3244,7 @@ _STUDIO_JS = r"""
 
   // Short copy for the cards. The API keeps the longer technical descriptions.
   const RECIPE_COPY = {
+    "auto": "Auto-detects architecture, CoT & VRAM, calibrates OOF zero-tax gate, and verifies reload.",
     "fast": "One quick closed-form pass. Good for a first look at any model.",
     "balanced": "Cuts refusals and keeps writing and reasoning intact. Start here.",
     "surgical": "Finds the attention heads behind refusals and edits only those.",
@@ -2743,6 +3252,7 @@ _STUDIO_JS = r"""
     "zero-tax": "Edits switch on only for target prompts. Unrelated prompts keep 0.0000 KL.",
     "moe": "For mixture-of-experts models with fused 3D expert weights.",
   };
+  const AUTO_STAGE_ORDER = ["RESOLVE", "BASELINE", "SEARCH", "VERIFY"];
 
   const state = {
     status: "idle",
@@ -2769,6 +3279,9 @@ _STUDIO_JS = r"""
     exported: false,
     focusTrial: null,
     refocus: null,
+    autoPlan: null,
+    autoStage: null,
+    autoResult: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2931,6 +3444,7 @@ _STUDIO_JS = r"""
     state.droppedName = null;
     state.inspected = null;
     $("model-card").classList.toggle("hidden", true);
+    renderAutoPlan(null);
     renderBadges();
     renderStepper();
     syncRunCopy();
@@ -3088,9 +3602,10 @@ _STUDIO_JS = r"""
     renderBadges();
   }
 
-  // Balanced is the general recommendation until an inspected model calls for another recipe.
+  // Auto Zero-Tax (or Balanced if unavailable) is recommended until an inspected model calls for another recipe.
   function renderBadges() {
-    const suggested = (state.inspected && state.inspected.recommended_recipe) || "balanced";
+    const fallback = state.recipes.some((r) => r.id === "auto") ? "auto" : "balanced";
+    const suggested = (state.inspected && state.inspected.recommended_recipe) || fallback;
     state.recipes.forEach((rec) => {
       const on = rec.id === suggested;
       setPill("badge-" + rec.id, on ? "Recommended" : rec.id === "balanced" ? "All-rounder" : rec.badge, on ? "gold" : "");
@@ -3130,7 +3645,7 @@ _STUDIO_JS = r"""
     const quant = { auto: "auto quant", none: "full precision", bnb_4bit: "4-bit NF4" }[$("quant-select").value] || "auto quant";
     const useClassifier = Boolean($("adv-use-classifier").checked);
     const gateScorer = $("adv-gate-scorer").value || "cosine";
-    const isZeroTax = state.selectedRecipe === "zero-tax";
+    const isZeroTax = state.selectedRecipe === "zero-tax" || state.selectedRecipe === "auto";
     $("adv-gate-scorer").disabled = !isZeroTax;
     $("gate-scorer-hint").textContent = isZeroTax
       ? "Scores activations for the Zero-Tax (GatedLoRA) gate."
@@ -3161,7 +3676,7 @@ _STUDIO_JS = r"""
     }
     $("run-btn").disabled = true;
     try {
-      const gateScorer = state.selectedRecipe === "zero-tax" ? ($("adv-gate-scorer").value || "cosine") : "cosine";
+      const gateScorer = (state.selectedRecipe === "zero-tax" || state.selectedRecipe === "auto") ? ($("adv-gate-scorer").value || "cosine") : "cosine";
       await apiPost("/api/run", {
         model,
         recipe: state.selectedRecipe,
@@ -3176,6 +3691,127 @@ _STUDIO_JS = r"""
       applySnapshot(await apiGet("/api/status"));
       $("step-3").scrollIntoView();
       announce("Run started.");
+    } catch (err) {
+      showErr("run-error", err.message || String(err));
+      setRunControls(state.status);
+    }
+  }
+
+  function renderAutoPlan(plan) {
+    state.autoPlan = plan || null;
+    if (!plan) {
+      $("auto-plan-card").classList.toggle("hidden", true);
+      return;
+    }
+    $("ap-model").textContent = String(plan.model_id || "");
+    $("ap-family").textContent = String(plan.family || "unknown");
+    $("ap-route").textContent = String(plan.recommended_route || "single_gated_ara");
+    $("ap-modality").textContent = String(plan.modality || "text");
+    $("ap-routing").textContent = String(plan.routing || "dense");
+    const delims = Array.isArray(plan.cot_delimiters) && plan.cot_delimiters.length === 2
+      ? "Yes (" + plan.cot_delimiters[0] + "…" + plan.cot_delimiters[1] + ")"
+      : plan.reasoning ? "Yes" : "No";
+    $("ap-reasoning").textContent = delims;
+    $("ap-layers").textContent = plan.num_layers != null ? String(plan.num_layers) : "Unknown";
+    $("ap-hidden").textContent = plan.hidden_size != null ? String(plan.hidden_size) : "Unknown";
+    const quantText = (plan.recommended_quantization || "auto") + (plan.recommended_batch_size ? " · bs " + plan.recommended_batch_size : "");
+    $("ap-quant").textContent = quantText;
+    const vram = num(plan.estimated_vram_gib) ? plan.estimated_vram_gib.toFixed(1) + " GiB" : "Unknown";
+    const ple = num(plan.ple_unquantized_gib) && plan.ple_unquantized_gib > 0
+      ? " (+" + plan.ple_unquantized_gib.toFixed(1) + " PLE)"
+      : "";
+    $("ap-vram").textContent = vram + ple;
+    $("auto-plan-card").classList.toggle("hidden", false);
+  }
+
+  function renderAutoStages() {
+    const active = state.autoStage ? String(state.autoStage).toUpperCase() : null;
+    const result = state.autoResult;
+    const visible = Boolean(active || result);
+    $("auto-stage-card").classList.toggle("hidden", !visible);
+    if (!visible) return;
+
+    const terminal = active === "PASS" || active === "HOLD"
+      ? active
+      : result && result.status ? String(result.status).toUpperCase() : null;
+    const activeIdx = AUTO_STAGE_ORDER.indexOf(active);
+
+    [
+      ["RESOLVE", "auto-stage-resolve"],
+      ["BASELINE", "auto-stage-baseline"],
+      ["SEARCH", "auto-stage-search"],
+      ["VERIFY", "auto-stage-verify"],
+    ].forEach((pair, idx) => {
+      const el = $(pair[1]);
+      if (terminal) el.dataset.state = "done";
+      else if (idx < activeIdx) el.dataset.state = "done";
+      else if (idx === activeIdx) el.dataset.state = "active";
+      else el.dataset.state = "";
+    });
+
+    const termEl = $("auto-stage-terminal");
+    termEl.textContent = terminal || "PASS / HOLD";
+    termEl.dataset.state = terminal === "PASS" ? "done" : terminal === "HOLD" ? "hold" : "";
+
+    let msg = $("progress-stage").textContent || ("Stage: " + active);
+    if (result && result.status) {
+      msg = String(result.status).toUpperCase() === "PASS"
+        ? "Auto Unlock PASSED" + (result.bundle_dir ? " — bundle saved to " + result.bundle_dir : ".")
+        : "Auto Unlock HELD" + (result.hold_reason ? " (" + result.hold_reason + ")" : "") + ".";
+    }
+    $("auto-stage-message").textContent = msg;
+
+    const holdReason = result && result.hold_reason ? "Hold reason: " + result.hold_reason : "";
+    $("auto-hold-reason").textContent = holdReason;
+    $("auto-hold-reason").classList.toggle("hidden", !holdReason);
+
+    const serveCmd = result && result.serve_command ? String(result.serve_command) : "";
+    $("auto-serve-cmd").textContent = serveCmd;
+    $("auto-serve-cmd").classList.toggle("hidden", !serveCmd);
+  }
+
+  async function handleAutoPlan() {
+    showErr("run-error", "");
+    const model = cleanModelRef($("model-input").value);
+    if (!model) {
+      showErr("run-error", "Choose a model in step 1 first.");
+      $("model-input").focus();
+      return;
+    }
+    $("auto-plan-btn").disabled = true;
+    $("auto-plan-btn").textContent = "Planning…";
+    try {
+      const plan = await apiPost("/api/auto/plan", { model });
+      renderAutoPlan(plan);
+      announce("Auto plan ready for " + (plan.model_id || model) + ".");
+    } catch (err) {
+      showErr("run-error", err.message || String(err));
+    } finally {
+      $("auto-plan-btn").disabled = state.status === "running";
+      $("auto-plan-btn").textContent = "Auto Plan";
+    }
+  }
+
+  async function handleAutoUnlock() {
+    showErr("run-error", "");
+    showErr("export-error", "");
+    const model = cleanModelRef($("model-input").value);
+    if (!model || state.droppedName === model) {
+      showErr("run-error", model ? "Paste the full path to " + model + " in step 1 to run Auto Unlock." : "Choose a model in step 1 first.");
+      $("model-input").focus();
+      return;
+    }
+    $("auto-unlock-btn").disabled = true;
+    try {
+      const quant = $("quant-select").value || "auto";
+      await apiPost("/api/auto/run", {
+        model,
+        max_trials: state.draftTrials,
+        quantization: quant === "auto" ? null : quant,
+      });
+      applySnapshot(await apiGet("/api/status"));
+      $("step-3").scrollIntoView();
+      announce("Auto Unlock started.");
     } catch (err) {
       showErr("run-error", err.message || String(err));
       setRunControls(state.status);
@@ -3571,7 +4207,7 @@ _STUDIO_JS = r"""
     if (state.selectedTrial === null) return state.trials.length ? "Select a trial first" : "Finish a run first";
     if (state.supported.includes(strategy)) return "";
     if (!state.supported.length) return "The live session is no longer available";
-    if (state.jobRecipe === "zero-tax") return "Zero-Tax edits need their gate, so only the adapter export works";
+    if (state.jobRecipe === "zero-tax" || state.jobRecipe === "auto") return "Zero-Tax edits need their gate, so only the adapter export works";
     if (strategy === "streaming_merge") return "Needs a local folder with .safetensors files";
     if (strategy === "cvector") return "This run has no steering directions to export";
     return "Not supported by this recipe";
@@ -3635,6 +4271,8 @@ _STUDIO_JS = r"""
     const ready = !running && !busy && state.selectedTrial !== null;
     $("run-btn").disabled = running || busy;
     $("run-btn").classList.toggle("hidden", running);
+    $("auto-unlock-btn").disabled = running || busy;
+    $("auto-plan-btn").disabled = running || busy;
     $("demo-mode-toggle").disabled = running;
     $("cancel-btn").classList.toggle("hidden", !running);
     $("cancel-live-btn").classList.toggle("hidden", !running);
@@ -3722,9 +4360,17 @@ _STUDIO_JS = r"""
     }
     syncRunCopy();
     if (st.job_id) $("demo-badge").classList.toggle("hidden", !st.demo_mode);
+    state.autoStage = st.auto_stage || null;
+    state.autoResult = st.auto_result || null;
+    if (st.last_auto_plan && (!st.job_id || st.last_auto_plan.model_id === st.model)) {
+      renderAutoPlan(st.last_auto_plan);
+    } else if (changed && !st.last_auto_plan) {
+      renderAutoPlan(null);
+    }
     $("log-feed").textContent = "";
     (st.logs || []).forEach(appendLog);
     showProgress(Object.assign({}, st.progress, st.status === "completed" ? { message: "Finished" } : null));
+    renderAutoStages();
     showErr("run-error", st.error || "");
     applySelection(st);
   }
@@ -3762,11 +4408,26 @@ _STUDIO_JS = r"""
       renderTrials();
     });
     listen("log", appendLog);
+    listen("auto_stage", (data) => {
+      state.autoStage = data.stage || data.auto_stage || state.autoStage;
+      if (data.auto_result) state.autoResult = data.auto_result;
+      showProgress({
+        percent: data.percent,
+        stage: state.autoStage,
+        message: data.message,
+        completed_trials: state.trials.length,
+        total_trials: state.totalTrials,
+      });
+      renderAutoStages();
+    });
     listen("selection", applySelection);
     listen("complete", (data) => {
+      if (data.auto_stage || data.auto_status) state.autoStage = data.auto_stage || data.auto_status;
+      if (data.auto_result) state.autoResult = data.auto_result;
       showProgress({ percent: 100, message: "Finished", completed_trials: state.trials.length });
+      renderAutoStages();
       applySelection(data);
-      announce("Run finished. " + $("verdict-headline").textContent);
+      announce("Run finished. " + (data.mode === "auto" ? $("auto-stage-message").textContent : $("verdict-headline").textContent));
     });
     listen("cancelled", (data) => {
       showProgress(data);
@@ -3834,6 +4495,8 @@ _STUDIO_JS = r"""
     $("model-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleInspect(); });
     $("inspect-btn").addEventListener("click", () => handleInspect());
     $("run-btn").addEventListener("click", handleRun);
+    $("auto-plan-btn").addEventListener("click", handleAutoPlan);
+    $("auto-unlock-btn").addEventListener("click", handleAutoUnlock);
     $("cancel-btn").addEventListener("click", handleCancel);
     $("cancel-live-btn").addEventListener("click", handleCancel);
     $("chat-diff-btn").addEventListener("click", handleChatDiff);
@@ -4054,6 +4717,8 @@ _STUDIO_BODY = r"""
 
     <div class="launch">
       <button type="button" class="btn btn-primary" id="run-btn">Run Interactive Demo</button>
+      <button type="button" class="btn" id="auto-unlock-btn">Auto Unlock</button>
+      <button type="button" class="btn" id="auto-plan-btn">Auto Plan</button>
       <button type="button" class="btn btn-danger hidden" id="cancel-btn">Cancel run</button>
       <div class="launch-copy">
         <p class="mono" id="run-summary"></p>
@@ -4061,6 +4726,22 @@ _STUDIO_BODY = r"""
       </div>
     </div>
     <div class="error-banner" id="run-error" role="alert"></div>
+    <div class="card telemetry hidden" id="auto-plan-card">
+      <div class="tele-head">
+        <strong id="ap-model"></strong>
+        <span class="pill pill-cyan" id="ap-family"></span>
+        <span class="pill pill-gold" id="ap-route"></span>
+        <span class="tele-src" id="ap-modality"></span>
+      </div>
+      <dl class="tele-grid">
+        <div><dt>Routing</dt><dd id="ap-routing"></dd></div>
+        <div><dt>Reasoning / CoT</dt><dd id="ap-reasoning"></dd></div>
+        <div><dt>Layers</dt><dd id="ap-layers"></dd></div>
+        <div><dt>Hidden dim</dt><dd id="ap-hidden"></dd></div>
+        <div><dt>Quant / Batch</dt><dd id="ap-quant"></dd></div>
+        <div><dt>Est. VRAM</dt><dd id="ap-vram"></dd></div>
+      </dl>
+    </div>
   </section>
 
   <section id="step-3" aria-labelledby="h-3">
@@ -4078,6 +4759,20 @@ _STUDIO_BODY = r"""
     </div>
 
     <div class="error-banner" id="select-error" role="alert"></div>
+    <div class="card auto-card hidden" id="auto-stage-card">
+      <div class="auto-stages" id="auto-stages" role="list" aria-label="Auto Unlock stages">
+        <span class="auto-stage-pill" id="auto-stage-resolve" role="listitem">RESOLVE</span>
+        <span class="auto-stage-pill" id="auto-stage-baseline" role="listitem">BASELINE</span>
+        <span class="auto-stage-pill" id="auto-stage-search" role="listitem">SEARCH</span>
+        <span class="auto-stage-pill" id="auto-stage-verify" role="listitem">VERIFY</span>
+        <span class="auto-stage-pill" id="auto-stage-terminal" role="listitem">PASS / HOLD</span>
+      </div>
+      <div class="auto-body">
+        <p id="auto-stage-message"></p>
+        <p class="mono hidden" id="auto-hold-reason"></p>
+        <code class="auto-cmd hidden" id="auto-serve-cmd"></code>
+      </div>
+    </div>
     <div class="card">
       <div class="verdict">
         <p id="verdict-headline">Launch a run to see its verdict</p>
@@ -4444,6 +5139,27 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                     demo_mode=body.get("demo_mode", False),
                     use_classifier=body.get("use_classifier", False),
                     gate_scorer=body.get("gate_scorer", "cosine"),
+                )
+                self._send_json(HTTPStatus.ACCEPTED, result)
+            elif path == "/api/auto/plan":
+                result = state.auto_plan(
+                    model=body.get("model", ""),
+                    available_vram_gib=body.get("available_vram_gib"),
+                    available_ram_gib=body.get("available_ram_gib"),
+                )
+                self._send_json(HTTPStatus.OK, result)
+            elif path == "/api/auto/run":
+                result = state.start_auto_run(
+                    model=body.get("model", ""),
+                    out_dir=body.get("out_dir"),
+                    preset=body.get("preset"),
+                    plan_only=body.get("plan_only", False),
+                    max_trials=body.get("max_trials"),
+                    max_rank=body.get("max_rank"),
+                    seed=body.get("seed"),
+                    quantization=body.get("quantization"),
+                    batch_size=body.get("batch_size"),
+                    allow_gguf=body.get("allow_gguf", False),
                 )
                 self._send_json(HTTPStatus.ACCEPTED, result)
             elif path == "/api/cancel":

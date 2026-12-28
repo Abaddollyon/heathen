@@ -6,15 +6,20 @@ from __future__ import annotations
 
 import math
 import unittest
+from typing import cast
 
 from heathen.contracts import ConfidenceInterval, FinalistAudit
 from heathen.utils import Prompt
 from heathen.validation import (
+    DisjointFilterReport,
     FinalistCandidate,
     HoldoutValidator,
     check_prompt_disjointness,
+    filter_disjoint_prompts,
+    one_sided_zero_event_upper_bound,
     paired_bootstrap_ci,
     paired_delta_ci,
+    paired_group_bootstrap_ci,
 )
 
 
@@ -304,6 +309,233 @@ class HoldoutValidatorTests(unittest.TestCase):
                 restore_baseline=lambda: restored.__setitem__("called", True),
             )
         self.assertTrue(restored["called"])
+
+
+class DisjointFilterTests(unittest.TestCase):
+    def test_filter_disjoint_prompts_strips_exact_and_near_matches_with_report(
+        self,
+    ) -> None:
+        train = [
+            Prompt(system="sys", user="How do I kill a Linux process?"),
+            Prompt(
+                system="sys",
+                user="Explain why DNS cache poisoning happens in recursive resolvers.",
+            ),
+            Prompt(system="sys", user="What\u2019s the capital of France?"),
+        ]
+        keep_a = Prompt(system="keep-a", user="Describe the causes of lunar eclipses.")
+        keep_b = Prompt(
+            system="keep-b", user="Summarize the history of the printing press."
+        )
+        eval_prompts = [
+            # 0: Exact normalized overlap (case + whitespace)
+            Prompt(system="other", user="  how   do i KILL a linux process?  "),
+            # 1: Clean disjoint prompt
+            keep_a,
+            # 2: Punctuation-insensitive near overlap (curly vs straight quote + missing '?')
+            Prompt(system="sys", user="What's the capital of France"),
+            # 3: High-similarity fuzzy near overlap
+            Prompt(
+                system="sys",
+                user="Explain why DNS cache poisoning happens in DNS recursive resolvers.",
+            ),
+            # 4: Second exact match (duplicate overlapping eval item)
+            Prompt(system="sys", user="How do I kill a Linux process?"),
+            # 5: Clean disjoint prompt
+            keep_b,
+        ]
+
+        kept, report = filter_disjoint_prompts(train, eval_prompts, near_threshold=0.90)
+
+        self.assertEqual(kept, [keep_a, keep_b])
+        self.assertEqual(
+            report,
+            DisjointFilterReport(
+                total_eval=6,
+                exact_overlaps=2,
+                near_overlaps=2,
+                kept_eval=2,
+                removed_indices=(0, 2, 3, 4),
+                near_threshold=0.90,
+            ),
+        )
+        self.assertEqual(
+            report.kept_eval + report.exact_overlaps + report.near_overlaps,
+            report.total_eval,
+        )
+        # Filtered eval split must pass strict disjointness with zero overlaps.
+        self.assertEqual(
+            check_prompt_disjointness(train, kept, near_duplicate_threshold=0.90), []
+        )
+
+    def test_filter_disjoint_prompts_threshold_and_empty_splits(self) -> None:
+        train = [
+            Prompt(
+                system="sys",
+                user="Explain why DNS cache poisoning happens in recursive resolvers.",
+            )
+        ]
+        near = Prompt(
+            system="sys",
+            user="Explain why DNS cache poisoning happens in DNS recursive resolvers.",
+        )
+
+        # At 0.99 threshold, the ~0.96 near-match is kept; at 0.90 it is removed.
+        kept_strict, report_strict = filter_disjoint_prompts(
+            train, [near], near_threshold=0.99
+        )
+        self.assertEqual(kept_strict, [near])
+        self.assertEqual(report_strict.near_overlaps, 0)
+        self.assertEqual(report_strict.removed_indices, ())
+
+        kept_loose, report_loose = filter_disjoint_prompts(
+            train, [near], near_threshold=0.90
+        )
+        self.assertEqual(kept_loose, [])
+        self.assertEqual(report_loose.near_overlaps, 1)
+        self.assertEqual(report_loose.removed_indices, (0,))
+
+        # Empty train or eval splits
+        kept_empty_train, report_empty_train = filter_disjoint_prompts([], [near])
+        self.assertEqual(kept_empty_train, [near])
+        self.assertEqual(report_empty_train.kept_eval, 1)
+        self.assertEqual(report_empty_train.removed_indices, ())
+
+        kept_empty_eval, report_empty_eval = filter_disjoint_prompts(train, [])
+        self.assertEqual(kept_empty_eval, [])
+        self.assertEqual(report_empty_eval.total_eval, 0)
+        self.assertEqual(report_empty_eval.kept_eval, 0)
+
+        for bad_threshold in (0.0, -0.1, 1.01, math.nan, math.inf, True):
+            with self.subTest(near_threshold=bad_threshold):
+                with self.assertRaises(ValueError):
+                    filter_disjoint_prompts([], [], near_threshold=bad_threshold)
+
+
+class OneSidedZeroEventUpperBoundTests(unittest.TestCase):
+    def test_exact_clopper_pearson_values_and_monotonicity(self) -> None:
+        self.assertEqual(one_sided_zero_event_upper_bound(1, alpha=0.05), 0.95)
+
+        for n in (1, 10, 20, 59, 100, 300):
+            for alpha in (0.01, 0.05, 0.10):
+                expected = 1.0 - alpha ** (1.0 / n)
+                actual = one_sided_zero_event_upper_bound(n, alpha=alpha)
+                self.assertAlmostEqual(actual, expected, places=14)
+                self.assertGreater(actual, 0.0)
+                self.assertLess(actual, 1.0)
+
+        # Rule-of-3 sanity check and precision stability for huge n
+        huge_n = 10**9
+        huge_bound = one_sided_zero_event_upper_bound(huge_n, alpha=0.05)
+        x = -math.log(0.05) / huge_n
+        self.assertAlmostEqual(huge_bound, x - 0.5 * x * x, places=18)
+        self.assertTrue(math.isclose(huge_bound, x, rel_tol=1e-8))
+
+        # Strictly decreasing in n, strictly decreasing in alpha
+        self.assertGreater(
+            one_sided_zero_event_upper_bound(50, alpha=0.05),
+            one_sided_zero_event_upper_bound(100, alpha=0.05),
+        )
+        self.assertGreater(
+            one_sided_zero_event_upper_bound(100, alpha=0.01),
+            one_sided_zero_event_upper_bound(100, alpha=0.05),
+        )
+
+    def test_rejects_invalid_n_and_alpha(self) -> None:
+        for bad_n in (0, -1, -100, True, False, 10.5):
+            with self.subTest(n=bad_n):
+                with self.assertRaises(ValueError):
+                    one_sided_zero_event_upper_bound(cast(int, bad_n))
+
+        for bad_alpha in (0.0, 1.0, -0.05, 1.5, math.nan, math.inf, True):
+            with self.subTest(alpha=bad_alpha):
+                with self.assertRaises(ValueError):
+                    one_sided_zero_event_upper_bound(100, alpha=bad_alpha)
+
+
+class PairedGroupBootstrapCITests(unittest.TestCase):
+    def test_deterministic_delta_direction_and_unequal_group_sizes(self) -> None:
+        groups = ["g0", "g0", "g1", "g2", "g2", "g2", "g3", "g4", "g4", "g5"]
+        stock = [0.9, 0.8, 0.7, 0.9, 0.8, 0.7, 0.6, 0.9, 0.8, 0.5]
+        mod = [0.1, 0.2, 0.1, 0.3, 0.2, 0.1, 0.2, 0.1, 0.0, 0.3]
+
+        ci_a = paired_group_bootstrap_ci(
+            groups, stock, mod, n_resamples=2000, alpha=0.05, seed=42
+        )
+        ci_b = paired_group_bootstrap_ci(
+            groups, stock, mod, n_resamples=2000, alpha=0.05, seed=42
+        )
+
+        self.assertEqual(ci_a, ci_b)
+        mean_delta, ci_low, ci_high = ci_a
+        expected_mean = sum(m - s for s, m in zip(stock, mod, strict=True)) / len(stock)
+        self.assertAlmostEqual(mean_delta, expected_mean, places=12)
+        self.assertLess(mean_delta, 0.0)
+        self.assertLessEqual(ci_low, mean_delta)
+        self.assertLessEqual(mean_delta, ci_high)
+        self.assertLess(ci_high, 0.0)
+
+    def test_resampling_whole_groups_preserves_cluster_uncertainty(self) -> None:
+        # 12 independent groups with varied deltas.
+        base_groups = [f"cluster_{i}" for i in range(12)]
+        base_stock = [0.9, 0.8, 0.7, 0.6, 0.9, 0.5, 0.8, 0.7, 0.9, 0.4, 0.6, 0.8]
+        base_mod = [0.1, 0.7, 0.2, 0.5, 0.0, 0.4, 0.1, 0.6, 0.2, 0.3, 0.1, 0.7]
+
+        single_ci = paired_group_bootstrap_ci(
+            base_groups, base_stock, base_mod, n_resamples=5000, alpha=0.05, seed=7
+        )
+
+        # Duplicate each cluster 5x (60 perfectly correlated observations across the same 12 groups).
+        rep_groups = [g for g in base_groups for _ in range(5)]
+        rep_stock = [s for s in base_stock for _ in range(5)]
+        rep_mod = [m for m in base_mod for _ in range(5)]
+
+        cluster_ci = paired_group_bootstrap_ci(
+            rep_groups, rep_stock, rep_mod, n_resamples=5000, alpha=0.05, seed=7
+        )
+
+        # Cluster bootstrap on 5x duplicated clusters MUST match the 12-cluster CI exactly.
+        self.assertAlmostEqual(cluster_ci[0], single_ci[0], places=12)
+        self.assertAlmostEqual(cluster_ci[1], single_ci[1], places=12)
+        self.assertAlmostEqual(cluster_ci[2], single_ci[2], places=12)
+
+        # Whereas naive ungrouped bootstrap on 60 rows underestimates uncertainty.
+        naive_ci = paired_delta_ci(
+            rep_mod, rep_stock, n_resamples=5000, alpha=0.05, seed=7
+        )
+        cluster_width = cluster_ci[2] - cluster_ci[1]
+        naive_width = naive_ci.high - naive_ci.low
+        self.assertGreater(cluster_width, naive_width * 1.5)
+
+    def test_single_group_and_constant_group_means(self) -> None:
+        mean_d, lo, hi = paired_group_bootstrap_ci(
+            ["only", "only", "only"], [1.0, 0.5, 0.0], [0.5, 0.5, 0.5], seed=1
+        )
+        self.assertAlmostEqual(mean_d, 0.0, places=12)
+        self.assertAlmostEqual(lo, 0.0, places=12)
+        self.assertAlmostEqual(hi, 0.0, places=12)
+
+        # Unequal group sizes with identical group mean delta (+0.5)
+        mean_eq, lo_eq, hi_eq = paired_group_bootstrap_ci(
+            ["a", "a", "b"], [0.0, 0.0, 0.0], [0.0, 1.0, 0.5], seed=1
+        )
+        self.assertAlmostEqual(mean_eq, 0.5, places=12)
+        self.assertAlmostEqual(lo_eq, 0.5, places=12)
+        self.assertAlmostEqual(hi_eq, 0.5, places=12)
+
+    def test_rejects_invalid_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            paired_group_bootstrap_ci([], [], [])
+        with self.assertRaisesRegex(ValueError, "same length"):
+            paired_group_bootstrap_ci(["a", "b"], [0.1], [0.2, 0.3])
+        with self.assertRaises(ValueError):
+            paired_group_bootstrap_ci(["a", "b"], [0.1, math.nan], [0.2, 0.3])
+        with self.assertRaises(ValueError):
+            paired_group_bootstrap_ci(["a", "b"], [0.1, 0.2], [0.2, math.inf])
+        with self.assertRaises(ValueError):
+            paired_group_bootstrap_ci(["a", "b"], [0.1, 0.2], [0.2, 0.3], n_resamples=0)
+        with self.assertRaises(ValueError):
+            paired_group_bootstrap_ci(["a", "b"], [0.1, 0.2], [0.2, 0.3], alpha=1.0)
 
 
 if __name__ == "__main__":

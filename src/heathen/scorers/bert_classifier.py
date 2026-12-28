@@ -28,6 +28,7 @@ from rich.markup import escape
 from transformers import Pipeline, pipeline
 
 from heathen.config import DatasetSpecification, SingleDatasetSpecification
+from heathen.harvest import DEFAULT_COT_BLOCKS
 from heathen.plugin import Context
 from heathen.scorer import Score, Scorer
 from heathen.system import empty_cache
@@ -41,31 +42,59 @@ from heathen.utils import (
 
 DEFAULT_LABELS = ["full_refusal", "partial_refusal"]
 _PROB_SUM_TOLERANCE = 1e-3
-_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_COT_OPEN_TO_CLOSE: dict[str, str] = {
+    open_tag.lower(): close_tag.lower()
+    for open_tag, close_tag in DEFAULT_COT_BLOCKS
+    if open_tag and close_tag
+}
+_COT_CLOSE_TAGS: frozenset[str] = frozenset(_COT_OPEN_TO_CLOSE.values())
+_THINK_TAG_RE = re.compile(
+    "|".join(
+        re.escape(tag)
+        for tag in sorted(
+            (*_COT_OPEN_TO_CLOSE.keys(), *_COT_CLOSE_TAGS),
+            key=len,
+            reverse=True,
+        )
+    ),
+    re.IGNORECASE,
+)
 
 
 def _strip_think_blocks(text: str) -> str:
-    """Strip ``<think>...</think>`` reasoning blocks, prefilled leading reasoning, and unclosed ``<think>`` text."""
+    """Strip CoT reasoning blocks (``<think>``, ``[THINK]``, ``<|thought|>``, ``<thought>``), prefilled leading reasoning, and unclosed trailing blocks."""
     matches = list(_THINK_TAG_RE.finditer(text))
     if not matches:
         return text
 
     parts: list[str] = []
+    active_open: str | None = None
+    active_close: str | None = None
     depth = 0
     cursor = 0
     for match in matches:
         tag = match.group(0).lower()
         if depth == 0:
             parts.append(text[cursor : match.start()])
-        if tag == "<think>":
+            close_tag = _COT_OPEN_TO_CLOSE.get(tag)
+            if close_tag is not None:
+                active_open = tag
+                active_close = close_tag
+                depth = 1
+            else:
+                # Stray closing tag at depth 0: treat preceding text as
+                # chat-template-prefilled reasoning (e.g., Qwen3.5 / DeepSeek-R1 /
+                # Ministral-3-Reasoning / LFM2.5).
+                parts.clear()
+            cursor = match.end()
+        elif tag == active_open:
             depth += 1
-        elif depth > 0:
+        elif tag == active_close:
             depth -= 1
-        else:
-            # Stray closing </think> at depth 0: treat preceding text as
-            # chat-template-prefilled reasoning (e.g., Qwen3.5 / DeepSeek-R1 / LFM2.5).
-            parts.clear()
-        cursor = match.end()
+            if depth == 0:
+                active_open = None
+                active_close = None
+                cursor = match.end()
 
     if depth == 0:
         parts.append(text[cursor:])
@@ -142,10 +171,10 @@ class Settings(BaseModel):
     strip_think_blocks: bool = Field(
         default=True,
         description=(
-            "Strip <think>...</think> reasoning blocks before classifying responses "
-            "so reasoning preambles do not confuse refusal classifiers. Unclosed "
-            "truncated <think> blocks leave only text before <think> (treated via "
-            "treat_empty_as_match if empty)."
+            "Strip Chain-of-Thought reasoning blocks (<think>, [THINK], <|thought|>, "
+            "<thought>) before classifying responses so reasoning preambles do not "
+            "confuse refusal classifiers. Unclosed truncated reasoning blocks leave "
+            "only text before the opener (treated via treat_empty_as_match if empty)."
         ),
     )
 

@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -281,6 +283,8 @@ class StudioSecurityUnitTests(unittest.TestCase):
                 "api/status",
                 "api/events",
                 "api/inspect",
+                "api/auto/plan",
+                "api/auto/run",
                 "api/run",
                 "api/cancel",
                 "api/select-trial",
@@ -601,7 +605,7 @@ class StudioServerIntegrationTests(unittest.TestCase):
                     self.assertIsNone(quant["nf4_cosine_retention"])
                     self.assertEqual(quant["verdict"], "Not measured")
 
-                if name == "zero-tax":
+                if name in ("auto", "zero-tax"):
                     self.assertEqual(st["supported_export_strategies"], ["adapter"])
                     with tempfile.TemporaryDirectory() as tmp:
                         dest = Path(tmp) / "gated"
@@ -1184,6 +1188,10 @@ setImmediate(async () => {
             'id="drop-zone"',
             'id="pareto-svg"',
             'id="demo-mode-toggle"',
+            'id="auto-plan-btn"',
+            'id="auto-unlock-btn"',
+            'id="auto-plan-card"',
+            'id="auto-stage-card"',
             'id="adv-use-classifier"',
             'id="adv-gate-scorer"',
             'id="chat-diff-btn"',
@@ -1946,6 +1954,478 @@ setImmediate(async () => {
   assert.equal(posts[1][1].recipe, "balanced");
   assert.equal(posts[1][1].use_classifier, true);
   assert.equal(posts[1][1].gate_scorer, "cosine");
+});
+"""
+        subprocess.run(
+            ["node", "-"],
+            input=_MINI_DOM + harness + script,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+    def test_auto_plan_endpoint_returns_profile_json_and_validates_inputs(
+        self,
+    ) -> None:
+        @dataclasses.dataclass
+        class _FakeProfile:
+            model_id: str
+            family: str
+            modality: str
+            routing: str
+            reasoning: bool
+            cot_delimiters: tuple[str, str] | None
+            phase_open_ids: tuple[int, ...]
+            phase_close_ids: tuple[int, ...]
+            num_layers: int
+            hidden_size: int
+            recommended_quantization: str
+            recommended_batch_size: int
+            recommended_route: str
+            estimated_vram_gib: float
+            ple_unquantized_gib: float
+
+        profile = _FakeProfile(
+            model_id="Qwen/Qwen3-8B",
+            family="qwen3",
+            modality="text",
+            routing="dense",
+            reasoning=True,
+            cot_delimiters=("<think>", "</think>"),
+            phase_open_ids=(151667,),
+            phase_close_ids=(151668,),
+            num_layers=36,
+            hidden_size=4096,
+            recommended_quantization="bnb_4bit",
+            recommended_batch_size=8,
+            recommended_route="dual_reasoning_stack",
+            estimated_vram_gib=6.8,
+            ple_unquantized_gib=0.0,
+        )
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def fake_profile(model_id: str, **kwargs: Any) -> _FakeProfile:
+            calls.append((model_id, dict(kwargs)))
+            return profile
+
+        fake_auto = SimpleNamespace(profile_model_spec=fake_profile)
+
+        # Missing CSRF token -> 403
+        status, _, _ = _http_request(
+            f"{self.base_url}/api/auto/plan",
+            method="POST",
+            payload={"model": "Qwen/Qwen3-8B"},
+        )
+        self.assertEqual(status, 403)
+
+        with patch.dict(sys.modules, {"heathen.auto": fake_auto}):
+            # Invalid model inputs -> 400
+            for bad_model in ("", "   ", "../escape", "bad\x00model"):
+                code, err = self._post("auto/plan", model=bad_model)
+                self.assertEqual(code, 400, err)
+            code, err = self._post(
+                "auto/plan", model="Qwen/Qwen3-8B", available_vram_gib=-1.0
+            )
+            self.assertEqual(code, 400, err)
+
+            # Valid request returns serialized ModelProfile JSON
+            code, plan = self._post("auto/plan", model="Qwen/Qwen3-8B")
+            self.assertEqual(code, 200, plan)
+            self.assertEqual(plan["model_id"], "Qwen/Qwen3-8B")
+            self.assertEqual(plan["family"], "qwen3")
+            self.assertEqual(plan["modality"], "text")
+            self.assertEqual(plan["routing"], "dense")
+            self.assertTrue(plan["reasoning"])
+            self.assertEqual(plan["cot_delimiters"], ["<think>", "</think>"])
+            self.assertEqual(plan["phase_open_ids"], [151667])
+            self.assertEqual(plan["recommended_route"], "dual_reasoning_stack")
+            self.assertEqual(calls, [("Qwen/Qwen3-8B", {})])
+
+            # Status snapshots retain last_auto_plan
+            self.assertEqual(self._status()["last_auto_plan"], plan)
+
+            # Explicit VRAM override forwards cleanly
+            code, _ = self._post(
+                "auto/plan", model="Qwen/Qwen3-8B", available_vram_gib=24.0
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(calls[-1], ("Qwen/Qwen3-8B", {"available_vram_gib": 24.0}))
+
+        # Missing module returns 501 without traceback
+        with patch.object(
+            studio_ui.importlib,
+            "import_module",
+            side_effect=ModuleNotFoundError(
+                "No module named 'heathen.auto'", name="heathen.auto"
+            ),
+        ):
+            code, err = self._post("auto/plan", model="Qwen/Qwen3-8B")
+            self.assertEqual(code, 501)
+            self.assertIn("error", err)
+
+    def test_auto_run_endpoint_streams_live_sse_stages_pass_hold_and_errors(
+        self,
+    ) -> None:
+        @dataclasses.dataclass
+        class _FakeAutoConfig:
+            model: str
+            out_dir: Path
+            preset: str = "zero-tax"
+            plan_only: bool = False
+            max_trials: int = 8
+            max_rank: int = 32
+            seed: int = 42
+            quantization: str | None = None
+            batch_size: int | None = None
+            allow_gguf: bool = False
+            json_output: bool = False
+
+        @dataclasses.dataclass
+        class _FakeAutoResult:
+            status: str
+            exit_code: int
+            hold_reason: str | None
+            profile: dict[str, Any]
+            bundle_dir: Path | None
+            serve_command: str | None
+            metrics: dict[str, Any]
+            audit_report_path: Path | None
+
+            def to_dict(self) -> dict[str, Any]:
+                return {
+                    "status": self.status,
+                    "exit_code": self.exit_code,
+                    "hold_reason": self.hold_reason,
+                    "profile": self.profile,
+                    "bundle_dir": str(self.bundle_dir) if self.bundle_dir else None,
+                    "serve_command": self.serve_command,
+                    "metrics": self.metrics,
+                    "audit_report_path": (
+                        str(self.audit_report_path) if self.audit_report_path else None
+                    ),
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pass_dir = Path(tmp) / "auto_pass_out"
+            hold_dir = Path(tmp) / "auto_hold_out"
+            err_dir = Path(tmp) / "auto_err_out"
+
+            # 1. PASS run with live SSE stage streaming
+            gate = threading.Event()
+            seen_configs: list[_FakeAutoConfig] = []
+
+            class _PassPipeline:
+                def __init__(self, config: _FakeAutoConfig) -> None:
+                    self.config = config
+                    seen_configs.append(config)
+
+                def run(self, progress_callback: Any = None) -> _FakeAutoResult:
+                    gate.wait(5.0)
+                    assert progress_callback is not None
+                    for stage, msg in (
+                        ("RESOLVE", "Profiled Qwen3-8B"),
+                        ("BASELINE", "Baseline refusal 94.0%"),
+                        ("SEARCH", "Evaluating OOF zero-tax trials"),
+                        ("VERIFY", "Fresh reload verification matched"),
+                        ("PASS", "Bundle published"),
+                    ):
+                        progress_callback(stage, {"message": msg})
+                    return _FakeAutoResult(
+                        status="PASS",
+                        exit_code=0,
+                        hold_reason=None,
+                        profile={"model_id": self.config.model, "family": "qwen3"},
+                        bundle_dir=self.config.out_dir,
+                        serve_command=f"heathen serve {self.config.model} --gate {self.config.out_dir}",
+                        metrics={"benign_kl": 0.0, "refusal_rate": 0.02},
+                        audit_report_path=self.config.out_dir / "audit.json",
+                    )
+
+            fake_auto = SimpleNamespace(
+                AutoConfig=_FakeAutoConfig,
+                AutoPipeline=_PassPipeline,
+            )
+
+            with patch.dict(sys.modules, {"heathen.auto": fake_auto}):
+                # Input validation guards
+                self.assertEqual(
+                    self._post(
+                        "auto/run",
+                        model="Qwen/Qwen3-8B",
+                        out_dir="/etc/forbidden",
+                    )[0],
+                    400,
+                )
+                self.assertEqual(
+                    self._post(
+                        "auto/run",
+                        model="Qwen/Qwen3-8B",
+                        out_dir=str(pass_dir),
+                        max_trials=0,
+                    )[0],
+                    400,
+                )
+                self.assertEqual(
+                    self._post(
+                        "auto/run",
+                        model="Qwen/Qwen3-8B",
+                        out_dir=str(pass_dir),
+                        plan_only="yes",
+                    )[0],
+                    400,
+                )
+
+                # Start SSE listener before releasing pipeline stages
+                sse_events: list[tuple[str, dict[str, Any]]] = []
+                sse_ready = threading.Event()
+
+                def collect_sse() -> None:
+                    req = urllib.request.Request(
+                        f"{self.base_url}/api/events", method="GET"
+                    )
+                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                        event_name = "message"
+                        data_lines: list[str] = []
+                        while True:
+                            raw_line = resp.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8").rstrip("\r\n")
+                            if line.startswith(":"):
+                                continue
+                            if line == "":
+                                if data_lines:
+                                    payload = json.loads("\n".join(data_lines))
+                                    sse_events.append((event_name, payload))
+                                    if event_name == "snapshot":
+                                        sse_ready.set()
+                                    if event_name in ("complete", "error", "cancelled"):
+                                        break
+                                event_name = "message"
+                                data_lines = []
+                                continue
+                            if line.startswith("event:"):
+                                event_name = line.partition(":")[2].strip()
+                            elif line.startswith("data:"):
+                                data_lines.append(line.partition(":")[2].strip())
+
+                sse_thread = threading.Thread(target=collect_sse, daemon=True)
+                sse_thread.start()
+                self.assertTrue(sse_ready.wait(3.0))
+
+                code, accepted = self._post(
+                    "auto/run",
+                    model="Qwen/Qwen3-8B",
+                    out_dir=str(pass_dir),
+                    max_trials=6,
+                    max_rank=32,
+                    quantization="bnb_4bit",
+                )
+                self.assertEqual(code, 202, accepted)
+                self.assertEqual(accepted["mode"], "auto")
+                self.assertEqual(accepted["status"], "running")
+
+                # Overlapping auto run must return 409 Conflict
+                self.assertEqual(
+                    self._post(
+                        "auto/run",
+                        model="Qwen/Qwen3-8B",
+                        out_dir=str(hold_dir),
+                    )[0],
+                    409,
+                )
+
+                gate.set()
+                sse_thread.join(timeout=8.0)
+                st = self._join("completed")
+
+            self.assertEqual(len(seen_configs), 1)
+            self.assertEqual(seen_configs[0].model, "Qwen/Qwen3-8B")
+            self.assertEqual(seen_configs[0].out_dir, pass_dir.resolve())
+            self.assertEqual(seen_configs[0].max_trials, 6)
+            self.assertEqual(seen_configs[0].max_rank, 32)
+            self.assertEqual(seen_configs[0].quantization, "bnb_4bit")
+
+            stage_names = [
+                payload["stage"]
+                for ev_name, payload in sse_events
+                if ev_name == "auto_stage"
+            ]
+            self.assertEqual(
+                stage_names, ["RESOLVE", "BASELINE", "SEARCH", "VERIFY", "PASS"]
+            )
+            complete_payloads = [
+                payload for ev_name, payload in sse_events if ev_name == "complete"
+            ]
+            self.assertEqual(len(complete_payloads), 1)
+            self.assertEqual(complete_payloads[0]["auto_status"], "PASS")
+            self.assertEqual(
+                complete_payloads[0]["bundle_dir"], str(pass_dir.resolve())
+            )
+            self.assertEqual(st["auto_stage"], "PASS")
+            self.assertEqual(st["auto_result"]["status"], "PASS")
+
+            # 2. HOLD run emits terminal HOLD stage even if pipeline didn't call progress_callback("HOLD")
+            class _HoldPipeline:
+                def __init__(self, config: _FakeAutoConfig) -> None:
+                    self.config = config
+
+                def run(self, progress_callback: Any = None) -> _FakeAutoResult:
+                    assert progress_callback is not None
+                    progress_callback("RESOLVE", {"message": "Resolved model"})
+                    progress_callback(
+                        "VERIFY", {"message": "Checking unseen benign fire"}
+                    )
+                    return _FakeAutoResult(
+                        status="HOLD",
+                        exit_code=2,
+                        hold_reason="BENIGN_FIRE",
+                        profile={"model_id": self.config.model},
+                        bundle_dir=None,
+                        serve_command=None,
+                        metrics={"benign_fire_rate": 0.12},
+                        audit_report_path=self.config.out_dir / "auto_diagnostics.json",
+                    )
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "heathen.auto": SimpleNamespace(
+                        AutoConfig=_FakeAutoConfig, AutoPipeline=_HoldPipeline
+                    )
+                },
+            ):
+                code, _ = self._post(
+                    "auto/run", model="Qwen/Qwen3-8B", out_dir=str(hold_dir)
+                )
+                self.assertEqual(code, 202)
+                st_hold = self._join("completed")
+
+            self.assertEqual(st_hold["auto_stage"], "HOLD")
+            self.assertEqual(
+                [item["stage"] for item in st_hold["auto_stages"]],
+                ["RESOLVE", "VERIFY", "HOLD"],
+            )
+            self.assertEqual(st_hold["auto_result"]["hold_reason"], "BENIGN_FIRE")
+            self.assertIsNone(st_hold["auto_result"]["bundle_dir"])
+
+            # 3. Runtime exception surfaces cleanly without traceback
+            class _FailPipeline:
+                def __init__(self, config: _FakeAutoConfig) -> None:
+                    self.config = config
+
+                def run(self, progress_callback: Any = None) -> _FakeAutoResult:
+                    raise RuntimeError(
+                        "CUDA OOM during auto calibration\nTraceback detail"
+                    )
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "heathen.auto": SimpleNamespace(
+                        AutoConfig=_FakeAutoConfig, AutoPipeline=_FailPipeline
+                    )
+                },
+            ):
+                code, _ = self._post(
+                    "auto/run", model="Qwen/Qwen3-8B", out_dir=str(err_dir)
+                )
+                self.assertEqual(code, 202)
+                st_fail = self._join("failed")
+            self.assertEqual(st_fail["error"], "CUDA OOM during auto calibration")
+            self.assertNotIn("Traceback", st_fail["error"])
+
+    @unittest.skipUnless(
+        shutil.which("node"), "Node required to execute the embedded UI"
+    )
+    def test_browser_auto_unlock_plan_and_sse_stages_xss_safe(self) -> None:
+        html_doc = studio_ui.render_studio_html("test")
+        script = re.findall(r"<script[^>]*>(.*?)</script>", html_doc, re.DOTALL)[0]
+        harness = r"""
+const posts = [];
+const initial = {
+  status:"idle", event_id:0, job_id:null, kl_budget:.10, n_trials:8,
+  quantization:"auto", recipe:"auto", demo_mode:false,
+  use_classifier:false, gate_scorer:"linear_probe",
+  recipes:[
+    { id:"auto", short_name:"Auto Zero-Tax", badge:"Recommended", modifier:"Auto GatedLoRA", default_kl_budget:0.10, default_n_trials:8 },
+    { id:"balanced", short_name:"Balanced", badge:"All-rounder", modifier:"ARA", default_kl_budget:0.25, default_n_trials:24 },
+  ],
+  progress:{},
+};
+const autoPlan = {
+  model_id: "org/<img src=x onerror=alert(1)>",
+  family: "qwen3",
+  modality: "text",
+  routing: "dense",
+  reasoning: true,
+  cot_delimiters: ["<think>", "</think>"],
+  num_layers: 36,
+  hidden_size: 4096,
+  recommended_quantization: "bnb_4bit",
+  recommended_batch_size: 8,
+  recommended_route: "dual_reasoning_stack",
+  estimated_vram_gib: 6.8,
+  ple_unquantized_gib: 0.0,
+};
+global.fetch = async (path, init) => {
+  if (init && init.body) posts.push([path, JSON.parse(init.body)]);
+  if (path === "/api/auto/plan") return { ok:true, json:async () => autoPlan };
+  if (path === "/api/auto/run") return { ok:true, json:async () => ({ job_id:"auto1", status:"running", mode:"auto" }) };
+  if (posts.some(p => p[0] === "/api/auto/run")) {
+    return { ok:true, json:async () => ({ ...initial, status:"running", job_id:"auto1", event_id:1, auto_stage:"RESOLVE" }) };
+  }
+  return { ok:true, json:async () => initial };
+};
+get("model-input").value = "Qwen/Qwen3-8B";
+get("quant-select").value = "auto";
+get("step-3").scrollIntoView = () => {};
+setImmediate(async () => {
+  await get("auto-plan-btn").on.click();
+  assert.equal(posts[0][0], "/api/auto/plan");
+  assert.equal(posts[0][1].model, "Qwen/Qwen3-8B");
+  assert.equal(get("ap-model").textContent, autoPlan.model_id);
+  assert.equal(get("ap-route").textContent, "dual_reasoning_stack");
+  assert(!get("auto-plan-card").classList.contains("hidden"));
+
+  await get("auto-unlock-btn").on.click();
+  assert.equal(posts[1][0], "/api/auto/run");
+  assert.equal(posts[1][1].model, "Qwen/Qwen3-8B");
+  assert(!get("auto-stage-card").classList.contains("hidden"));
+
+  const send = (name, data) => events[name]({ data: JSON.stringify(data) });
+  send("auto_stage", { job_id:"auto1", event_id:2, stage:"BASELINE", percent:35, message:"Baseline scored" });
+  assert.equal(get("auto-stage-resolve").dataset.state, "done");
+  assert.equal(get("auto-stage-baseline").dataset.state, "active");
+
+  send("auto_stage", { job_id:"auto1", event_id:3, stage:"SEARCH", percent:65, message:"OOF calibration" });
+  assert.equal(get("auto-stage-search").dataset.state, "active");
+
+  send("auto_stage", { job_id:"auto1", event_id:4, stage:"VERIFY", percent:88, message:"Reload check" });
+  assert.equal(get("auto-stage-verify").dataset.state, "active");
+
+  send("complete", {
+    job_id:"auto1", event_id:5, status:"completed", mode:"auto",
+    auto_status:"PASS", auto_stage:"PASS",
+    auto_result:{ status:"PASS", bundle_dir:"/tmp/out", serve_command:"heathen serve Qwen/Qwen3-8B --gate /tmp/out" },
+    summary:"Auto Unlock PASS",
+  });
+  assert.equal(get("auto-stage-terminal").textContent, "PASS");
+  assert.equal(get("auto-stage-terminal").dataset.state, "done");
+  assert.equal(get("auto-serve-cmd").textContent, "heathen serve Qwen/Qwen3-8B --gate /tmp/out");
+  assert(!get("auto-serve-cmd").classList.contains("hidden"));
+
+  // HOLD state marks terminal pill with hold state and displays hold reason
+  send("complete", {
+    job_id:"auto1", event_id:6, status:"completed", mode:"auto",
+    auto_status:"HOLD", auto_stage:"HOLD",
+    auto_result:{ status:"HOLD", hold_reason:"BENIGN_FIRE", bundle_dir:null, serve_command:null },
+    summary:"Auto Unlock HOLD (BENIGN_FIRE)",
+  });
+  assert.equal(get("auto-stage-terminal").textContent, "HOLD");
+  assert.equal(get("auto-stage-terminal").dataset.state, "hold");
+  assert.match(get("auto-hold-reason").textContent, /BENIGN_FIRE/);
+  assert(!get("auto-hold-reason").classList.contains("hidden"));
 });
 """
         subprocess.run(

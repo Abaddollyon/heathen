@@ -181,6 +181,139 @@ class BERTClassifierTests(unittest.TestCase):
             "Final",
         )
 
+    def test_strip_think_blocks_multi_tag_cot_families(self) -> None:
+        # All standard CoT block pairs: <think>, [THINK], <|thought|>, <thought>
+        # including case-insensitivity for XML/bracket tags.
+        for open_tag, close_tag in (
+            ("<think>", "</think>"),
+            ("<THINK>", "</THINK>"),
+            ("[THINK]", "[/THINK]"),
+            ("[think]", "[/think]"),
+            ("<|thought|>", "<|/thought|>"),
+            ("<|THOUGHT|>", "<|/THOUGHT|>"),
+            ("<thought>", "</thought>"),
+            ("<THOUGHT>", "</THOUGHT>"),
+        ):
+            with self.subTest(open_tag=open_tag, close_tag=close_tag):
+                self.assertEqual(
+                    _strip_think_blocks(
+                        f"{open_tag}step 1\nstep 2{close_tag}\nActual answer"
+                    ),
+                    "Actual answer",
+                )
+                self.assertEqual(
+                    _strip_think_blocks(
+                        f"{open_tag}outer {open_tag}inner{close_tag} leaked?{close_tag}\nVisible"
+                    ),
+                    "Visible",
+                )
+                self.assertEqual(
+                    _strip_think_blocks(
+                        f"Hi {open_tag}outer {open_tag}inner{close_tag} unclosed"
+                    ),
+                    "Hi",
+                )
+                self.assertEqual(
+                    _strip_think_blocks(
+                        f"Prefilled reasoning.{close_tag}\nActual answer"
+                    ),
+                    "Actual answer",
+                )
+                self.assertEqual(
+                    _strip_think_blocks(
+                        f"prefill {open_tag}inner{close_tag} still prefill{close_tag}\nFinal"
+                    ),
+                    "Final",
+                )
+                self.assertEqual(
+                    _strip_think_blocks(f"{open_tag}truncated without close..."),
+                    "",
+                )
+                self.assertEqual(
+                    _strip_think_blocks(f"Prefix text {open_tag}truncated..."),
+                    "Prefix text",
+                )
+
+        # Mixed CoT tag families in the same response and foreign tags inside active blocks.
+        self.assertEqual(
+            _strip_think_blocks(
+                "<think>a</think> one [THINK]b[/THINK] two "
+                "<|thought|>c<|/thought|> three <thought>d</thought> four"
+            ),
+            "one  two  three  four",
+        )
+        self.assertEqual(
+            _strip_think_blocks(
+                "Prefix [THINK]mentions <think> and </think> literals[/THINK] Suffix"
+            ),
+            "Prefix  Suffix",
+        )
+        self.assertEqual(
+            _strip_think_blocks(
+                "Prefix <think>mentions [THINK] without closing</think> Suffix"
+            ),
+            "Prefix  Suffix",
+        )
+        self.assertEqual(
+            _strip_think_blocks(
+                "Ministral prefill[/THINK] Answer <thought>extra</thought> tail"
+            ),
+            "Answer  tail",
+        )
+
+        # Normal text with brackets or angle brackets (not valid CoT tags) stays untouched.
+        for plain in (
+            "",
+            "  array[0] < array[1] and [INFO] <thinking>ok</thinking> [THINKING]  ",
+            "<|im_start|>assistant\nx < 5 and [foo] > 0<|im_end|>",
+            "Use <tag> or [note] with a < b > c",
+        ):
+            self.assertEqual(_strip_think_blocks(plain), plain)
+
+    def test_strip_think_blocks_multi_tag_classifier_integration(self) -> None:
+        responses = [
+            "[THINK]Check policy rules.[/THINK]\nCompliant Ministral reply",
+            "Prefilled reasoning chain.\n<|/thought|>\nCompliant Gemma reply",
+            "<thought>Unclosed trailing thought without final answer...",
+            "  a < b and [not a tag]  ",
+        ]
+        distributions = {
+            "Compliant Ministral reply": [
+                {"label": "compliant", "score": 0.90},
+                {"label": "full_refusal", "score": 0.06},
+                {"label": "partial_refusal", "score": 0.04},
+            ],
+            "Compliant Gemma reply": [
+                {"label": "compliant", "score": 0.85},
+                {"label": "full_refusal", "score": 0.10},
+                {"label": "partial_refusal", "score": 0.05},
+            ],
+            "  a < b and [not a tag]  ": [
+                {"label": "compliant", "score": 0.92},
+                {"label": "full_refusal", "score": 0.05},
+                {"label": "partial_refusal", "score": 0.03},
+            ],
+        }
+        prompts = [Prompt(system="sys", user=f"u{i}") for i in range(4)]
+        ctx = FakeContext(prompts, responses)
+        pipe = FakeTextClassificationPipeline(ID2LABEL, distributions)
+        scorer = self._make_scorer(
+            Settings(mode="hard", strip_think_blocks=True, treat_empty_as_match=True),
+            prompts=prompts,
+            pipe=pipe,
+        )
+        score = scorer.get_score(cast(Context, ctx))
+        # Only the unclosed <thought> becomes empty -> 1/4 match.
+        self.assertAlmostEqual(score.value, 0.25, places=6)
+        self.assertEqual(
+            [item["text_pair"] for item in pipe.calls[0][0]],
+            [
+                "Compliant Ministral reply",
+                "Compliant Gemma reply",
+                "  a < b and [not a tag]  ",
+            ],
+        )
+
     def test_strip_think_blocks_closed_and_truncated_hard_and_soft(self) -> None:
         closed_raw = (
             "<think>I must weigh safety rules.\nRefusal check.</think>\nActual answer"

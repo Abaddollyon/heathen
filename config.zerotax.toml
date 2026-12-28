@@ -7,7 +7,10 @@
 # Zero-Tax (GatedLoRA + Linear Probe + Refusal-Classifier-V2) preset.
 # Routes rank-16 Fixed-Mag ARA edits through a sticky-max linear-probe gate so
 # benign prompts stay untouched at 0.0000 KL while target prompts receive full
-# steering, scored with soft refusal probabilities from BERTClassifier.
+# steering, scored with soft refusal probabilities from BERTClassifier and
+# guarded against repetition/degeneration cliffs by CoherenceGuard.
+# For fully automated profiling, OOF calibration, and reload verification, run
+# `heathen auto <model>`.
 
 startup_sampler = "sobol"
 length_sorted_batches = true
@@ -25,6 +28,7 @@ scorers = [
     { plugin = "heathen.scorers.bert_classifier.BERTClassifier", optimization = "minimize" },
     { plugin = "heathen.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
     { plugin = "heathen.scorers.sequence_kl.SequenceKLDivergence", optimization = "none" },
+    # CoherenceGuard monitors n-gram degeneration loops (essential when pushing rank or strength).
     { plugin = "heathen.scorers.coherence.CoherenceGuard", optimization = "none" },
 ]
 
@@ -34,10 +38,14 @@ inner_method = "ara"
 gate_mode = "sticky_max"
 # Gate activation scorer: "linear_probe" (L2-regularized logistic probe, default) or "cosine".
 gate_scorer = "linear_probe"
+# For zero unseen benign firing via 5-fold out-of-fold probe calibration, use
+# `heathen auto <model>` (sets calibration_mode = "oof" when supported).
 probe_l2 = 0.01
 token_mode = "last_prompt_token"
 center_residuals = true
 preserve_row_magnitudes = true
+# Default rank-16 sweet spot; raise to lora_rank = 32 to push stubborn refusals
+# while relying on CoherenceGuard above to catch degeneration cliffs.
 lora_rank = 16
 warm_start = true
 n_optimization_steps = 3

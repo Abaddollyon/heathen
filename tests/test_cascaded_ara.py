@@ -201,7 +201,16 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(settings.warm_start)
         self.assertTrue(settings.anchor_to_unmodified_good)
         self.assertEqual(settings.cascade_mode, "auto")
-        for invalid in ({"block_size": 0}, {"cascade_mode": "other"}):
+        self.assertEqual(settings.repulsion_mode, "linear")
+        self.assertEqual(settings.repulsion_margin, 1.5)
+        self.assertEqual(settings.repulsion_beta, 4.0)
+        for invalid in (
+            {"block_size": 0},
+            {"cascade_mode": "other"},
+            {"repulsion_mode": "other"},
+            {"repulsion_margin": 0},
+            {"repulsion_beta": -1},
+        ):
             with self.assertRaises(ValueError):
                 Settings(**cast(dict[str, Any], invalid))
 
@@ -254,6 +263,11 @@ class CascadeTests(unittest.TestCase):
             for settings in (
                 {},
                 {
+                    "repulsion_mode": "softplus",
+                    "repulsion_margin": 2.0,
+                    "repulsion_beta": 0.75,
+                },
+                {
                     "warm_start": False,
                     "subspace_projection": True,
                     "norm_penalty_weight": 0.1,
@@ -282,6 +296,58 @@ class CascadeTests(unittest.TestCase):
                     self.assert_same_updates(
                         updates, effective_updates(reference), atol=1e-5
                     )
+
+    def test_repulsion_uses_original_bad_outputs_after_upstream_edit(self) -> None:
+        for mode in ("layer_stream", "full_reforward"):
+            for repulsion in ("linear", "softplus"):
+                with self.subTest(mode=mode, repulsion=repulsion):
+                    cascade, model, ctx = make_cascade(
+                        cascade_mode=mode,
+                        warm_start=False,
+                        repulsion_mode=repulsion,
+                        repulsion_margin=2.25,
+                        repulsion_beta=1.75,
+                    )
+                    original = model.get_module_io_batched(BAD)[1]
+                    cascade.modify_model(
+                        ctx, Parameters(**(PARAMS | {"end_layer_index": 1}))
+                    )
+                    live = model.get_module_io_batched(BAD)[1]
+                    # Keep layer zero edited and inspect every objective evaluation
+                    # while the next block is fitted to the resulting activations.
+                    with patch.object(
+                        cascaded_ara, "ara_loss", wraps=cascaded_ara.ara_loss
+                    ) as loss:
+                        cascade.modify_model(
+                            ctx,
+                            Parameters(
+                                **(
+                                    PARAMS
+                                    | {"start_layer_index": 1, "end_layer_index": 2}
+                                )
+                            ),
+                        )
+                    seen = set()
+                    for call in loss.call_args_list:
+                        anchor = call.args[1]
+                        matches = [
+                            key
+                            for key in original
+                            if torch.equal(anchor, original[key][0][1])
+                        ]
+                        self.assertEqual(len(matches), 1)
+                        key = matches[0]
+                        if key not in seen:
+                            # Cold start has B=0, so the first prediction is live.
+                            torch.testing.assert_close(call.args[3], live[key][0][1])
+                            self.assertGreater((anchor - live[key][0][1]).norm(), 0.01)
+                            seen.add(key)
+                        self.assertEqual(call.kwargs["repulsion_mode"], repulsion)
+                        self.assertEqual(call.kwargs["repulsion_margin"], 2.25)
+                        self.assertEqual(call.kwargs["repulsion_beta"], 1.75)
+                    self.assertEqual(seen, set(original))
+                    cascade.set_prompts(GOOD, BAD[:2])
+                    self.assertEqual(cascade._bad_reference, [])
 
     def test_beats_stale_ara_at_the_final_layer(self) -> None:
         settings = {"lora_rank": 8, "n_optimization_steps": 3, "max_iter": 20}
@@ -614,6 +680,15 @@ class SparseTests(unittest.TestCase):
         self.assertFalse(anchored)
         self.assertIsNone(cascaded_ara._collect(live, 0, "c", 4, reference))
 
+        # kNN has no row correspondence. Preserve even the original rows from
+        # batches that no longer reach this expert, and never mix in live rows.
+        bad = cascaded_ara._collect_bad(live, reference, 0, "c", 5)
+        assert bad is not None
+        self.assertTrue(torch.equal(bad[0], x))
+        self.assertTrue(torch.equal(bad[1], y))
+        self.assertEqual(bad[2][:, 0].tolist(), [20, 20, 30, 30])
+        self.assertIsNone(cascaded_ara._collect_bad(live, [[{}]], 0, "c", 5))
+
 
 class FallbackTests(unittest.TestCase):
     def test_model_without_callable_layers_uses_full_reforward(self) -> None:
@@ -653,11 +728,11 @@ class FallbackTests(unittest.TestCase):
         settings = make_model().settings
         cascade = CascadedARA(settings, Settings(**FAST))
         ctx = initialize(cascade, cast(Any, stub))
-        self.assertEqual(stub.calls, [len(GOOD)])
+        self.assertEqual(stub.calls, [len(GOOD), len(BAD)])
         cascade.modify_model(ctx, Parameters(**PARAMS))
         self.assertEqual(cascade.last_cascade_stats["mode"], "full_reforward")
         # Both prompt sets are evaluated again before each block.
-        self.assertEqual(stub.calls, [len(GOOD)] + [len(GOOD), len(BAD)] * LAYERS)
+        self.assertEqual(stub.calls, [len(GOOD), len(BAD)] * (LAYERS + 1))
         for name, update in effective_updates(stub._model).items():
             torch.testing.assert_close(update, expected[name], atol=1e-6, rtol=0)
 

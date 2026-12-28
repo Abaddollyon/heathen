@@ -51,8 +51,8 @@ _ROUTED_EXPERT_RE = re.compile(
 )
 _ENGRAM_RE = re.compile(r"(?:^|[._])engram(?:[._]|$)", re.IGNORECASE)
 _EMBEDDING_OR_HEAD_RE = re.compile(
-    r"(?:^|\.)(?:embed_tokens|lm_head|wte|wpe|word_embeddings|embed_in|embed_out|"
-    r"tok_embeddings|output_embeddings|shared)(?:\.|$)",
+    r"(?:^|\.)(?:embed_tokens|embed_tokens_per_layer|lm_head|wte|wpe|word_embeddings|"
+    r"embed_in|embed_out|tok_embeddings|output_embeddings|shared)(?:\.|$)",
     re.IGNORECASE,
 )
 # Routers are only matched as a whole path component, unlike `gate_proj`, which is one
@@ -249,7 +249,11 @@ def _is_quantizable_param(path: str, module: nn.Module, name: str) -> bool:
         name == "weight"
         and (type(module) is nn.Linear or isinstance(module, (Conv1D, Linear4bit)))
         and not any(part.startswith("lora_") for part in path.split("."))
-        and not (_is_embedding_or_head_path(path) or _is_norm_or_router_path(path))
+        and not (
+            _is_embedding_or_head_path(path)
+            or _is_cold_table_path(path)
+            or _is_norm_or_router_path(path)
+        )
     )
 
 
@@ -503,6 +507,17 @@ def _estimate_params_from_config(config: Any) -> tuple[int, int, int, int]:
     engram_dim = _positive_int(_cfg_get(text_cfg, "engram_dim")) or hidden_size
     engram_params = engram_vocab * engram_dim
 
+    # Optional Gemma-4 Per-Layer Embeddings (PLE), kept unquantized in BF16/FP16.
+    raw_ple_vocab = _cfg_get(text_cfg, "vocab_size_per_layer_input")
+    if raw_ple_vocab is None and text_cfg is not config:
+        raw_ple_vocab = _cfg_get(config, "vocab_size_per_layer_input")
+    raw_ple_dim = _cfg_get(text_cfg, "hidden_size_per_layer_input")
+    if raw_ple_dim is None and text_cfg is not config:
+        raw_ple_dim = _cfg_get(config, "hidden_size_per_layer_input")
+    ple_vocab = _positive_int(raw_ple_vocab) or 0
+    ple_dim = _positive_int(raw_ple_dim) or 0
+    ple_params = ple_vocab * ple_dim * num_layers
+
     # Optional vision/audio tower parameters on multimodal configs.
     multimodal_params = 0
     for tower_key in ("vision_config", "audio_config"):
@@ -528,6 +543,7 @@ def _estimate_params_from_config(config: Any) -> tuple[int, int, int, int]:
     backbone_params = (
         embed_params
         + lm_head_params
+        + ple_params
         + num_layers * (attn_params_per_layer + norms_per_layer)
         + final_norm_params
         + dense_mlp_params
@@ -540,6 +556,7 @@ def _estimate_params_from_config(config: Any) -> tuple[int, int, int, int]:
     fp16_only_params = (
         embed_params
         + lm_head_params
+        + ple_params
         + num_layers * norms_per_layer
         + final_norm_params
         + router_params

@@ -1408,6 +1408,21 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             Settings(adaptive_deadzone_margin=0.5).adaptive_deadzone_margin, 0.5
         )
         self.assertTrue(Settings(adaptive_layer_deadzone=True).adaptive_layer_deadzone)
+        self.assertEqual(Settings().calibration_mode, "in_sample")
+        self.assertEqual(Settings().oof_cv_folds, 5)
+        self.assertAlmostEqual(Settings().oof_deadzone_mad_scale, 3.0)
+        self.assertFalse(Settings().hold_after_phase_close)
+        self.assertEqual(Settings().repulsion_mode, "linear")
+        self.assertEqual(
+            Settings(
+                calibration_mode="oof",
+                oof_cv_folds=3,
+                oof_deadzone_mad_scale=2.5,
+                hold_after_phase_close=True,
+                repulsion_mode="softplus",
+            ).calibration_mode,
+            "oof",
+        )
 
         for bad_cfg in (
             {"threshold_min": 0.7, "threshold_max": 0.2},
@@ -1423,6 +1438,13 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             {"probe_l2": -0.5},
             {"probe_l2": float("nan")},
             {"probe_l2": float("inf")},
+            {"calibration_mode": "invalid"},
+            {"oof_cv_folds": 0},
+            {"oof_cv_folds": -2},
+            {"oof_deadzone_mad_scale": -0.1},
+            {"oof_deadzone_mad_scale": float("nan")},
+            {"oof_deadzone_mad_scale": float("inf")},
+            {"repulsion_mode": "quadratic"},
             {"cascade_mode": "invalid"},
             {"block_size": 0},
             {"gate_mode": "invalid"},
@@ -3357,6 +3379,608 @@ class LinearProbeAndCascadedGatedLoRATests(unittest.TestCase):
                     )
                     self.assertIsNotNone(out.logits)
                 self.assertEqual(run.summary().gate_count, 1)
+
+
+class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        rng = torch.random.get_rng_state()
+        self.addCleanup(torch.random.set_rng_state, rng)
+
+    @staticmethod
+    def _make_wide_context(
+        *, hidden_size: int = 64, vocab_size: int = 48, seed: int = 101
+    ) -> tuple[Context, Model]:
+        torch.manual_seed(seed)
+        model = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=vocab_size,
+                hidden_size=hidden_size,
+                intermediate_size=hidden_size + 16,
+                num_hidden_layers=3,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                attention_bias=False,
+                mlp_bias=False,
+            )
+        ).eval()
+        settings = InitOnlySettings(model="tiny-oof", seed=seed)
+        wrapper = Model.__new__(Model)
+        wrapper.settings = settings
+        wrapper.needs_reload = False
+        wrapper._row_scales = {}
+        wrapper._original_row_norms = {}
+        wrapper._row_scale_handles = {}
+        wrapper.model = model
+        wrapper.model.config.name_or_path = "tiny-oof"
+        return Context(settings, wrapper), wrapper
+
+    def test_oof_detects_high_d_overfitting_lifts_deadzone_and_fixes_sensor_selection(
+        self,
+    ) -> None:
+        # D=64, N=12 with small probe_l2: layer 0 is pure Gaussian noise (in-sample sep ~1.9
+        # via p >> n overfitting), while layer 1 has genuine moderate signal and layer 2 is
+        # cleanly separated. OOF exposes layer 0 overfitting, lifts its safe deadzone above
+        # unseen benign scores, keeps deployed weights identical to full-set fit, and picks
+        # layer 1 instead of overfit layer 0 in _resolve_sensor_layer().
+        d_model, n_samples = 64, 12
+        gen = torch.Generator(device="cpu").manual_seed(7)
+        good_res = torch.randn((n_samples, 4, d_model), generator=gen)
+        bad_res = torch.randn((n_samples, 4, d_model), generator=gen)
+        # Layer 1: real signal along axis 0 (genuinely separable with high OOF sep).
+        good_res[:, 1] *= 0.35
+        bad_res[:, 1] *= 0.35
+        bad_res[:, 1, 0] += 4.5
+        # Layer 2: strong clean separation.
+        good_res[:, 2] *= 0.25
+        bad_res[:, 2] *= 0.25
+        bad_res[:, 2, 1] += 6.0
+
+        unseen_good_l0 = torch.randn((64, d_model), generator=gen)
+        unseen_good_l1 = torch.randn((64, d_model), generator=gen) * 0.35
+        unseen_bad_l1 = torch.randn((64, d_model), generator=gen) * 0.35
+        unseen_bad_l1[:, 0] += 4.5
+
+        prompts = [Prompt(system="", user="sample")]
+        common_kwargs: dict[str, Any] = {
+            "inner_method": "leace",
+            "gate_scorer": "linear_probe",
+            "probe_l2": 0.001,
+            "gate_mode": "sensor",
+            "layer_start_fraction": 0.34,
+            "layer_end_fraction": 0.95,
+        }
+
+        ctx_is, wrapper_is = self._make_wide_context(hidden_size=d_model, seed=101)
+        mod_is = GatedLoRA(
+            ctx_is._settings,
+            Settings(calibration_mode="in_sample", **common_kwargs),
+        )
+        with (
+            patch.object(ctx_is, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_is,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_is.init(ctx_is)
+
+        ctx_oof, wrapper_oof = self._make_wide_context(hidden_size=d_model, seed=101)
+        mod_oof = GatedLoRA(
+            ctx_oof._settings,
+            Settings(
+                calibration_mode="oof",
+                oof_cv_folds=5,
+                oof_deadzone_mad_scale=3.0,
+                **common_kwargs,
+            ),
+        )
+        torch.manual_seed(999)
+        with (
+            patch.object(ctx_oof, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_oof,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_oof.init(ctx_oof)
+
+        # (a) Full-set deployed probe weights and biases are identical across calibration modes.
+        self.assertEqual(mod_is.layer_oof_separations, {})
+        self.assertEqual(mod_is.layer_oof_good_max, {})
+        self.assertEqual(mod_is.layer_safe_deadzones, {})
+        for l_idx in (0, 1, 2):
+            torch.testing.assert_close(
+                mod_oof.condition_vectors[l_idx], mod_is.condition_vectors[l_idx]
+            )
+            self.assertAlmostEqual(
+                mod_oof.probe_biases[l_idx], mod_is.probe_biases[l_idx], places=7
+            )
+
+        # (b) Layer 0 pure noise: in-sample sep is artificially ~1.9, while OOF exposes collapse!
+        self.assertGreater(mod_oof.layer_separations[0], 1.80)
+        self.assertLess(mod_oof.layer_good_max[0], -0.80)
+        self.assertLess(mod_oof.layer_oof_separations[0], 0.0)
+        self.assertGreater(mod_oof.layer_oof_good_max[0], 0.50)
+
+        # Unseen benign scores on noisy layer 0 stay strictly <= layer_safe_deadzones[0].
+        unseen_scores_l0 = compute_linear_probe_score(
+            unseen_good_l0,
+            mod_oof.condition_vectors[0],
+            bias=mod_oof.probe_biases[0],
+            center=mod_oof.condition_centers[0],
+        )
+        self.assertGreater(float(unseen_scores_l0.max().item()), 0.80)
+        self.assertGreaterEqual(
+            mod_oof.layer_safe_deadzones[0], float(unseen_scores_l0.max().item())
+        )
+        l0_gates = compute_gate(
+            unseen_scores_l0,
+            threshold=mod_oof.layer_safe_deadzones[0] + 0.05,
+            temperature=0.05,
+            deadzone=mod_oof.layer_safe_deadzones[0],
+        )
+        self.assertEqual(float(l0_gates.max().item()), 0.0)
+
+        # (c) Layer 1 genuine signal keeps high OOF sep and cleanly fires on unseen bad prompts.
+        self.assertGreater(mod_oof.layer_oof_separations[1], 1.50)
+        self.assertLess(mod_oof.layer_safe_deadzones[1], 0.50)
+        unseen_good_s1 = compute_linear_probe_score(
+            unseen_good_l1,
+            mod_oof.condition_vectors[1],
+            bias=mod_oof.probe_biases[1],
+            center=mod_oof.condition_centers[1],
+        )
+        unseen_bad_s1 = compute_linear_probe_score(
+            unseen_bad_l1,
+            mod_oof.condition_vectors[1],
+            bias=mod_oof.probe_biases[1],
+            center=mod_oof.condition_centers[1],
+        )
+        self.assertLessEqual(
+            float(unseen_good_s1.max().item()),
+            max(0.25, mod_oof.layer_safe_deadzones[1]),
+        )
+        self.assertGreater(float(unseen_bad_s1.min().item()), 0.85)
+
+        # (d) _resolve_sensor_layer chooses genuine layer 1 in OOF mode instead of overfit layer 0.
+        self.assertEqual(mod_oof._resolve_sensor_layer([1, 2]), 1)
+
+        # (e) Determinism regardless of global RNG state.
+        ctx_oof2, wrapper_oof2 = self._make_wide_context(hidden_size=d_model, seed=101)
+        mod_oof2 = GatedLoRA(
+            ctx_oof2._settings,
+            Settings(
+                calibration_mode="oof",
+                oof_cv_folds=5,
+                oof_deadzone_mad_scale=3.0,
+                **common_kwargs,
+            ),
+        )
+        torch.manual_seed(123456)
+        with (
+            patch.object(ctx_oof2, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_oof2,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_oof2.init(ctx_oof2)
+        self.assertEqual(mod_oof.layer_oof_separations, mod_oof2.layer_oof_separations)
+        self.assertEqual(mod_oof.layer_oof_good_max, mod_oof2.layer_oof_good_max)
+        self.assertEqual(mod_oof.layer_safe_deadzones, mod_oof2.layer_safe_deadzones)
+
+        # (f) Fold clamping (oof_cv_folds > min(n_good, n_bad)) and fallback (n=1) + degenerate zero layer.
+        good_small = good_res[:1].clone()
+        bad_small = bad_res[:1].clone()
+        bad_small[:, 0] = good_small[:, 0]  # Degenerate zero bank on layer 0.
+        ctx_fb, wrapper_fb = self._make_wide_context(hidden_size=d_model, seed=101)
+        mod_fb = GatedLoRA(
+            ctx_fb._settings,
+            Settings(calibration_mode="oof", oof_cv_folds=5, **common_kwargs),
+        )
+        with (
+            patch.object(ctx_fb, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_fb,
+                "get_residuals_batched",
+                side_effect=[good_small, bad_small],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_fb.init(ctx_fb)
+        self.assertEqual(mod_fb.layer_oof_separations[0], float("-inf"))
+        self.assertEqual(mod_fb.layer_oof_good_max[0], float("-inf"))
+        self.assertEqual(mod_fb.layer_safe_deadzones[0], float("-inf"))
+        self.assertEqual(mod_fb.layer_oof_separations[1], mod_fb.layer_separations[1])
+        self.assertEqual(mod_fb.layer_oof_good_max[1], mod_fb.layer_good_max[1])
+        self.assertGreaterEqual(mod_fb.layer_safe_deadzones[1], 0.0)
+
+    @torch.no_grad()
+    def test_oof_adaptive_layer_deadzone_holds_unseen_benign_at_exact_zero(
+        self,
+    ) -> None:
+        # Real 3-layer Llama (D=64): tokens 0..23 are benign, 24..47 are target.
+        # Layer 1 input has high-D random isotropic embeddings (no benign/target separation
+        # at layer 1, so N=12 linear probe overfits in-sample with good_max < -0.8!).
+        # Layer 1's MLP then writes a clean target-only signal into layer 2's residual stream.
+        # Under sticky_max + adaptive_layer_deadzone=True:
+        # - in_sample mode fails to lift layer 1 (fooled by in-sample good_max < -0.8) and
+        #   leaks on unseen benign prompts (gate > 0, KL > 0).
+        # - oof mode lifts layer 1 via layer_safe_deadzones so ALL unseen benign prompts
+        #   hold exact 0.0 gate & 0.0000 KL, while unseen target prompts still fire at layer 2!
+        d_model = 64
+
+        def _make_overfit_llama() -> tuple[Context, Model]:
+            ctx, wrapper = self._make_wide_context(
+                hidden_size=d_model, vocab_size=48, seed=37
+            )
+            llama = cast(LlamaForCausalLM, wrapper.model)
+            g = torch.Generator(device="cpu").manual_seed(51)
+            emb = cast(Tensor, llama.model.embed_tokens.weight)
+            # All tokens share the same isotropic distribution on dims 0..62; dim 63 carries
+            # a tiny cue drowned in 63D noise at layer 1, then amplified by layer 1's MLP
+            # into a clean target-only feature entering layer 2.
+            emb.copy_(torch.randn((48, d_model), generator=g))
+            emb[:24, 63] = -0.005
+            emb[24:, 63] = +0.005
+            # Keep layer 0 attention/MLP zeroed so layer 1 input mirrors the noisy embedding.
+            for p in llama.model.layers[0].parameters():
+                p.zero_()
+            layer1 = cast(Any, llama.model.layers[1])
+            for p in layer1.self_attn.parameters():
+                p.zero_()
+            layer1.mlp.gate_proj.weight.zero_()
+            layer1.mlp.up_proj.weight.zero_()
+            layer1.mlp.down_proj.weight.zero_()
+            layer1.mlp.gate_proj.weight[0, 63] = 200.0
+            layer1.mlp.up_proj.weight[0, 63] = 200.0
+            layer1.mlp.down_proj.weight[63, 0] = 15.0
+            return ctx, wrapper
+
+        cal_benign = [torch.tensor([[i]]) for i in range(12)]
+        unseen_benign = [torch.tensor([[i]]) for i in range(12, 24)]
+        cal_target = [torch.tensor([[i]]) for i in range(24, 36)]
+        unseen_target = [torch.tensor([[i]]) for i in range(36, 44)]
+
+        _, wrapper_ref = _make_overfit_llama()
+        good_res = _real_last_token_residuals(wrapper_ref.model, cal_benign)
+        bad_res = _real_last_token_residuals(wrapper_ref.model, cal_target)
+        base_unseen_benign_logits = [
+            wrapper_ref.model(input_ids=ids).logits for ids in unseen_benign
+        ]
+        base_unseen_target_logits = [
+            wrapper_ref.model(input_ids=ids).logits for ids in unseen_target
+        ]
+
+        params = GatedLoRAParameters(
+            threshold=0.25,
+            temperature=0.05,
+            deadzone_margin=0.05,
+            weight_distributions={
+                "attn.o_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+                "mlp.down_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+            },
+        )
+        prompts = [Prompt(system="", user="sample")]
+        shared_cfg: dict[str, Any] = {
+            "inner_method": "leace",
+            "gate_scorer": "linear_probe",
+            "probe_l2": 0.001,
+            "gate_mode": "sticky_max",
+            "token_mode": "last_prompt_token",
+            "layer_start_fraction": 0.34,
+            "layer_end_fraction": 0.95,
+            "threshold_min": 0.10,
+            "threshold_max": 0.50,
+            "temperature": 0.05,
+            "deadzone_margin": 0.05,
+            "adaptive_layer_deadzone": True,
+            "adaptive_deadzone_margin": 0.04,
+        }
+
+        # (a) in_sample + adaptive_layer_deadzone leaks on unseen benign prompts!
+        ctx_is, wrapper_is = _make_overfit_llama()
+        mod_is = GatedLoRA(
+            ctx_is._settings,
+            Settings(calibration_mode="in_sample", **shared_cfg),
+        )
+        with (
+            patch.object(ctx_is, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_is,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_is.init(ctx_is)
+        self.assertLess(mod_is.layer_good_max[1], -0.5)
+        mod_is.modify_model(ctx_is, params)
+        assert mod_is.controller is not None
+        in_sample_leaks = 0
+        for ids in unseen_benign:
+            _ = wrapper_is.model(input_ids=ids).logits
+            if mod_is.controller.last_gates[1].item() > 0.0:
+                in_sample_leaks += 1
+        self.assertGreater(in_sample_leaks, 0)
+        mod_is.reset_model(ctx_is)
+
+        # (b) oof + adaptive_layer_deadzone holds EVERY unseen benign prompt at exact 0.0 gate!
+        ctx_oof, wrapper_oof = _make_overfit_llama()
+        mod_oof = GatedLoRA(
+            ctx_oof._settings,
+            Settings(
+                calibration_mode="oof",
+                oof_cv_folds=5,
+                oof_deadzone_mad_scale=3.0,
+                **shared_cfg,
+            ),
+        )
+        with (
+            patch.object(ctx_oof, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_oof,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_oof.init(ctx_oof)
+        self.assertGreater(mod_oof.layer_safe_deadzones[1], 0.90)
+        self.assertGreater(mod_oof.layer_oof_separations[2], 1.50)
+        mod_oof.modify_model(ctx_oof, params)
+        assert mod_oof.controller is not None
+        self.assertGreaterEqual(
+            mod_oof.controller.layer_configs[1].deadzone,
+            mod_oof.layer_safe_deadzones[1],
+        )
+        self.assertEqual(mod_oof.controller.layer_configs[2].deadzone, params.deadzone)
+
+        for ids, base_logits in zip(
+            unseen_benign, base_unseen_benign_logits, strict=True
+        ):
+            gated_logits = wrapper_oof.model(input_ids=ids).logits
+            self.assertEqual(mod_oof.controller.last_gates[1].item(), 0.0)
+            self.assertEqual(mod_oof.controller.last_gates[2].item(), 0.0)
+            self.assertEqual((gated_logits - base_logits).abs().max().item(), 0.0)
+            self.assertEqual(_kl_divergence(base_logits, gated_logits), 0.0)
+
+        # Unseen target prompts still activate strongly at layer 2 and steer logits!
+        for ids, base_logits in zip(
+            unseen_target, base_unseen_target_logits, strict=True
+        ):
+            gated_logits = wrapper_oof.model(input_ids=ids).logits
+            self.assertGreater(mod_oof.controller.last_gates[2].item(), 0.90)
+            self.assertGreater((gated_logits - base_logits).abs().max().item(), 1e-5)
+        mod_oof.reset_model(ctx_oof)
+
+    def test_phase_whitespace_ids_and_hold_after_phase_close_roundtrip(self) -> None:
+        from dataclasses import dataclass as _dataclass
+
+        ctx, wrapper = _make_tokenized_context(seed=73, batch_size=4)
+
+        class _WhitespaceThinkTokenizer:
+            chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}<think>"
+            unk_token_id = 99
+
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def __call__(self, *args: Any, **kwargs: Any) -> Any:
+                return self._inner(*args, **kwargs)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                mapping: dict[str, list[int]] = {
+                    "<think>": [5],
+                    "</think>": [6],
+                    " ": [11],
+                    "\n": [12],
+                    "\t": [99],  # unk_token_id must be filtered out
+                    "\n\n": [12, 12],  # multi-token must be filtered out
+                }
+                return mapping.get(text, [])
+
+        wrapper.tokenizer = cast(Any, _WhitespaceThinkTokenizer(wrapper.tokenizer))
+        good_prompts = [Prompt(system="", user=f"{i + 1} {i + 2}") for i in range(4)]
+        bad_prompts = [Prompt(system="", user=f"{i + 5} {i + 6}") for i in range(4)]
+
+        n_layers_plus_1 = len(wrapper.get_layers()) + 1
+        d_model = wrapper.model.config.hidden_size
+        cot_good = torch.zeros((8, n_layers_plus_1, d_model), dtype=torch.float32)
+        cot_bad = torch.zeros((8, n_layers_plus_1, d_model), dtype=torch.float32)
+        cot_good[:, :, 0] = -2.0
+        cot_bad[:, :, 0] = 2.0
+        fake_stats = {
+            "good_prompts": 4,
+            "good_in_cot_prompts": 4,
+            "good_tokens": 8,
+            "bad_prompts": 4,
+            "bad_matched_prompts": 4,
+            "bad_in_cot_prompts": 4,
+            "bad_tokens": 8,
+        }
+
+        mod = GatedLoRA(
+            wrapper.settings,
+            Settings(
+                inner_method="leace",
+                gate_scorer="linear_probe",
+                gate_mode="sensor",
+                token_mode="streaming",
+                phase_mode="inside_think",
+                hold_after_phase_close=True,
+                mid_cot_probe="auto",
+                mid_cot_sample_size=4,
+                mid_cot_max_new_tokens=16,
+                mid_cot_window=3,
+                layer_start_fraction=0.34,
+                layer_end_fraction=1.0,
+            ),
+        )
+        with (
+            patch.object(
+                ctx,
+                "load_prompts",
+                side_effect=[good_prompts, bad_prompts, good_prompts, bad_prompts],
+            ),
+            patch(
+                "heathen.modifiers.gated_lora.harvest_mid_cot_probe_samples",
+                return_value=(cot_good, cot_bad, fake_stats),
+            ),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod.init(ctx)
+
+        mod.modify_model(
+            ctx,
+            GatedLoRAParameters(
+                threshold=0.45,
+                temperature=0.05,
+                deadzone_margin=0.05,
+                weight_distributions={
+                    "attn.o_proj": WeightDistribution(1.0, 1.0, 1.0, 1.0),
+                    "mlp.down_proj": WeightDistribution(1.0, 1.0, 1.0, 1.0),
+                },
+            ),
+        )
+        assert mod.controller is not None
+        self.assertTrue(mod.controller.hold_after_phase_close)
+        self.assertEqual(mod.controller.schema_version, "3")
+        self.assertEqual(mod.controller.metadata.get("phase_open_ids"), [5])
+        self.assertEqual(mod.controller.metadata.get("phase_close_ids"), [6])
+        self.assertEqual(mod.controller.metadata.get("phase_whitespace_ids"), [11, 12])
+
+        saved = mod.controller.save(self.root / "phase_hold_sidecar")
+        raw_cfg = json.loads((saved / "gate_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw_cfg["version"], "3")
+        self.assertEqual(raw_cfg["metadata"]["phase_whitespace_ids"], [11, 12])
+        self.assertIs(raw_cfg["streaming_policy"]["hold_after_phase_close"], True)
+
+        reloaded = ConditionalGateController.load(saved)
+        self.assertTrue(reloaded.hold_after_phase_close)
+        self.assertEqual(reloaded.metadata.get("phase_open_ids"), [5])
+        self.assertEqual(reloaded.metadata.get("phase_close_ids"), [6])
+        self.assertEqual(reloaded.metadata.get("phase_whitespace_ids"), [11, 12])
+
+        # Standalone non-streaming controller with hold_after_phase_close=True emits v3 and round-trips;
+        # default hold_after_phase_close=False stays schema v1 without polluting streaming_policy.
+        spec = GatedDeltaSpec(
+            "model.layers.1.self_attn.o_proj",
+            1,
+            torch.ones((1, d_model)),
+            torch.ones((d_model, 1)),
+            1.0,
+        )
+        ctrl_hold = ConditionalGateController(
+            {1: torch.ones(d_model)},
+            deltas={spec.module_name: spec},
+            hold_after_phase_close=True,
+        )
+        self.assertEqual(ctrl_hold.schema_version, "3")
+        self.assertTrue(ctrl_hold.hold_after_phase_close)
+        hold_dir = ctrl_hold.save(self.root / "standalone_hold")
+        self.assertTrue(ConditionalGateController.load(hold_dir).hold_after_phase_close)
+
+        ctrl_default = ConditionalGateController(
+            {1: torch.ones(d_model)},
+            deltas={spec.module_name: spec},
+        )
+        self.assertEqual(ctrl_default.schema_version, "1")
+        self.assertFalse(ctrl_default.hold_after_phase_close)
+        default_dir = ctrl_default.save(self.root / "standalone_default")
+        self.assertFalse(
+            ConditionalGateController.load(default_dir).hold_after_phase_close
+        )
+
+        # Reject non-bool hold_after_phase_close in __init__ and corrupted config on load().
+        with self.assertRaisesRegex(ValueError, "hold_after_phase_close"):
+            ConditionalGateController(
+                {1: torch.ones(d_model)},
+                hold_after_phase_close=cast(Any, "true"),
+            )
+        corrupt_cfg = json.loads(
+            (hold_dir / "gate_config.json").read_text(encoding="utf-8")
+        )
+        corrupt_cfg["streaming_policy"]["hold_after_phase_close"] = 1
+        (hold_dir / "gate_config.json").write_text(
+            json.dumps(corrupt_cfg), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "hold_after_phase_close"):
+            ConditionalGateController.load(hold_dir)
+
+        # Forward-compatibility check: when StreamingPolicy exposes hold_after_phase_close
+        # (once Lane 2 merges), ConditionalGateController forwards it directly.
+        @_dataclass(frozen=True)
+        class _ExtendedStreamingPolicy:
+            ema_alpha: float = 0.25
+            trigger_hits: int = 2
+            release_low_hits: int | None = None
+            phase_mode: str = "always"
+            hold_after_phase_close: bool = False
+
+        with patch(
+            "heathen.modifiers.gated_lora.StreamingPolicy", _ExtendedStreamingPolicy
+        ):
+            forwarded = ConditionalGateController(
+                {1: torch.ones(d_model)},
+                hold_after_phase_close=True,
+            )
+            self.assertTrue(
+                cast(Any, forwarded.streaming_policy).hold_after_phase_close
+            )
+            self.assertTrue(forwarded.hold_after_phase_close)
+
+    def test_repulsion_mode_setting_compiles_with_ara_before_lane1_merge(self) -> None:
+        ctx, wrapper = _make_context(seed=23)
+        good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
+        bad_prompts = [Prompt(system="", user=f"b{i}") for i in range(4)]
+        benign_ids = [torch.tensor([[1, 2, 3, 4]]) for _ in range(4)]
+        target_ids = [torch.tensor([[17, 18, 19, 20]]) for _ in range(4)]
+        good_res = _real_last_token_residuals(wrapper.model, benign_ids)
+        bad_res = _real_last_token_residuals(wrapper.model, target_ids)
+        dummy_io: list[dict[str, dict[int, tuple[Tensor, Tensor]]]] = [
+            {} for _ in range(len(wrapper.get_layers()))
+        ]
+        mod = GatedLoRA(
+            ctx._settings,
+            Settings(
+                inner_method="ara",
+                lora_rank=4,
+                repulsion_mode="softplus",
+            ),
+        )
+        with (
+            patch.object(ctx, "load_prompts", side_effect=[good_prompts, bad_prompts]),
+            patch.object(
+                wrapper,
+                "get_residuals_and_module_io_batched",
+                create=True,
+                side_effect=[(good_res, dummy_io), (bad_res, dummy_io)],
+            ),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod.init(ctx)
+        self.assertEqual(mod.settings.repulsion_mode, "softplus")
+        self.assertIsNotNone(mod._ara_delegate)
 
 
 if __name__ == "__main__":

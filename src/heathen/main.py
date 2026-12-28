@@ -26,14 +26,30 @@ for stream in (sys.stdout, sys.stderr):
 
 from .config import Settings
 
+_FAST_SUBCOMMANDS = ("auto", "studio", "recipes", "serve")
+_SUBCOMMAND_HELP_FOOTER = (
+    "\nsubcommands:\n"
+    "  heathen auto <model>   Auto-detect, calibrate zero-tax gate, and verify reload\n"
+    "  heathen studio         Launch the local drag-and-drop Heathen Web Studio\n"
+    "  heathen serve <model>  Serve a resident model via OpenAI-compatible chat\n"
+    "  heathen recipes        Print Heathen's curated model-surgery recipes\n"
+)
+
 
 def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
-    """Handle lightweight subcommands (`studio`, `recipes`, `serve`) without importing ML deps."""
+    """Handle lightweight subcommands (`auto`, `studio`, `recipes`, `serve`) without importing ML deps."""
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         return False
 
     cmd = args[0]
+    if cmd == "auto":
+        import importlib
+        from typing import Any
+
+        auto_module: Any = importlib.import_module("heathen.auto")
+        raise SystemExit(auto_module.run_auto_cli(args[1:]))
+
     if cmd == "serve":
         import argparse
 
@@ -186,12 +202,22 @@ def _is_help_invocation() -> bool:
     return "-h" in args or "--help" in args
 
 
+def _print_help_with_subcommands() -> None:
+    try:
+        Settings()
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            sys.stdout.write(_SUBCOMMAND_HELP_FOOTER)
+            sys.stdout.flush()
+        raise
+
+
 # Parse lightweight subcommands or CLI help before importing heavyweight ML/runtime dependencies.
-if len(sys.argv) > 1 and sys.argv[1] in ("studio", "recipes", "serve"):
+if len(sys.argv) > 1 and sys.argv[1] in _FAST_SUBCOMMANDS:
     if _dispatch_fast_subcommand():
         raise SystemExit(0)
 elif _is_help_invocation():
-    Settings()
+    _print_help_with_subcommands()
 
 
 import json

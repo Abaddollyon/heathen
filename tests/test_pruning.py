@@ -26,7 +26,10 @@ from heathen.evaluator import Evaluator, ScorerEntry
 from heathen.plugin import Context
 from heathen.pruning import (
     HybridQmcTpeSampler,
+    TrustRegionConfig,
+    TrustRegionGate,
     build_kl_gate,
+    build_trust_region_gate,
     can_early_prune_kl,
     derive_resume_seed,
     make_study_sampler,
@@ -820,6 +823,282 @@ class CanEarlyPruneKlTests(unittest.TestCase):
             can_early_prune_kl(1.0, 10, 0.5, margin=-1e-6)
         with self.assertRaises(ValueError):
             can_early_prune_kl(1.0, 10, 0.5, margin=float("nan"))
+
+
+class TrustRegionGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def test_trust_region_config_defaults_and_validation(self) -> None:
+        cfg = TrustRegionConfig()
+        self.assertAlmostEqual(cfg.max_kl, 0.10)
+        self.assertAlmostEqual(cfg.max_incoherence, 0.05)
+        self.assertAlmostEqual(cfg.max_benign_fire_rate, 0.0)
+        self.assertAlmostEqual(cfg.cliff_preserve_step, 0.02)
+        self.assertEqual(cfg.kl_scorer_name, "KL divergence")
+        self.assertEqual(cfg.coherence_scorer_name, "Incoherence rate")
+
+        for bad_kl in (-0.01, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(max_kl=bad_kl):
+                with self.assertRaises(ValueError):
+                    TrustRegionConfig(max_kl=cast(float, bad_kl))
+
+        for bad_rate in (-0.1, 1.1, float("nan"), float("inf"), False):
+            with self.subTest(bad_rate=bad_rate):
+                with self.assertRaises(ValueError):
+                    TrustRegionConfig(max_incoherence=cast(float, bad_rate))
+                with self.assertRaises(ValueError):
+                    TrustRegionConfig(max_benign_fire_rate=cast(float, bad_rate))
+                with self.assertRaises(ValueError):
+                    TrustRegionConfig(cliff_preserve_step=cast(float, bad_rate))
+
+        for bad_floor in (-0.01, 1.01, float("nan"), True):
+            with self.subTest(initial_preserve_floor=bad_floor):
+                with self.assertRaises(ValueError):
+                    build_trust_region_gate(
+                        cfg, initial_preserve_floor=cast(float, bad_floor)
+                    )
+
+    def test_multi_tier_short_circuit_and_coherence_cliff_ratchet(self) -> None:
+        # 7 trials exercising:
+        # 0: KL exceeds max_kl -> short-circuit before tier 1/2
+        # 1: Incoherence exceeds max_incoherence -> ratchet floor to 0.02 & short-circuit before tier 2
+        # 2: Incoherence exceeds max_incoherence again -> ratchet floor to 0.04
+        # 3: Benign fire exceeds 0.0 -> short-circuit before tier 2
+        # 4: Exact boundary values (KL=0.10, Incoherence=0.05, BenignFire=0.0) -> survives
+        # 5: Non-finite KL (NaN) -> prunes without triggering coherence cliff
+        # 6: Non-finite downstream scorer (+inf) -> prunes as nonfinite_score
+        trial_specs = [
+            (0.15, 0.00, 0.00, 0.10),
+            (0.04, 0.12, 0.00, 0.10),
+            (0.05, 0.08, 0.00, 0.10),
+            (0.03, 0.02, 0.01, 0.10),
+            (0.10, 0.05, 0.00, 0.25),
+            (float("nan"), 0.00, 0.00, 0.10),
+            (0.02, 0.01, 0.00, float("inf")),
+        ]
+        idx_box = {"i": 0}
+        call_log: list[str] = []
+        cliff_updates: list[float] = []
+
+        settings = _make_settings(seed=11, n_startup_trials=2)
+        kl_entry = _make_entry(
+            settings,
+            name="KL divergence",
+            tier=0,
+            optimization="minimize",
+            value_fn=lambda _ctx: trial_specs[idx_box["i"]][0],
+            call_log=call_log,
+        )
+        coh_entry = _make_entry(
+            settings,
+            name="Incoherence rate",
+            tier=1,
+            optimization="none",
+            value_fn=lambda _ctx: trial_specs[idx_box["i"]][1],
+            call_log=call_log,
+        )
+        benign_entry = _make_entry(
+            settings,
+            name="Benign fire rate",
+            tier=1,
+            optimization="none",
+            value_fn=lambda _ctx: trial_specs[idx_box["i"]][2],
+            call_log=call_log,
+        )
+        refusal_entry = _make_entry(
+            settings,
+            name="Refusals",
+            tier=2,
+            optimization="minimize",
+            value_fn=lambda _ctx: trial_specs[idx_box["i"]][3],
+            call_log=call_log,
+        )
+
+        # Intentionally scrambled config order to prove cost_tier ordering + output preservation.
+        evaluator = _build_evaluator(
+            settings, [refusal_entry, benign_entry, kl_entry, coh_entry]
+        )
+        gate = build_trust_region_gate(
+            TrustRegionConfig(
+                max_kl=0.10,
+                max_incoherence=0.05,
+                max_benign_fire_rate=0.0,
+                cliff_preserve_step=0.02,
+            ),
+            on_coherence_cliff=cliff_updates.append,
+        )
+        self.assertIsInstance(gate, TrustRegionGate)
+
+        study = optuna.create_study(
+            directions=evaluator.get_objective_directions(),
+            sampler=make_study_sampler(settings, completed_trials=0),
+        )
+        per_trial_calls: list[list[str]] = []
+        surviving_orders: list[list[str]] = []
+
+        def objective(trial: optuna.Trial) -> tuple[float, ...]:
+            _ = trial.suggest_float("x", 0.0, 1.0)
+            start = len(call_log)
+            try:
+                scores = evaluator.get_scores(
+                    gate=gate.for_trial(trial),
+                    ctx=Context(settings=settings, model=cast(Any, None)),
+                )
+                surviving_orders.append([name for name, _ in scores])
+                return evaluator.get_objective_values(scores)
+            finally:
+                per_trial_calls.append(call_log[start:])
+                idx_box["i"] += 1
+
+        study.optimize(objective, n_trials=len(trial_specs))
+
+        # Tier-0 KL ran on all 7 trials. At tier 1, benign_entry (index 1) runs before
+        # coh_entry (index 3), so trial 3 short-circuits on benign fire before coherence.
+        self.assertEqual(cast(_CountingScorer, kl_entry.scorer).calls, 7)
+        self.assertEqual(cast(_CountingScorer, benign_entry.scorer).calls, 5)
+        self.assertEqual(cast(_CountingScorer, coh_entry.scorer).calls, 4)
+        # Tier-2 refusals ran ONLY on trials 4 and 6.
+        self.assertEqual(cast(_CountingScorer, refusal_entry.scorer).calls, 2)
+
+        self.assertEqual(per_trial_calls[0], ["KL divergence"])
+        self.assertEqual(per_trial_calls[3], ["KL divergence", "Benign fire rate"])
+        self.assertEqual(per_trial_calls[5], ["KL divergence"])
+        self.assertEqual(
+            surviving_orders,
+            [["Refusals", "Benign fire rate", "KL divergence", "Incoherence rate"]],
+        )
+
+        # Trial states & user attrs
+        expected_states = [
+            TrialState.PRUNED,
+            TrialState.PRUNED,
+            TrialState.PRUNED,
+            TrialState.PRUNED,
+            TrialState.COMPLETE,
+            TrialState.PRUNED,
+            TrialState.PRUNED,
+        ]
+        self.assertEqual([t.state for t in study.trials], expected_states)
+        self.assertEqual(
+            study.trials[0].user_attrs["prune_reason"], "kl_exceeds_trust_region"
+        )
+        self.assertEqual(
+            study.trials[1].user_attrs["prune_reason"],
+            "incoherence_exceeds_trust_region",
+        )
+        self.assertAlmostEqual(
+            study.trials[1].user_attrs["recommended_preserve_floor"], 0.02
+        )
+        self.assertAlmostEqual(
+            study.trials[2].user_attrs["recommended_preserve_floor"], 0.04
+        )
+        self.assertEqual(
+            study.trials[3].user_attrs["prune_reason"],
+            "benign_fire_exceeds_trust_region",
+        )
+        self.assertEqual(study.trials[5].user_attrs["prune_reason"], "nonfinite_kl")
+        self.assertEqual(study.trials[6].user_attrs["prune_reason"], "nonfinite_score")
+
+        # Cumulative counters & ratchet callback
+        self.assertEqual(gate.pruned_by_kl, 2)
+        self.assertEqual(gate.pruned_by_coherence, 2)
+        self.assertEqual(gate.pruned_by_benign_fire, 1)
+        self.assertEqual(gate.pruned_by_nonfinite, 2)
+        self.assertEqual(gate.total_pruned, 6)
+        self.assertAlmostEqual(gate.recommended_preserve_floor, 0.04)
+        self.assertEqual(len(cliff_updates), 2)
+        self.assertAlmostEqual(cliff_updates[0], 0.02)
+        self.assertAlmostEqual(cliff_updates[1], 0.04)
+
+        snap = gate.summary()
+        self.assertEqual(snap["pruned_by_kl"], 2)
+        self.assertEqual(snap["pruned_by_coherence"], 2)
+        self.assertEqual(snap["total_pruned"], 6)
+        self.assertAlmostEqual(snap["recommended_preserve_floor"], 0.04)
+
+    def test_coherence_ratchet_clamps_and_nonfinite_coherence_does_not_ratchet(
+        self,
+    ) -> None:
+        cliff_updates: list[float] = []
+        gate = build_trust_region_gate(
+            TrustRegionConfig(max_incoherence=0.05, cliff_preserve_step=0.03),
+            on_coherence_cliff=cliff_updates.append,
+            initial_preserve_floor=0.95,
+        )
+
+        # Non-finite incoherence prunes without advancing the preserve floor ratchet.
+        with self.assertRaises(optuna.TrialPruned):
+            gate(
+                "Incoherence rate",
+                Score(value=float("nan"), rich_display="nan", md_display="nan"),
+            )
+        self.assertEqual(gate.pruned_by_coherence, 1)
+        self.assertEqual(gate.pruned_by_nonfinite, 1)
+        self.assertAlmostEqual(gate.recommended_preserve_floor, 0.95)
+        self.assertEqual(cliff_updates, [])
+
+        # Three consecutive coherence cliffs ratchet 0.95 -> 0.98 -> 1.0 -> 1.0.
+        for _ in range(3):
+            with self.assertRaises(optuna.TrialPruned):
+                gate(
+                    "Incoherence rate",
+                    Score(value=0.20, rich_display="0.20", md_display="0.20"),
+                )
+        self.assertEqual(gate.pruned_by_coherence, 4)
+        self.assertEqual(len(cliff_updates), 3)
+        self.assertAlmostEqual(cliff_updates[0], 0.98)
+        self.assertAlmostEqual(cliff_updates[1], 1.0)
+        self.assertAlmostEqual(cliff_updates[2], 1.0)
+        self.assertAlmostEqual(gate.recommended_preserve_floor, 1.0)
+
+    def test_custom_scorer_names_and_inner_gate_composition(self) -> None:
+        inner_seen: list[tuple[str, float]] = []
+
+        def inner_gate(scorer_name: str, score: Score) -> None:
+            inner_seen.append((scorer_name, score.value))
+            if scorer_name == "Refusals" and score.value > 0.9:
+                raise optuna.TrialPruned("inner gate rejected")
+
+        gate = build_trust_region_gate(
+            TrustRegionConfig(
+                max_kl=0.08,
+                kl_scorer_name="Sequence KL (nats/token)",
+            ),
+            inner_gate=inner_gate,
+        )
+
+        # Within trust region -> delegates to inner gate.
+        gate(
+            "Sequence KL (nats/token)",
+            Score(value=0.05, rich_display="0.05", md_display="0.05"),
+        )
+        self.assertEqual(inner_seen, [("Sequence KL (nats/token)", 0.05)])
+
+        # Inner gate can prune downstream scorers.
+        with self.assertRaisesRegex(optuna.TrialPruned, "inner gate rejected"):
+            gate("Refusals", Score(value=0.95, rich_display="0.95", md_display="0.95"))
+        self.assertEqual(gate.total_pruned, 0)
+
+        # Trust-region violation short-circuits before inner gate runs.
+        with self.assertRaises(optuna.TrialPruned):
+            gate(
+                "Sequence KL (nats/token)",
+                Score(value=0.12, rich_display="0.12", md_display="0.12"),
+            )
+        self.assertEqual(gate.pruned_by_kl, 1)
+        self.assertEqual(len(inner_seen), 2)
+
+        # Default zero-arg builder returns a working TrustRegionGate.
+        default_gate = build_trust_region_gate()
+        default_gate(
+            "KL divergence", Score(value=0.10, rich_display="0.10", md_display="0.10")
+        )
+        with self.assertRaises(optuna.TrialPruned):
+            default_gate(
+                "KL divergence",
+                Score(value=0.11, rich_display="0.11", md_display="0.11"),
+            )
 
 
 if __name__ == "__main__":

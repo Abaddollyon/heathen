@@ -34,7 +34,7 @@ from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, load_good_bad_prompts
 from heathen.modifiers.ara import Parameters as ARAParameters
 from heathen.modifiers.ara import Settings as ARASettings
-from heathen.modifiers.ara import ara_loss
+from heathen.modifiers.ara import ara_loss, bad_knn_baseline
 from heathen.modifiers.ara_math import (
     ARANumericalError,
     adapter_output,
@@ -395,6 +395,30 @@ def _collect(
     return x, y, targets, anchored
 
 
+def _collect_bad(
+    batches: list[ModuleIO],
+    reference: list[ModuleIO],
+    layer_index: int,
+    component: str,
+    index: int,
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Pool original neighbors independently of which batches reach a live expert."""
+
+    def observed(captures: list[ModuleIO]) -> list[tuple[Tensor, Tensor]]:
+        return [
+            io
+            for batch in captures
+            if (io := batch[layer_index].get(component, {}).get(index)) is not None
+        ]
+
+    live = observed(batches)
+    original = observed(reference)
+    if not live or not original:
+        return None
+    inputs, outputs = zip(*live, strict=True)
+    return torch.cat(inputs), torch.cat(outputs), torch.cat([y for _, y in original])
+
+
 class CascadedARA(Modifier[Parameters]):
     settings: Settings
     last_cascade_stats: dict[str, Any]
@@ -411,8 +435,9 @@ class CascadedARA(Modifier[Parameters]):
     _resolved_mode: Literal["layer_stream", "full_reforward"] | None = None
     _good_batches: list[_StreamBatch]
     _bad_batches: list[_StreamBatch]
-    # Module I/O of the unmodified model for good prompts, one element per batch.
+    # Module I/O of the unmodified model, one element per batch.
     _good_reference: list[ModuleIO]
+    _bad_reference: list[ModuleIO]
 
     @property
     def reproducible(self) -> bool:
@@ -453,6 +478,7 @@ class CascadedARA(Modifier[Parameters]):
         self._good_batches = []
         self._bad_batches = []
         self._good_reference = []
+        self._bad_reference = []
 
     @torch.no_grad()
     def _capture(self, model: Model) -> None:
@@ -471,7 +497,7 @@ class CascadedARA(Modifier[Parameters]):
                     self._good_batches, self._good_reference = self._capture_stream(
                         model, self._good_prompts
                     )
-                    self._bad_batches, _ = self._capture_stream(
+                    self._bad_batches, self._bad_reference = self._capture_stream(
                         model, self._bad_prompts
                     )
                     self._resolved_mode = "layer_stream"
@@ -481,24 +507,29 @@ class CascadedARA(Modifier[Parameters]):
                         raise
                     print(f"* Unable to stream layers ({error})")
 
-            self._good_batches = []
-            self._bad_batches = []
-            # The batches that a module was active in are unknown here, so rows can
-            # be matched to prompts only for modules that were active in all of them.
-            self._good_reference = [
-                [
-                    {
-                        component: {
-                            index: io
-                            for index, io in io_map.items()
-                            if len(io[1]) == len(self._good_prompts)
-                        }
-                        for component, io_map in components.items()
+            self._capture_full_reforward(model)
+
+    def _capture_full_reforward(self, model: Model) -> None:
+        assert self._good_prompts is not None and self._bad_prompts is not None
+        self._good_batches = []
+        self._bad_batches = []
+        # Preservation compares individual rows and needs complete prompt coverage.
+        self._good_reference = [
+            [
+                {
+                    component: {
+                        index: io
+                        for index, io in io_map.items()
+                        if len(io[1]) == len(self._good_prompts)
                     }
-                    for components in model.get_module_io_batched(self._good_prompts)
-                ]
+                    for component, io_map in components.items()
+                }
+                for components in model.get_module_io_batched(self._good_prompts)
             ]
-            self._resolved_mode = "full_reforward"
+        ]
+        # Repulsion uses a kNN pool, so even partial expert captures are useful.
+        self._bad_reference = [model.get_module_io_batched(self._bad_prompts)]
+        self._resolved_mode = "full_reforward"
 
     @staticmethod
     def _capture_stream(
@@ -685,10 +716,12 @@ class CascadedARA(Modifier[Parameters]):
             for component, modules in model.get_layer_modules(layer_index).items():
                 for index, module in enumerate(modules):
                     good = _collect(good_io, layer_index, component, index, reference)
-                    bad = _collect(bad_io, layer_index, component, index)
+                    bad = _collect_bad(
+                        bad_io, self._bad_reference, layer_index, component, index
+                    )
                     if good is None or bad is None:
                         reason = "missing"
-                    elif not len(good[0]) or not len(bad[0]):
+                    elif not len(good[0]) or not len(bad[0]) or not len(bad[2]):
                         reason = "empty"
                     else:
                         fit = self._fit_target(
@@ -696,7 +729,7 @@ class CascadedARA(Modifier[Parameters]):
                             names[id(module)],
                             cast(Linear, module),
                             good[:3],
-                            bad[:2],
+                            bad,
                             parameters,
                         )
                         if fit is not None:
@@ -802,14 +835,14 @@ class CascadedARA(Modifier[Parameters]):
         name: str,
         module: Linear,
         good_io: tuple[Tensor, Tensor, Tensor],
-        bad_io: tuple[Tensor, Tensor],
+        bad_io: tuple[Tensor, Tensor, Tensor],
         parameters: Parameters,
     ) -> _FitMetrics | None:
         """
         Fit one module in FP32, then publish the accepted factors and row scales.
 
-        This is the solver of ARA, except that the target for good prompts can differ from
-        the module's current output, and that the inputs that are read can be constrained.
+        Fit on live inputs. Keep the live outputs for warm start and diagnostics,
+        and use the original bad outputs as the fixed repulsion reference.
         Returns None if there is nothing to fit.
         """
         weight_A = cast(Tensor, module.lora_A["default"].weight)
@@ -819,7 +852,9 @@ class CascadedARA(Modifier[Parameters]):
         good_input, good_output, good_target = (
             t.to(device, torch.float32) for t in good_io
         )
-        bad_input, bad_output = (t.to(device, torch.float32) for t in bad_io)
+        bad_input, bad_output, bad_target = (
+            t.to(device, torch.float32) for t in bad_io
+        )
         for x, y in ((good_input, good_output), (bad_input, bad_output)):
             if (
                 x.ndim != 2
@@ -917,17 +952,29 @@ class CascadedARA(Modifier[Parameters]):
             )
             return A, fitted_B, scale, penalty
 
+        baseline = (
+            bad_knn_baseline(
+                bad_target, parameters.neighbor_count, self.settings.knn_epsilon
+            )
+            if self.settings.repulsion_mode == "softplus"
+            else None
+        )
+
         def objective() -> Tensor:
             A, fitted_B, scale, penalty = factors()
             C = scaling * fitted_B
             return penalty + ara_loss(
                 good_target,
-                bad_output,
+                bad_target,
                 adapter_output(good_input, good_product, A, C, scale, bias),
                 adapter_output(bad_input, bad_product, A, C, scale, bias),
                 parameters,
                 knn_epsilon=self.settings.knn_epsilon,
                 normalize_loss_scales=self.settings.normalize_loss_scales,
+                repulsion_mode=self.settings.repulsion_mode,
+                repulsion_margin=self.settings.repulsion_margin,
+                repulsion_beta=self.settings.repulsion_beta,
+                repulsion_baseline=baseline,
             )
 
         optimizer = LBFGS(

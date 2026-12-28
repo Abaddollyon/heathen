@@ -4,14 +4,94 @@
 """Differentiable operations for ARA. C denotes the scaled LoRA factor gamma * B."""
 
 import math
+from typing import Literal
 
 import torch
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+RepulsionMode = Literal["linear", "softplus"]
+
 
 class ARANumericalError(ValueError):
     """The proposed edit has no finite, well-defined row normalization."""
+
+
+@torch.no_grad()
+def compute_gated_spectral_bound(
+    base_weight: Tensor,
+    lora_a: Tensor,
+    lora_b: Tensor,
+    scaling: float,
+    row_scale: Tensor | None = None,
+) -> float:
+    """Bound the relative spectral change for every gate g in [0, 1].
+
+    With H = S - I and U = scaling * B @ A, the gated change is
+    g H W + g S U - g (1 - g) H U. The last coefficient peaks at 1/4.
+    A nonzero update to an all-zero base has no finite relative bound.
+    """
+    if (
+        base_weight.ndim != 2
+        or not base_weight.numel()
+        or lora_a.ndim != 2
+        or lora_b.ndim != 2
+        or lora_a.shape[0] != lora_b.shape[1]
+        or (lora_b.shape[0], lora_a.shape[1]) != base_weight.shape
+    ):
+        raise ValueError("Incompatible base weight and LoRA factor shapes")
+    rows = base_weight.shape[0]
+    if row_scale is not None and row_scale.shape != (rows,):
+        raise ValueError(f"Expected row_scale of shape ({rows},)")
+    device = base_weight.device
+    if device.type == "mps":
+        device = torch.device("cpu")
+    a = lora_a.to(device, torch.float64)
+    b = lora_b.to(device, torch.float64)
+    s = (
+        torch.ones(rows, device=device, dtype=torch.float64)
+        if row_scale is None
+        else row_scale.to(device, torch.float64)
+    )
+    if not math.isfinite(scaling) or not (
+        torch.isfinite(a).all()
+        and torch.isfinite(b).all()
+        and torch.isfinite(s).all()
+        and torch.isfinite(base_weight).all()
+    ):
+        raise ValueError("Nonfinite base weight, LoRA factors or scales")
+    h = s - 1
+    h_norm = h.abs().max().item()
+    if scaling == 0 or not a.any() or not b.any():
+        return h_norm
+
+    # The two thin orthogonal factors preserve singular values. Only the
+    # triangular core needs an SVD, and both products share the QR of A.T.
+    ra = torch.linalg.qr(a.T, mode="r").R
+
+    def update_norm(diagonal: Tensor) -> float:
+        rb = torch.linalg.qr(diagonal[:, None] * b, mode="r").R
+        return torch.linalg.svdvals(rb @ ra.T)[0].item()
+
+    numerator = update_norm(s)
+    if h_norm:
+        numerator += 0.25 * update_norm(h)
+    # QR can leave roundoff even when nonzero factors cancel exactly. In that
+    # regime verify zero in tiles, without rounding away genuine small updates.
+    roundoff = (
+        torch.finfo(a.dtype).eps
+        * max(*base_weight.shape, a.shape[0])
+        * (1 + h_norm)
+        * torch.linalg.vector_norm(a).item()
+        * torch.linalg.vector_norm(b).item()
+    )
+    if numerator <= roundoff and all(not (tile @ a).any() for tile in b.split(16)):
+        return h_norm
+    w = base_weight.to(device, torch.float64)
+    base_norm = torch.linalg.svdvals(w)[0].item()
+    if not base_norm:
+        return math.inf
+    return h_norm + abs(scaling) * numerator / base_norm
 
 
 def _direct_squared_norms(W: Tensor, A: Tensor, C: Tensor, rows: Tensor) -> Tensor:

@@ -10,7 +10,9 @@ import tempfile
 import threading
 import unittest
 from contextvars import Context
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -18,7 +20,12 @@ import torch
 from torch import Tensor, nn
 from transformers import Qwen3Config, Qwen3ForCausalLM, StoppingCriteriaList
 
-from heathen.gate_math import advance_streaming, compose_gated_deltas
+from heathen.gate_math import (
+    LayerGateConfig,
+    StreamingPolicy,
+    advance_streaming,
+    compose_gated_deltas,
+)
 from heathen.gate_runtime import GateStack
 from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
 
@@ -101,6 +108,35 @@ def _hooks(model: nn.Module) -> int:
 
 
 class CompositionTests(unittest.TestCase):
+    def test_condition_width_prefers_text_config_and_falls_back_to_root(self) -> None:
+        model = _Decoder()
+        stack = GateStack({"edit": _gate()})
+        config = SimpleNamespace(
+            hidden_size=4, text_config=SimpleNamespace(hidden_size=1)
+        )
+        with (
+            patch.object(model, "config", config, create=True),
+            stack.attach(model),
+            stack.request(),
+        ):
+            self.assertEqual(model(torch.ones(1, 1, 1)).item(), 2)
+
+        for config in (
+            SimpleNamespace(hidden_size=1, text_config=SimpleNamespace(hidden_size=4)),
+            SimpleNamespace(text_config=SimpleNamespace(hidden_size=4)),
+            SimpleNamespace(hidden_size=4, text_config=SimpleNamespace()),
+            SimpleNamespace(hidden_size=4),
+        ):
+            with (
+                self.subTest(config=config),
+                patch.object(model, "config", config, create=True),
+                self.assertRaisesRegex(
+                    ValueError, "Condition width mismatch for layer 0"
+                ),
+            ):
+                stack.attach(model)
+            self.assertEqual(_hooks(model), 0)
+
     def test_reverse_order_is_twelve_and_one_physical_writer(self) -> None:
         model = _Decoder()
         controllers = {"a": _gate(2, 1), "b": _gate(3, 2)}
@@ -568,6 +604,158 @@ class CachedQwenTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.TestCase):
+    def test_hold_policy_round_trip_and_legacy_default(self) -> None:
+        self.assertFalse(StreamingPolicy().hold_after_phase_close)
+        for hold in (False, True):
+            policy = StreamingPolicy(
+                ema_alpha=0.5,
+                trigger_hits=3,
+                release_low_hits=2,
+                phase_mode="inside_think",
+                hold_after_phase_close=hold,
+            )
+            data = json.loads(json.dumps(policy.to_dict()))
+            self.assertIs(data["hold_after_phase_close"], hold)
+            self.assertEqual(StreamingPolicy.from_dict(data), policy)
+            del data["hold_after_phase_close"]
+            self.assertEqual(
+                StreamingPolicy.from_dict(data),
+                replace(policy, hold_after_phase_close=False),
+            )
+        for invalid in (1, "false", None):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(TypeError, "hold_after_phase_close"),
+            ):
+                StreamingPolicy.from_dict({"hold_after_phase_close": invalid})
+
+    def test_phase_close_hold_is_opt_in_and_clears_per_row_on_eos(self) -> None:
+        model = _Decoder()
+        for hold in (False, True):
+            gate = _stream(
+                phase_mode="inside_think",
+                metadata={"phase_open_ids": [2], "phase_close_ids": [3]},
+                ema_alpha=1.0,
+                trigger_hits=1,
+                release_low_hits=1,
+            )
+            gate.streaming_policy = replace(
+                gate.streaming_policy, hold_after_phase_close=hold
+            )
+            stack = GateStack({"late": gate})
+            with self.subTest(hold=hold), stack.attach(model), stack.request() as run:
+                stop = stack.make_stopping_criteria(run, {7})
+                # Only the first two rows end their prompt inside <think>.
+                model(torch.tensor([[2], [2], [1]]))
+                amplitude = 2 if hold else 1
+                for step, (token, expected) in enumerate(
+                    (
+                        (1, [2, 2, 1]),
+                        (3, [amplitude, amplitude, 1]),  # </think>
+                        (6, [-amplitude, -amplitude, -1]),  # outside, no low hit
+                        (1, [amplitude, amplitude, 1]),
+                    ),
+                    start=1,
+                ):
+                    out = model(torch.full((3, 1), token), cache_position=[step])
+                    self.assertEqual(out.flatten().tolist(), expected)
+
+                eos = torch.tensor([[7], [1], [1]])
+                self.assertEqual(stop(eos).tolist(), [True, False, False])
+                out = model(eos, cache_position=[5])
+                self.assertEqual(out.flatten().tolist(), [1, amplitude, 1])
+                # Check the latch itself, independent of the final output mask.
+                assert run._scratch is not None
+                state = run._scratch.streaming["late"]
+                self.assertEqual(state.held.tolist(), [0, int(hold), 0])
+                self.assertEqual(state.initialized.tolist(), [False, hold, False])
+                self.assertEqual(run.summary().active_steps["late"], 5 if hold else 1)
+
+    def test_hold_pauses_sensing_and_only_eligible_lows_release(self) -> None:
+        policy = StreamingPolicy(
+            ema_alpha=0.5,
+            trigger_hits=2,
+            release_low_hits=2,
+            hold_after_phase_close=True,
+        )
+        config = LayerGateConfig(threshold=0.5, temperature=0.001, deadzone=0.25)
+        both = torch.tensor([True, True])
+        first = torch.tensor([True, False])
+        high = torch.ones(2)
+        state = advance_streaming(high, both, None, policy, config)
+        state = advance_streaming(high, first, state, policy, config)
+        state = advance_streaming(-high, first, state, policy, config)
+        # Row 0 has one low hit, row 1 is one high hit short of triggering.
+        for scores in (-high, high):
+            state = advance_streaming(scores, ~both, state, policy, config, live=both)
+            self.assertEqual(state.ema.tolist(), [0.0, 1.0])
+            self.assertEqual(state.high.tolist(), [0, 1])
+            self.assertEqual(state.low.tolist(), [1, 0])
+            self.assertEqual(state.held.tolist(), [1, 0])
+        state = advance_streaming(
+            torch.tensor([-1.0, 1.0]), both, state, policy, config
+        )
+        self.assertEqual(state.held.tolist(), [0, 1])
+        self.assertEqual(state.initialized.tolist(), [False, True])
+
+    def test_saved_phase_whitespace_replaces_qwen_defaults_and_allows_override(
+        self,
+    ) -> None:
+        model = _Decoder()
+        ids = torch.tensor([[2, 8], [2, 198]])
+        next_ids = torch.ones(2, 1, dtype=torch.long)
+        tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: [9])
+        markers = {"phase_open_ids": [2], "phase_close_ids": [3]}
+        for whitespace, expected in (([8], [2, 1]), ([], [1, 1]), (None, [1, 2])):
+            metadata = dict(markers)
+            if whitespace is not None:
+                metadata["phase_whitespace_ids"] = whitespace
+            gate = _stream(phase_mode="inside_think", trigger_hits=1, metadata=metadata)
+            with (
+                self.subTest(whitespace=whitespace),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                stack = GateStack.load([gate.save(Path(tmp) / "late")])
+                with stack.attach(model):
+                    for run, outputs in (
+                        (stack.request(), expected),
+                        (
+                            stack.request(tokenizer=tokenizer),
+                            expected if whitespace is not None else [1, 1],
+                        ),
+                        (
+                            stack.request(
+                                phase_whitespace_ids=[8, 198], tokenizer=tokenizer
+                            ),
+                            [2, 2],
+                        ),
+                    ):
+                        with run:
+                            model(ids)
+                            out = model(next_ids, cache_position=[2])
+                            self.assertEqual(out.flatten().tolist(), outputs)
+
+    def test_invalid_or_conflicting_phase_whitespace_rejected_before_hooks(
+        self,
+    ) -> None:
+        model = _Decoder()
+
+        def gate(ids: Any) -> ConditionalGateController:
+            return _stream(
+                phase_mode="inside_think", metadata={"phase_whitespace_ids": ids}
+            )
+
+        for invalid in ([-1], [True], [1.5], ["8"], 8, None):
+            with (
+                self.subTest(ids=invalid),
+                self.assertRaisesRegex(ValueError, "non-negative"),
+            ):
+                GateStack({"late": gate(invalid)}).attach(model)
+            self.assertEqual(_hooks(model), 0)
+        with self.assertRaisesRegex(ValueError, "Incompatible"):
+            GateStack({"a": gate([8]), "b": gate([9])}).attach(model)
+        self.assertEqual(_hooks(model), 0)
+
     def test_split_open_duplicate_opener_single_close_and_template_prefill(
         self,
     ) -> None:

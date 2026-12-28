@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -122,13 +124,22 @@ def _make_trial(
 
 
 class RecipeCatalogTests(unittest.TestCase):
-    def test_all_six_curated_recipes_exist(self) -> None:
-        expected = ["fast", "balanced", "surgical", "reasoning", "zero-tax", "moe"]
+    def test_all_seven_curated_recipes_exist(self) -> None:
+        expected = [
+            "auto",
+            "fast",
+            "balanced",
+            "surgical",
+            "reasoning",
+            "zero-tax",
+            "moe",
+        ]
         self.assertEqual(list(RECIPES.keys()), expected)
         specs = list_recipes()
         self.assertEqual([spec.name for spec in specs], expected)
         for spec in specs:
             self.assertIsInstance(spec, RecipeSpec)
+            self.assertEqual(spec.id, spec.name)
             self.assertTrue(spec.tagline.strip())
             self.assertTrue(spec.best_for.strip())
             self.assertTrue(spec.modifier_summary.strip())
@@ -139,6 +150,8 @@ class RecipeCatalogTests(unittest.TestCase):
             self.assertIsInstance(spec.recommended_export, ExportStrategy)
 
     def test_get_recipe_normalizes_case_and_separators(self) -> None:
+        self.assertEqual(get_recipe("AUTO").name, "auto")
+        self.assertEqual(get_recipe(" auto ").id, "auto")
         self.assertEqual(get_recipe("FAST").name, "fast")
         self.assertEqual(get_recipe("  Balanced ").name, "balanced")
         self.assertEqual(get_recipe("zero_tax").name, "zero-tax")
@@ -238,6 +251,39 @@ class BuildRecipeSettingsTests(unittest.TestCase):
                     self.assertIsNone(surgical_cfg)
 
     def test_recipe_specific_configurations_match_spec(self) -> None:
+        auto_spec = get_recipe("auto")
+        self.assertEqual(auto_spec.id, "auto")
+        self.assertEqual(auto_spec.display_name, "Auto Zero-Tax (Recommended)")
+        self.assertIn("OOF", auto_spec.tagline)
+        self.assertIn("reload", auto_spec.tagline.lower())
+
+        auto_settings, auto_surg = build_recipe_settings("auto", "org/model")
+        zt_ref_settings, _ = build_recipe_settings("zero-tax", "org/model")
+        self.assertEqual(
+            auto_settings.modifiers[0].plugin,
+            "heathen.modifiers.gated_lora.GatedLoRA",
+        )
+        self.assertIsNone(auto_surg)
+        self.assertEqual(auto_settings.export_strategy, ExportStrategy.ADAPTER)
+        self.assertEqual(auto_settings.prune_kl_max, 0.10)
+        assert auto_settings.model_extra is not None
+        assert zt_ref_settings.model_extra is not None
+        self.assertEqual(
+            auto_settings.model_extra["modifier"]["GatedLoRA"],
+            zt_ref_settings.model_extra["modifier"]["GatedLoRA"],
+        )
+
+        auto_probe, _ = build_recipe_settings(
+            "auto",
+            "org/model",
+            extra_settings={"modifier": {"GatedLoRA": {"gate_scorer": "linear_probe"}}},
+        )
+        assert auto_probe.model_extra is not None
+        self.assertEqual(
+            auto_probe.model_extra["modifier"]["GatedLoRA"]["threshold_max"],
+            0.60,
+        )
+
         fast_settings, fast_surg = build_recipe_settings("fast", "org/model")
         self.assertEqual(
             fast_settings.modifiers[0].plugin, "heathen.modifiers.leace.LEACE"
@@ -459,6 +505,7 @@ class BuildRecipeSettingsTests(unittest.TestCase):
         }
 
         for recipe_name in (
+            "auto",
             "zero-tax",
             "balanced",
             "fast",
@@ -923,6 +970,93 @@ class RecommendTrialTests(unittest.TestCase):
             recommend_trial([], min_coherence=1.2)
         with self.assertRaises(ValueError):
             recommend_trial([], min_coherence=float("nan"))
+
+
+class MainAutoSubcommandDispatchTests(unittest.TestCase):
+    def test_dispatch_fast_subcommand_auto_preserves_exit_codes(self) -> None:
+        from heathen.main import _dispatch_fast_subcommand
+
+        for expected_code in (0, 2, 1):
+            seen_argv: list[list[str]] = []
+
+            def fake_run_auto_cli(
+                argv: list[str], *, _code: int = expected_code
+            ) -> int:
+                seen_argv.append(list(argv))
+                return _code
+
+            fake_mod = SimpleNamespace(run_auto_cli=fake_run_auto_cli)
+            with (
+                self.subTest(exit_code=expected_code),
+                patch.dict(sys.modules, {"heathen.auto": fake_mod}),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                _dispatch_fast_subcommand(
+                    ["auto", "Qwen/Qwen3-8B", "--plan-only", "--json"]
+                )
+            self.assertEqual(ctx.exception.code, expected_code)
+            self.assertEqual(seen_argv, [["Qwen/Qwen3-8B", "--plan-only", "--json"]])
+
+    def test_top_level_auto_dispatch_skips_ml_imports_and_preserves_exit_code(
+        self,
+    ) -> None:
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = {**os.environ, "PYTHONPATH": src_dir, "PYTHONDONTWRITEBYTECODE": "1"}
+        for expected_code in (0, 2, 1):
+            with self.subTest(exit_code=expected_code):
+                script = (
+                    "import sys, types\n"
+                    "fake = types.ModuleType('heathen.auto')\n"
+                    "def run_auto_cli(argv):\n"
+                    "    assert argv == ['org/model', '--plan-only'], argv\n"
+                    "    assert 'torch' not in sys.modules, 'torch imported too early'\n"
+                    "    assert 'transformers' not in sys.modules, 'transformers imported too early'\n"
+                    f"    return {expected_code}\n"
+                    "fake.run_auto_cli = run_auto_cli\n"
+                    "sys.modules['heathen.auto'] = fake\n"
+                    "sys.argv = ['heathen', 'auto', 'org/model', '--plan-only']\n"
+                    "import heathen.main\n"
+                )
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    expected_code,
+                    f"stderr={result.stderr!r} stdout={result.stdout!r}",
+                )
+
+    def test_cli_help_lists_auto_and_skips_ml_imports(self) -> None:
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = {**os.environ, "PYTHONPATH": src_dir, "PYTHONDONTWRITEBYTECODE": "1"}
+        script = (
+            "import sys\n"
+            "sys.argv = ['heathen', '--help']\n"
+            "try:\n"
+            "    import heathen.main\n"
+            "except SystemExit as exc:\n"
+            "    assert 'torch' not in sys.modules, 'torch imported on --help'\n"
+            "    raise SystemExit(exc.code)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("usage: heathen", result.stdout)
+        self.assertIn("heathen auto", result.stdout)
+        self.assertIn("heathen studio", result.stdout)
+        self.assertIn("heathen serve", result.stdout)
+        self.assertIn("heathen recipes", result.stdout)
 
 
 if __name__ == "__main__":

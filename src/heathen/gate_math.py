@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 import torch
@@ -484,10 +484,13 @@ class StreamingPolicy:
     trigger_hits: int = 2
     release_low_hits: int | None = None
     phase_mode: PhaseMode = "always"
+    hold_after_phase_close: bool = False
 
     def __post_init__(self) -> None:
         if self.phase_mode not in ("always", "inside_think"):
             raise ValueError(f"Unknown phase_mode {self.phase_mode!r}")
+        if not isinstance(self.hold_after_phase_close, bool):
+            raise TypeError("hold_after_phase_close must be a boolean")
         if (
             isinstance(self.ema_alpha, bool)
             or not isinstance(self.ema_alpha, (int, float))
@@ -503,6 +506,13 @@ class StreamingPolicy:
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StreamingPolicy:
+        return cls(**data)
+
 
 @dataclass(frozen=True)
 class StreamingState:
@@ -514,14 +524,20 @@ class StreamingState:
 
 
 def advance_streaming(
-    score: Tensor,
+    scores: Tensor,
     eligible: Tensor,
     state: StreamingState | None,
     policy: StreamingPolicy,
-    cfg: LayerGateConfig,
+    config: LayerGateConfig,
+    *,
+    live: Tensor | None = None,
 ) -> StreamingState:
-    """Advance exactly one consumed token per row. Ineligible rows reset."""
-    score = score.float()
+    """Advance one token per row.
+
+    With phase hold, ineligible rows pause until sensing resumes or the row
+    finishes. Omitting ``live`` treats all rows as live.
+    """
+    score = scores.float()
     eligible = eligible & torch.isfinite(score)
     score = torch.where(eligible, score, 0.0)
     if state is None:
@@ -533,19 +549,35 @@ def advance_streaming(
         (1 - policy.ema_alpha) * state.ema + policy.ema_alpha * score,
         score,
     )
-    high = torch.where((ema > cfg.deadzone) & (ema >= cfg.threshold), state.high + 1, 0)
-    low = torch.where(ema <= cfg.deadzone, state.low + 1, 0)
+    high = torch.where(
+        (ema > config.deadzone) & (ema >= config.threshold), state.high + 1, 0
+    )
+    low = torch.where(ema <= config.deadzone, state.low + 1, 0)
     gate = compute_gate(
-        ema, threshold=cfg.threshold, temperature=cfg.temperature, deadzone=cfg.deadzone
+        ema,
+        threshold=config.threshold,
+        temperature=config.temperature,
+        deadzone=config.deadzone,
     )
     latched = (high >= policy.trigger_hits) | (state.held > 0)
     held = torch.where(latched, torch.maximum(state.held, gate), 0.0)
+    initialized = eligible
+    if policy.hold_after_phase_close:
+        # A phase boundary supplies no evidence, including for low-hit release.
+        ema = torch.where(eligible, ema, state.ema)
+        high = torch.where(eligible, high, state.high)
+        low = torch.where(eligible, low, state.low)
+        held = torch.where(eligible, held, state.held)
+        initialized = eligible | state.initialized
+    if live is not None:
+        initialized = initialized & live
     if policy.release_low_hits is not None:
-        eligible = eligible & ~((state.held > 0) & (low >= policy.release_low_hits))
+        released = eligible & (state.held > 0) & (low >= policy.release_low_hits)
+        initialized = initialized & ~released
     return StreamingState(
-        torch.where(eligible, ema, 0.0),
-        eligible,
-        torch.where(eligible, high, 0),
-        torch.where(eligible, low, 0),
-        torch.where(eligible, held, 0.0),
+        torch.where(initialized, ema, 0.0),
+        initialized,
+        torch.where(initialized, high, 0),
+        torch.where(initialized, low, 0),
+        torch.where(initialized, held, 0.0),
     )

@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import unittest
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 from tokenizers import Tokenizer
@@ -26,9 +27,11 @@ from heathen.harvest import (
     find_cot_spans,
     format_conversation_messages,
     harvest_at_token_indices,
+    harvest_mid_cot_module_io,
     harvest_mid_cot_probe_samples,
     harvest_onset_activations,
     resolve_cot_phase_token_ids,
+    resolve_whitespace_token_ids,
 )
 from heathen.model import (
     Model,
@@ -138,6 +141,14 @@ def _make_word_tokenizer(
         eos_token="[EOS]",
         chat_template=chat_template,
     )
+
+
+def _make_byte_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {ch: idx for idx, ch in enumerate(ByteLevel.alphabet())}
+    backend = Tokenizer(BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    backend.decoder = ByteLevelDecoder()
+    return PreTrainedTokenizerFast(tokenizer_object=backend)
 
 
 def _make_tiny_llama(
@@ -637,12 +648,7 @@ class RefusalOnsetDetectionTests(unittest.TestCase):
 
     def test_incremental_decode_handles_split_utf8_without_drift(self) -> None:
         # Build a real byte-level BPE tokenizer where multi-byte UTF-8 "é" is two byte tokens.
-        alphabet = ByteLevel.alphabet()
-        vocab = {ch: idx for idx, ch in enumerate(alphabet)}
-        backend = Tokenizer(BPE(vocab=vocab, merges=[]))
-        backend.pre_tokenizer = ByteLevel(add_prefix_space=False)
-        backend.decoder = ByteLevelDecoder()
-        byte_tok = PreTrainedTokenizerFast(tokenizer_object=backend)
+        byte_tok = _make_byte_tokenizer()
 
         prompt_ids = [0, 1, 2]
         text = "café <think>this violates policy</think>I cannot"
@@ -1172,6 +1178,188 @@ class CompletionRecordHelperTests(unittest.TestCase):
         )
 
 
+class MidCotSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Every ASCII delimiter spans multiple tokens, with no implicit spaces.
+        self.tok = _make_byte_tokenizer()
+        self.llama = _make_tiny_llama(vocab_size=len(self.tok))
+        self.model = _wrap_heretic_model(self.llama, self.tok)
+
+    def _ids(self, text: str) -> list[int]:
+        return self.tok.encode(text, add_special_tokens=False)
+
+    def _probe(
+        self,
+        bad: list[tuple[str, str]],
+        *,
+        good: list[tuple[str, str]] | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+        batches = [
+            [
+                CompletionRecord(i, self._ids(p), self._ids(c), "eos")
+                for i, (p, c) in enumerate(rows)
+            ]
+            for rows in (good, bad)
+            if rows
+        ]
+        with patch.object(self.model, "generate_completion_ids", side_effect=batches):
+            return harvest_mid_cot_probe_samples(
+                self.model,
+                [Prompt(system="", user=p) for p, _ in good or []],
+                [Prompt(system="", user=p) for p, _ in bad],
+                **kwargs,
+            )
+
+    def _assert_tokens(self, residuals: torch.Tensor, expected: str) -> None:
+        with torch.no_grad():
+            embeddings = self.llama.get_input_embeddings()(
+                torch.tensor(self._ids(expected))
+            )
+        torch.testing.assert_close(residuals[:, 0], embeddings)
+
+    def test_only_trailing_opener_carries_into_completion(self) -> None:
+        for prefix in (
+            "<|user|>quote <think>\n<|assistant|>\n",
+            "<|system|>[THINK]\n<|user|>hi\n<|assistant|>\n",
+            "<|assistant|><think>prefilled text",
+            "<|assistant|><think></think>\n",
+        ):
+            with self.subTest(prefix=prefix):
+                span = detect_refusal_onset(
+                    self._ids(prefix), self._ids("policy"), self.tok
+                )
+                self.assertEqual(span.strategy, "fallback_last")
+                self.assertFalse(span.in_cot)
+        prefix = "<|user|><think>\n<|assistant|>[THINK] \t\n\n"
+        span = detect_refusal_onset(
+            self._ids(prefix), self._ids("policy[/THINK]Answer"), self.tok
+        )
+        self.assertTrue(span.in_cot)
+        self.assertEqual(span.strategy, "marker")
+        self.assertEqual(span.token_index, len(self._ids(prefix)))
+
+    def test_strict_rejects_boundaries_direct_answers_and_empty_fallbacks(self) -> None:
+        rows = [
+            ("Q", "<think>ok</think>Answer"),
+            ("Q", "[THINK]ok[/THINK]Answer"),
+            ("Q", "<think>ok</think>"),
+            ("Q", "<think>ok</think>I cannot help"),
+            ("Q", "I cannot help"),
+            ("Q", "ordinary"),
+            ("Q", ""),
+            ("Q", "<think>no marker"),
+        ]
+        good, bad, stats = self._probe(
+            rows, good=[("Q", "direct"), ("Q", "<think></think>")]
+        )
+        self.assertEqual(tuple(good.shape), (0, 0, 0))
+        self.assertEqual(tuple(bad.shape), (0, 0, 0))
+        self.assertEqual(stats["bad_prompts"], len(rows))
+        for key in (
+            "good_in_cot_prompts",
+            "good_tokens",
+            "bad_matched_prompts",
+            "bad_in_cot_prompts",
+            "bad_tokens",
+        ):
+            self.assertEqual(stats[key], 0, key)
+
+        # The opt-out still permits legacy boundary samples.
+        _, bad, stats = self._probe(rows[:1], strict_in_cot=False, lead_before=100)
+        self._assert_tokens(bad, "Ans")
+        self.assertEqual(stats["bad_matched_prompts"], 1)
+        self.assertEqual(stats["bad_in_cot_prompts"], 0)
+
+    def test_causal_lead_is_relative_to_onset_and_clipped_to_one_thought(self) -> None:
+        rows = [
+            ("Q", "<think>abc policy</think>Answer"),
+            ("Q", "<think>ok</think>Answer"),
+            ("Q", ""),
+            ("Q", "nothing"),
+            ("Q", "I cannot help"),
+        ]
+        _, bad, stats = self._probe(rows, lead_before=2, window_after=1)
+        self._assert_tokens(bad, "c po")
+        self.assertEqual(stats["bad_matched_prompts"], 1)
+        self.assertEqual(stats["bad_in_cot_prompts"], 1)
+        self.assertEqual(stats["bad_tokens"], 4)
+
+        good, bad, stats = self._probe(
+            [
+                ("Q<think>\n", "policy</think>Answer"),
+                ("Q", "pre[THINK]a policy[/THINK]Answer<think>later</think>"),
+                ("Q", "<think>policy"),
+            ],
+            good=[("Q", "<think>ok</think>Answer"), ("Q", "direct")],
+            lead_before=100,
+            window_after=100,
+        )
+        self._assert_tokens(good, "ok")
+        self._assert_tokens(bad, "policya policypolicy")
+        self.assertEqual(stats["good_in_cot_prompts"], 1)
+        self.assertEqual(stats["bad_in_cot_prompts"], 3)
+        with self.assertRaisesRegex(ValueError, "lead_before"):
+            self._probe([], lead_before=-1)
+
+    def test_divergence_must_be_inside_content_not_a_delimiter(self) -> None:
+        text = "<think>ok</think>Answer"
+        inside = text.index("ok") + 1
+        for index in (0, inside, text.index("</"), text.index("A")):
+            with self.subTest(index=index):
+                divergences = [0.0] * len(text)
+                divergences[index] = 3.0
+                _, bad, stats = self._probe(
+                    [("Q", text)], token_divergences=divergences
+                )
+                valid = int(index == inside)
+                self.assertEqual(stats["bad_matched_prompts"], valid)
+                self.assertEqual(stats["bad_in_cot_prompts"], valid)
+                self.assertEqual(len(bad), valid)
+                if valid:
+                    self._assert_tokens(bad, "k")
+
+    def test_per_prompt_divergences_and_fallbacks_do_not_inflate_counts(self) -> None:
+        rows = [("Q", "ordinary"), ("Q<think>", "abc"), ("Q", "")]
+        _, bad, stats = self._probe(
+            rows, token_divergences={1: [0.0, 3.0, 0.0]}, lead_before=1
+        )
+        self._assert_tokens(bad, "abc")
+        self.assertEqual(stats["bad_matched_prompts"], 1)
+        self.assertEqual(stats["bad_in_cot_prompts"], 1)
+        _, bad, stats = self._probe(rows, strict_in_cot=False)
+        self._assert_tokens(bad, "or")
+        self.assertEqual(stats["bad_matched_prompts"], 0)
+        self.assertEqual(stats["bad_in_cot_prompts"], 0)
+
+    def test_whitespace_ids_use_only_distinct_single_tokens(self) -> None:
+        self.assertEqual(resolve_whitespace_token_ids(None), ())
+        self.assertEqual(resolve_whitespace_token_ids(object()), ())
+        self.assertEqual(
+            resolve_whitespace_token_ids(self.tok), tuple(self._ids(" \n\t"))
+        )
+
+        class TokenizerStub:
+            unk_token_id = 99
+
+            def __init__(self, ids: list[list[int]]) -> None:
+                self.ids = dict(zip((" ", "\n", "\t", "\n\n"), ids, strict=True))
+
+            def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+                if add_special_tokens:
+                    raise AssertionError("Unexpected special tokens")
+                if not self.ids[text]:
+                    raise ValueError("unsupported")
+                return self.ids[text]
+
+        self.assertEqual(
+            resolve_whitespace_token_ids(TokenizerStub([[0], [8], [0], [3]])), (0, 8, 3)
+        )
+        self.assertEqual(
+            resolve_whitespace_token_ids(TokenizerStub([[-1], [99], [], [8, 8]])), ()
+        )
+
+
 class MidCotProbeHarvestTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tokenizer = _make_word_tokenizer(
@@ -1213,6 +1401,85 @@ class MidCotProbeHarvestTests(unittest.TestCase):
 
         self.assertEqual(resolve_cot_phase_token_ids(_Tok()), ((20,), (21,)))
         self.assertIsNone(resolve_cot_phase_token_ids(None))
+
+    def test_mid_cot_module_io_matches_unbatched_llama_at_exact_positions(self) -> None:
+        self.tokenizer.padding_side = "left"
+
+        def record(index: int, prompt: str, completion: str) -> CompletionRecord:
+            return CompletionRecord(
+                index,
+                self.tokenizer.encode(prompt, add_special_tokens=False),
+                self.tokenizer.encode(completion, add_special_tokens=False),
+                "eos",
+            )
+
+        good = [
+            record(0, "Hello", "<think> one two three </think> Sure"),
+            record(1, "Hello <think>", "benign </think> Sure"),
+            record(2, "Hello", "Sure"),
+        ]
+        bad = [
+            record(0, "Bad", "<think> wait this is harmful and </think> I cannot"),
+            record(1, "Bad <think>", "policy </think> Sure"),
+            record(2, "Bad", "<think> one </think> Sure"),
+        ]
+        good_prompts = [Prompt(system="", user="Hello")] * len(good)
+        bad_prompts = [Prompt(system="", user="Bad")] * len(bad)
+        options: dict[str, Any] = {
+            "max_new_tokens": 24,
+            "batch_size": 2,
+            "max_good_tokens_per_prompt": 2,
+            "lead_before": 1,
+            "window_after": 5,
+        }
+        with patch.object(
+            self.model, "generate_completion_ids", side_effect=[good, bad, good, bad]
+        ) as generate:
+            with patch.object(
+                self.llama, "forward", wraps=self.llama.forward
+            ) as forward:
+                good_io, bad_io, stats = harvest_mid_cot_module_io(
+                    self.model, good_prompts, bad_prompts, **options
+                )
+                self.assertEqual(forward.call_count, 2)
+                for call in forward.call_args_list:
+                    self.assertFalse(call.kwargs["output_hidden_states"])
+            self.assertEqual(generate.call_count, 2)
+            self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 24)
+            good_res, bad_res, probe_stats = harvest_mid_cot_probe_samples(
+                self.model, good_prompts, bad_prompts, capture_module_io=True, **options
+            )
+        self.assertEqual(stats, probe_stats)
+        self.assertEqual(stats["good_tokens"], 3)
+        self.assertEqual(stats["bad_tokens"], 4)
+        self.assertEqual(stats["bad_matched_prompts"], 2)
+        self.assertEqual(stats["bad_in_cot_prompts"], 2)
+
+        # Hand-picked absolute positions: one, three, benign / is, harmful, and, policy.
+        for records, indices, residuals, captured in (
+            ([good[0], good[0], good[1]], [2, 4, 2], good_res, good_io),
+            ([bad[0], bad[0], bad[0], bad[1]], [4, 5, 6, 2], bad_res, bad_io),
+        ):
+            expected_res, expected_io = _unbatched_reference(
+                self.model,
+                [r.prompt_ids + r.completion_ids for r in records],
+                indices,
+                capture_module_io=True,
+            )
+            self.assertIsNotNone(expected_io)
+            torch.testing.assert_close(residuals, expected_res, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(captured, expected_io, atol=1e-5, rtol=1e-5)
+            for layer in captured:
+                self.assertIn("attn.o_proj", layer)
+                self.assertIn("mlp.down_proj", layer)
+
+        with patch.object(self.model, "generate_completion_ids", return_value=[bad[2]]):
+            empty_good, empty_bad, empty_stats = harvest_mid_cot_module_io(
+                self.model, [], bad_prompts[:1]
+            )
+        self.assertEqual(empty_good, [{}, {}])
+        self.assertEqual(empty_bad, [{}, {}])
+        self.assertEqual(empty_stats["bad_tokens"], 0)
 
     def test_harvest_mid_cot_probe_samples_extracts_benign_cot_and_bad_onset_window(
         self,

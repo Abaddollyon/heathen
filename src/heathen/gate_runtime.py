@@ -146,6 +146,7 @@ class _Plan:
     prompt: bool
     phase_open_ids: tuple[int, ...]
     phase_close_ids: tuple[int, ...]
+    phase_whitespace_ids: tuple[int, ...] | None
 
 
 def _ids(values: Sequence[int] | None) -> tuple[int, ...]:
@@ -177,13 +178,15 @@ class _Phase:
         ids: Tensor,
         opening: tuple[int, ...],
         closing: tuple[int, ...],
-        whitespace: tuple[int, ...] = _QWEN_WHITESPACE,
+        whitespace: tuple[int, ...] | None = None,
         mask: Tensor | None = None,
     ):
         self.open = ids.new_tensor(opening)
         self.close = ids.new_tensor(closing)
         self.tail = ids.new_full((len(ids), max(len(opening), len(closing))), -1)
         # Match only the final non-whitespace suffix, never an earlier opener.
+        if whitespace is None:
+            whitespace = _QWEN_WHITESPACE
         whitespace = tuple(t for t in whitespace if t not in (opening[-1], closing[-1]))
         valid = ~torch.isin(ids, ids.new_tensor(whitespace))
         if mask is not None:
@@ -262,7 +265,7 @@ class GateRun:
         prompt_lengths: Sequence[int] | None,
         opening: tuple[int, ...],
         closing: tuple[int, ...],
-        whitespace: tuple[int, ...] = _QWEN_WHITESPACE,
+        whitespace: tuple[int, ...] | None = None,
     ):
         self.request_id = request_id if request_id is not None else uuid4().hex
         self._stack = stack
@@ -292,6 +295,8 @@ class GateRun:
                 raise RuntimeError("Attach GateStack before entering a request")
             if not self._open and not self._close:
                 self._open, self._close = plan.phase_open_ids, plan.phase_close_ids
+            if self._whitespace is None:
+                self._whitespace = plan.phase_whitespace_ids
             if plan.inside_think and (
                 not self._open or not self._close or self._open == self._close
             ):
@@ -472,7 +477,7 @@ class GateStack:
                 c.gate_mode,
                 c.sensor_layer,
                 c.gate_scorer,
-                asdict(c.streaming_policy),
+                c.streaming_policy.to_dict(),
                 [(i, asdict(cfg)) for i, cfg in sorted(c.layer_configs.items())],
             )
             for name, c in self._controllers.items()
@@ -573,7 +578,7 @@ class GateStack:
     ) -> GateRun:
         """Bind one stream, preferring explicit or saved markers over tokenizer defaults.
 
-        For ID-only calls, pass phase_whitespace_ids for non-Qwen vocabularies.
+        Whitespace precedence is request, saved metadata, tokenizer, then Qwen.
         """
         plan = self._plan
         if (
@@ -588,7 +593,7 @@ class GateStack:
             ):
                 phase_open_ids = tokenizer.encode("<think>", add_special_tokens=False)
                 phase_close_ids = tokenizer.encode("</think>", add_special_tokens=False)
-            if phase_whitespace_ids is None:
+            if phase_whitespace_ids is None and plan.phase_whitespace_ids is None:
                 phase_whitespace_ids = sorted(
                     {
                         token
@@ -603,9 +608,7 @@ class GateStack:
             prompt_lengths,
             _ids(phase_open_ids),
             _ids(phase_close_ids),
-            _ids(phase_whitespace_ids)
-            if phase_whitespace_ids is not None
-            else _QWEN_WHITESPACE,
+            _ids(phase_whitespace_ids) if phase_whitespace_ids is not None else None,
         )
 
     def make_stopping_criteria(
@@ -707,7 +710,12 @@ class GateStack:
         writers: dict[nn.Module, list[_Writer]] = {}
         snapshots: list[GatedDeltaSpec] = []
         markers: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
+        whitespace: tuple[int, ...] | None = None
         config = getattr(root, "config", None)
+        text_cfg = getattr(config, "text_config", None) or config
+        width = getattr(text_cfg, "hidden_size", None) or getattr(
+            config, "hidden_size", None
+        )
         for name, controller in self._controllers.items():
             if (
                 controller.token_mode == "streaming"
@@ -719,6 +727,18 @@ class GateStack:
                     if not opening or not closing or opening == closing:
                         raise ValueError("Invalid phase markers in gate metadata")
                     markers.add((opening, closing))
+                if "phase_whitespace_ids" in controller.metadata:
+                    raw = controller.metadata["phase_whitespace_ids"]
+                    if not isinstance(raw, (list, tuple)):
+                        raise ValueError(
+                            "phase_whitespace_ids requires a sequence of non-negative integer token IDs"
+                        )
+                    ids = _ids(raw)
+                    if whitespace is not None and set(whitespace) != set(ids):
+                        raise ValueError(
+                            "Incompatible phase_whitespace_ids across gates"
+                        )
+                    whitespace = ids
             if len(markers) > 1:
                 raise ValueError("Incompatible thought phase markers across gates")
             for key, attr in (
@@ -743,7 +763,6 @@ class GateStack:
                 model, inner, layers, target_modules, allow_adapter_mismatch
             )
             for idx, bank in controller.condition_vectors.items():
-                width = getattr(config, "hidden_size", None)
                 if width is not None and bank.shape[1] != width:
                     raise ValueError(f"Condition width mismatch for layer {idx}")
                 device = _device(layers[idx])
@@ -802,6 +821,7 @@ class GateStack:
                 c.token_mode == "last_prompt_token" for c in self._controllers.values()
             ),
             *next(iter(markers), ((), ())),
+            whitespace,
         )
         return plan, snapshots
 
@@ -897,17 +917,19 @@ class GateStack:
             if name in state.streaming and running is not None:
                 raise RuntimeError("Streaming sensor ran twice in one decode step")
             assert state.finished is not None
-            eligible = ~state.finished
+            live = (~state.finished).to(hidden.device)
+            eligible = live
             if probe.policy.phase_mode == "inside_think":
                 assert state.phase is not None
-                eligible = eligible & state.phase.active
+                eligible = live & state.phase.active.to(hidden.device)
             score = probe.score(hidden[:, 0])
             updated = advance_streaming(
                 score,
-                eligible.to(hidden.device),
+                eligible,
                 state.streaming.get(name),
                 probe.policy,
                 probe.config,
+                live=live,
             )
             state.streaming[name] = updated
             return updated.held[:, None, None], score

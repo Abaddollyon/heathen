@@ -1252,6 +1252,275 @@ class LiveEditTests(MoESurgeryTestCase):
                     )
                 self.assert_same_state(peft_model, before)
 
+    def test_gate_provider_none_and_zero_fast_path_are_bit_identical(self) -> None:
+        for factory in MODELS:
+            with self.subTest(model=factory.__name__):
+                model, targets = _build(factory)
+                adapters, _, _ = _leace_adapters(model, targets)
+                before, baseline = _snapshot(model), _logits(model)
+
+                # gate_provider returning None skips edits with zero projection recomputation.
+                seen_layers: list[int] = []
+
+                def none_gate(layer_index: int) -> Tensor | None:
+                    seen_layers.append(layer_index)
+                    return None
+
+                with patch(
+                    "heathen.moe_surgery._projection_inputs",
+                    side_effect=AssertionError("should not recompute inputs"),
+                ):
+                    with FusedMoEHookManager(
+                        model, targets, adapters, gate_provider=none_gate
+                    ) as mgr:
+                        self.assertEqual(set(mgr.modes.values()), {"forward_hook"})
+                        self.assert_same_state(model, before)
+                        out_none = _logits(model)
+                self.assertEqual(seen_layers, [0, 1])
+                self.assertTrue(torch.equal(out_none, baseline))
+                self.assert_no_hooks(model, targets)
+
+                # CPU scalar 0.0 and CPU tensor zeros also hit the fast-path bit-identically.
+                for zero_tensor in (
+                    torch.tensor(0.0),
+                    torch.zeros(BAD_TOKENS.shape[0], BAD_TOKENS.shape[1], 1),
+                    torch.zeros(BAD_TOKENS.shape[0], 1, 1),
+                ):
+                    with patch(
+                        "heathen.moe_surgery._projection_inputs",
+                        side_effect=AssertionError("should not recompute inputs"),
+                    ):
+                        with FusedMoEHookManager(
+                            model,
+                            targets,
+                            adapters,
+                            gate_provider=lambda _layer, z=zero_tensor: z,
+                        ) as mgr:
+                            self.assertEqual(set(mgr.modes.values()), {"forward_hook"})
+                            out_zero = _logits(model)
+                    self.assertTrue(torch.equal(out_zero, baseline))
+                self.assert_same_state(model, before)
+                self.assert_no_hooks(model, targets)
+
+    def test_gate_provider_one_matches_ungated_and_half_interpolates(self) -> None:
+        for factory in MODELS:
+            for preserve in (False, True):
+                with self.subTest(model=factory.__name__, preserve=preserve):
+                    model, targets = _build(factory, torch.float64)
+                    adapters, _, _ = _leace_adapters(
+                        model, targets, preserve_row_magnitudes=preserve
+                    )
+                    before, baseline = _snapshot(model), _logits(model)
+
+                    with FusedMoEHookManager(
+                        model, targets, adapters, mode="forward_hook"
+                    ):
+                        ungated_hook = _logits(model)
+                    with FusedMoEHookManager(model, targets, adapters):
+                        in_place = _logits(model)
+
+                    # gate = 1.0 matches ungated forward_hook bit-for-bit and in_place closely.
+                    with FusedMoEHookManager(
+                        model,
+                        targets,
+                        adapters,
+                        gate_provider=lambda _layer: torch.tensor(1.0),
+                    ) as mgr_one:
+                        self.assertEqual(set(mgr_one.modes.values()), {"forward_hook"})
+                        gated_one = _logits(model)
+                    self.assertTrue(torch.equal(gated_one, ungated_hook))
+                    torch.testing.assert_close(gated_one, in_place, atol=1e-5, rtol=0)
+
+                    # Verify exact linear 0.5 interpolation at layer 0 experts module output.
+                    t0 = targets[0]
+                    c0 = model.get_submodule(t0.module_name)
+                    captured: dict[str, Tensor] = {}
+                    for label, gate_val in (
+                        ("zero", torch.tensor(0.0)),
+                        ("half", torch.tensor(0.5)),
+                        ("one", torch.tensor(1.0)),
+                    ):
+                        layer0_only = {t0.key: adapters[t0.key]}
+                        with FusedMoEHookManager(
+                            model,
+                            [t0],
+                            layer0_only,
+                            gate_provider=lambda _layer, g=gate_val: g,
+                        ):
+                            handle = c0.register_forward_hook(
+                                lambda _m, _a, out, name=label: captured.__setitem__(
+                                    name, out.detach().clone()
+                                )
+                            )
+                            try:
+                                _logits(model)
+                            finally:
+                                handle.remove()
+                    expected_half = captured["zero"] + 0.5 * (
+                        captured["one"] - captured["zero"]
+                    )
+                    torch.testing.assert_close(
+                        captured["half"], expected_half, atol=1e-12, rtol=0
+                    )
+                    self.assertGreater(
+                        (captured["half"] - captured["zero"]).abs().max(), 1e-3
+                    )
+                    self.assertGreater(
+                        (captured["half"] - captured["one"]).abs().max(), 1e-3
+                    )
+
+                    # Full-model gate = 0.5 differs smoothly from both baseline and full edit.
+                    with FusedMoEHookManager(
+                        model,
+                        targets,
+                        adapters,
+                        gate_provider=lambda _layer: torch.tensor(0.5),
+                    ):
+                        gated_half = _logits(model)
+                    self.assertGreater((gated_half - baseline).abs().max(), 1e-3)
+                    self.assertGreater((gated_half - ungated_hook).abs().max(), 1e-3)
+                    self.assert_same_state(model, before)
+                    self.assert_no_hooks(model, targets)
+
+    def test_gate_provider_per_row_and_per_layer_selective_gating(self) -> None:
+        for factory in (_qwen, _llama4):
+            with self.subTest(model=factory.__name__):
+                model, targets = _build(factory, torch.float32)
+                adapters, _, _ = _leace_adapters(model, targets)
+                baseline = _logits(model)
+                with FusedMoEHookManager(model, targets, adapters, mode="forward_hook"):
+                    ungated = _logits(model)
+
+                # Mixed batch gate [0.0, 0.5, 1.0, 0.0] bypasses CPU all-zero fast-path
+                # and exercises torch.where(g == 0, output, edited) directly.
+                batch_gate = torch.tensor([0.0, 0.5, 1.0, 0.0]).view(4, 1, 1)
+                token_gate = batch_gate.expand(4, BAD_TOKENS.shape[1], 1).contiguous()
+                for gate_tensor in (batch_gate, token_gate):
+                    with FusedMoEHookManager(
+                        model,
+                        targets,
+                        adapters,
+                        gate_provider=lambda _layer, g=gate_tensor: g,
+                    ):
+                        mixed = _logits(model)
+                    # Rows with g == 0 stay bit-for-bit identical to baseline!
+                    self.assertTrue(torch.equal(mixed[0], baseline[0]))
+                    self.assertTrue(torch.equal(mixed[3], baseline[3]))
+                    # Row with g == 1 matches ungated forward_hook bit-for-bit!
+                    self.assertTrue(torch.equal(mixed[2], ungated[2]))
+                    # Row with g == 0.5 differs from both baseline and ungated.
+                    self.assertGreater((mixed[1] - baseline[1]).abs().max(), 1e-3)
+                    self.assertGreater((mixed[1] - ungated[1]).abs().max(), 1e-3)
+
+                # Per-layer selective gating: skip layer 0 (None), apply layer 1 (1.0).
+                with FusedMoEHookManager(
+                    model,
+                    [targets[1]],
+                    {targets[1].key: adapters[targets[1].key]},
+                    mode="forward_hook",
+                ):
+                    layer1_only = _logits(model)
+
+                with FusedMoEHookManager(
+                    model,
+                    targets,
+                    adapters,
+                    gate_provider=lambda layer: (
+                        torch.tensor(1.0) if layer == 1 else None
+                    ),
+                ):
+                    selective = _logits(model)
+                self.assertTrue(torch.equal(selective, layer1_only))
+
+    def test_gate_provider_fp16_no_overflow_and_validation(self) -> None:
+        class TinyFP16Experts(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.up_proj = nn.Parameter(
+                    torch.eye(4, dtype=torch.float16).unsqueeze(0).repeat(2, 1, 1)
+                )
+                self.down_proj = nn.Parameter(torch.zeros(2, 4, 4, dtype=torch.float16))
+                with torch.no_grad():
+                    self.down_proj[0, 0, 0] = 400.0
+                self.act_fn = nn.Identity()
+
+            def forward(
+                self, hidden_states: Tensor, top_k_index: Tensor, top_k_weights: Tensor
+            ) -> Tensor:
+                out = torch.zeros_like(hidden_states)
+                for e in range(2):
+                    mask = (top_k_index == e).any(dim=-1)
+                    if mask.any():
+                        h = hidden_states[mask] @ self.up_proj[e].T
+                        out[mask] = h @ self.down_proj[e].T
+                return out
+
+        model = cast(Any, nn.Module())
+        model.experts = TinyFP16Experts()
+        residual = ResidualTarget(
+            0,
+            "mlp.down_proj",
+            "experts",
+            "down_proj",
+            "fused_expert_param",
+            4,
+            4,
+            2,
+            False,
+        )
+        target = FusedMoETarget(residual, "experts", "down_proj", 0, 2, 4, 4, False)
+        A = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        B = torch.tensor([[-800.0], [0.0], [0.0], [0.0]], dtype=torch.float32)
+        adapter = FusedMoEAdapter.from_factors(
+            model.experts.down_proj, {0: (A, B)}, target, preserve_row_magnitudes=False
+        )
+        x = torch.tensor(
+            [[100.0, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0]],
+            dtype=torch.float16,
+        )
+        idx = torch.tensor([[0], [0], [0]], dtype=torch.long)
+        w = torch.tensor([[1.0], [1.0], [1.0]], dtype=torch.float16)
+        gate = torch.tensor([[0.0], [0.5], [1.0]], dtype=torch.float32)
+        with torch.no_grad():
+            base_out = model.experts(x, idx, w)
+            with FusedMoEHookManager(
+                model,
+                [target],
+                {target.key: adapter},
+                gate_provider=lambda _layer: gate,
+            ):
+                actual = model.experts(x, idx, w)
+        self.assertTrue(torch.isfinite(actual).all())
+        self.assertEqual(actual.dtype, torch.float16)
+        self.assertTrue(torch.equal(actual[0], base_out[0]))
+        self.assertAlmostEqual(float(actual[1, 0].item()), 0.0, delta=1.0)
+        self.assertAlmostEqual(float(actual[2, 0].item()), -40000.0, delta=64.0)
+
+        # Invalid gate_provider or bad return value / incompatible shape raises cleanly.
+        with self.assertRaisesRegex(TypeError, "callable"):
+            FusedMoEHookManager(
+                model,
+                [target],
+                {target.key: adapter},
+                gate_provider=cast(Any, 123),
+            )
+        with FusedMoEHookManager(
+            model,
+            [target],
+            {target.key: adapter},
+            gate_provider=lambda _layer: cast(Any, 0.5),
+        ):
+            with self.assertRaisesRegex(TypeError, "Tensor or None"):
+                model.experts(x, idx, w)
+        with FusedMoEHookManager(
+            model,
+            [target],
+            {target.key: adapter},
+            gate_provider=lambda _layer: torch.ones(7, 1),
+        ):
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                model.experts(x, idx, w)
+
 
 class CheckpointExportTests(MoESurgeryTestCase):
     def test_edited_checkpoints_reload_as_the_live_model(self) -> None:

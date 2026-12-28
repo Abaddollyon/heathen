@@ -223,6 +223,8 @@ class SequenceKLDivergenceTests(unittest.TestCase):
         self.assertEqual(scorer.settings.top_k, 256)
         self.assertIsNone(scorer.settings.batch_size)
         self.assertEqual(scorer.settings.cached_replay, "auto")
+        self.assertFalse(scorer.settings.track_exact_match)
+        self.assertIsNone(scorer.last_exact_match_rate)
         self.assertEqual(
             scorer.settings.prompts,
             SingleDatasetSpecification(
@@ -1111,6 +1113,163 @@ class CachedSequenceKLRegressionTests(unittest.TestCase):
             (cand_late[0].logprobs[2] - base_late[0].logprobs[2]).abs().max().item(),
             1e-2,
         )
+
+    def test_track_exact_match_disabled_by_default_and_exact_1_0_on_inactive_cached(
+        self,
+    ) -> None:
+        model = _make_tiny_qwen3(seed=7)
+        records = [
+            CompletionRecord(0, [1, 7], [10, 11, 12], "max_new_tokens"),
+            CompletionRecord(1, [2, 3, 4], [14], "eos"),
+            CompletionRecord(2, [5, 6], [], "eos"),
+        ]
+        prompts = [Prompt(system="sys", user=f"benign-{i}") for i in range(3)]
+        ctrl = _make_prompt_latch_controller(model, trigger_token_id=9)
+
+        for top_k in (None, 8):
+            with self.subTest(top_k=top_k):
+                facade = _RealCachedModelFacade(model, records, batch_size=2)
+                ctx = FakeSeqContext(prompts, facade)
+                default_scorer = self._make_scorer(
+                    Settings(top_k=top_k, batch_size=2, cached_replay="always")
+                )
+                default_scorer.init(cast(Context, ctx))
+                self.assertIsNone(default_scorer.last_exact_match_rate)
+                default_scorer.get_score(cast(Context, ctx))
+                self.assertIsNone(default_scorer.last_exact_match_rate)
+
+                tracked_facade = _RealCachedModelFacade(model, records, batch_size=2)
+                tracked_ctx = FakeSeqContext(prompts, tracked_facade)
+                tracked = self._make_scorer(
+                    Settings(
+                        top_k=top_k,
+                        batch_size=2,
+                        cached_replay="always",
+                        track_exact_match=True,
+                    )
+                )
+                tracked.init(cast(Context, tracked_ctx))
+                self.assertIsNone(tracked.last_exact_match_rate)
+                self.assertEqual(tracked_facade.cached_calls, 1)
+                self.assertEqual(tracked_facade.teacher_forced_calls, 0)
+
+                ctrl.attach(model)
+                try:
+                    score = tracked.get_score(cast(Context, tracked_ctx))
+                finally:
+                    ctrl.detach()
+
+                self.assertTrue(tracked.last_used_cached_replay)
+                self.assertEqual(tracked_facade.cached_calls, 2)
+                self.assertEqual(tracked_facade.teacher_forced_calls, 0)
+                self.assertEqual(score.value, 0.0)
+                self.assertEqual(tracked.last_exact_match_rate, 1.0)
+
+    def test_track_exact_match_mixed_batch_strict_equality_and_nan(self) -> None:
+        # Mixed batch under cached_replay="always": row 0 fires, row 1 stays exact-zero,
+        # row 2 is empty (0 tokens, skipped from exact-match denominator).
+        model = _make_tiny_qwen3(seed=7)
+        records = [
+            CompletionRecord(0, [1, 8, 9], [10, 11, 12], "max_new_tokens"),
+            CompletionRecord(1, [1, 7], [10, 11], "eos"),
+            CompletionRecord(2, [2, 3], [], "eos"),
+        ]
+        prompts = [Prompt(system="sys", user=f"p{i}") for i in range(3)]
+        ctrl = _make_prompt_latch_controller(model, trigger_token_id=9)
+
+        for top_k in (None, 8):
+            with self.subTest(cached_top_k=top_k):
+                facade = _RealCachedModelFacade(model, records, batch_size=2)
+                ctx = FakeSeqContext(prompts, facade)
+                scorer = self._make_scorer(
+                    Settings(
+                        top_k=top_k,
+                        batch_size=2,
+                        cached_replay="always",
+                        track_exact_match=True,
+                    )
+                )
+                scorer.init(cast(Context, ctx))
+                ctrl.attach(model)
+                try:
+                    score = scorer.get_score(cast(Context, ctx))
+                finally:
+                    ctrl.detach()
+
+                self.assertGreater(score.value, 0.0)
+                self.assertEqual(scorer.last_exact_match_rate, 0.5)
+
+        # Strict torch.equal check: tiny 1e-6 perturbation counts as non-exact (not allclose).
+        tf_records = [
+            CompletionRecord(0, [1, 2], [3, 4], "eos"),
+            CompletionRecord(1, [1, 2], [5, 6], "eos"),
+        ]
+        tf_prompts = [Prompt(system="sys", user=f"tf-{i}") for i in range(2)]
+        base_logits = [
+            torch.tensor([[2.0, 1.0, 0.0, -1.0], [1.5, 0.5, -0.5, -1.5]]),
+            torch.tensor([[0.5, 1.5, 0.0, -1.0], [2.5, 0.0, -0.5, -1.0]]),
+        ]
+        tiny_delta = torch.zeros_like(base_logits[0])
+        tiny_delta[0, 0] = 1e-6
+        cand_half = [base_logits[0] + tiny_delta, base_logits[1].clone()]
+        cand_none = [base_logits[0] + tiny_delta, base_logits[1] + tiny_delta]
+        cand_nan = [
+            torch.full_like(base_logits[0], float("nan")),
+            torch.full_like(base_logits[1], float("nan")),
+        ]
+
+        for top_k in (None, 2):
+            with self.subTest(tf_top_k=top_k):
+                stub = StubSequenceModel(
+                    tf_records, [base_logits, cand_half, cand_none, cand_nan]
+                )
+                ctx = FakeSeqContext(tf_prompts, stub)
+                scorer = self._make_scorer(
+                    Settings(
+                        top_k=top_k,
+                        cached_replay="never",
+                        track_exact_match=True,
+                    )
+                )
+                scorer.init(cast(Context, ctx))
+                scorer.get_score(cast(Context, ctx))
+                self.assertEqual(scorer.last_exact_match_rate, 0.5)
+                scorer.get_score(cast(Context, ctx))
+                self.assertEqual(scorer.last_exact_match_rate, 0.0)
+                nan_score = scorer.get_score(cast(Context, ctx))
+                self.assertTrue(math.isnan(nan_score.value))
+                self.assertEqual(scorer.last_exact_match_rate, 0.0)
+
+    def test_cached_replay_always_never_mixes_uncached_baseline_with_cached_candidate(
+        self,
+    ) -> None:
+        model = _make_tiny_qwen3(seed=17)
+        records = [CompletionRecord(0, [1, 7], [10, 11], "max_new_tokens")]
+        prompts = [Prompt(system="sys", user="p0")]
+        facade = _RealCachedModelFacade(model, records, batch_size=1)
+        ctx = FakeSeqContext(prompts, facade)
+
+        # Even with plain non-gated HeathenSettings and no attached gate,
+        # cached_replay="always" forces cached replay on BOTH init() and get_score().
+        scorer = self._make_scorer(
+            Settings(top_k=None, cached_replay="always", track_exact_match=True)
+        )
+        scorer.init(cast(Context, ctx))
+        self.assertTrue(scorer._baseline_is_cached)
+        self.assertEqual(facade.cached_calls, 1)
+        self.assertEqual(facade.teacher_forced_calls, 0)
+
+        score = scorer.get_score(cast(Context, ctx))
+        self.assertTrue(scorer.last_used_cached_replay)
+        self.assertEqual(facade.cached_calls, 2)
+        self.assertEqual(facade.teacher_forced_calls, 0)
+        self.assertEqual(score.value, 0.0)
+        self.assertEqual(scorer.last_exact_match_rate, 1.0)
+
+        # Defensive guard: never silently mix an uncached baseline with cached_replay="always".
+        scorer._baseline_is_cached = False
+        with self.assertRaisesRegex(RuntimeError, "cached baseline"):
+            scorer.get_score(cast(Context, ctx))
 
 
 if __name__ == "__main__":
