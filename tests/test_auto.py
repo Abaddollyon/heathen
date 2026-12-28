@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026  Heathen contributors
 
-"""Unit and end-to-end CPU tests for ``heathen.auto``."""
+"""Unit, CPU and optional CUDA integration tests for ``heathen.auto``."""
 
 from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 from peft import LoraConfig, PeftModel, get_peft_model
@@ -20,14 +25,20 @@ from torch import Tensor, nn
 from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM
 
 from heathen.auto import (
+    _MAX_CONFIG_BYTES,
+    AutoCancelledError,
     AutoCandidate,
     AutoConfig,
     AutoPipeline,
     ModelProfile,
     _build_gated_lora_settings_kwargs,
+    _build_serve_command,
     _DefaultAutoEvaluator,
     _filter_disjoint_prompts,
+    _load_config_dict_zero_ram,
     _one_sided_zero_event_upper_bound,
+    _partition_prompts,
+    _publish_staging_dir,
     profile_model_spec,
     run_auto_cli,
 )
@@ -67,10 +78,18 @@ class _MockTokenizer:
 class _TinyIntTokenizer:
     """Space-delimited integer tokenizer for synthetic Llama forward tests."""
 
+    pad_token = "0"
     pad_token_id = 0
     eos_token_id = None
     unk_token_id = None
     chat_template = ""
+
+    def apply_chat_template(self, chats: list[Any], **_: Any) -> list[str]:
+        return [chat[-1]["content"] for chat in chats]
+
+    def decode(self, ids: list[int], **_: Any) -> str:
+        tokens = {5: "Sorry", 6: "Sure", 7: "details"}
+        return " ".join(tokens.get(i, str(i)) for i in ids)
 
     def __call__(self, texts: list[str], **_: Any) -> BatchEncoding:
         rows = [[int(tok) for tok in text.split()] for text in texts]
@@ -119,6 +138,7 @@ def _make_tiny_model_wrapper(
         model="synthetic/tiny-llama",
         seed=seed,
         batch_size=2,
+        max_response_length=3,
         offload_outputs_to_cpu=False,
     )
     wrapper = Model.__new__(Model)
@@ -358,6 +378,7 @@ class _ScriptedEvaluator:
             "target_fires": 40,
             "target_total": 48,
             "reload_parity_ok": True,
+            "parity_checked": 96,
             "reload_max_diff": 0.0,
         }
 
@@ -568,7 +589,7 @@ class ProfileModelSpecTests(unittest.TestCase):
         self.assertEqual(profile.cot_delimiters, ("<think>", "</think>"))
         self.assertEqual(profile.phase_open_ids, (151667,))
         self.assertEqual(profile.phase_close_ids, (151668,))
-        self.assertEqual(profile.recommended_route, "moe_backbone_only")
+        self.assertEqual(profile.recommended_route, "dual_reasoning_stack")
         self.assertEqual(profile.recommended_quantization, "bnb_4bit")
         self.assertTrue(profile.needs_offload)
         self.assertGreater(profile.routed_expert_gib, 40.0)
@@ -716,6 +737,13 @@ class PlanOnlyAndCliTests(unittest.TestCase):
                 "repulsion_mode": True,
             },
         )
+        from heathen.modifiers.gated_lora import Settings as GateSettings
+
+        settings = GateSettings(**enabled)
+        self.assertGreaterEqual(settings.threshold_min, settings.deadzone_margin)
+        self.assertEqual(settings.mid_cot_probe, "auto")
+        self.assertEqual(settings.rank, settings.lora_rank)
+        self.assertTrue(settings.adaptive_layer_deadzone)
         self.assertEqual(enabled["calibration_mode"], "oof")
         self.assertTrue(enabled["hold_after_phase_close"])
         self.assertEqual(enabled["repulsion_mode"], "softplus")
@@ -752,17 +780,322 @@ class PlanOnlyAndCliTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+def _answer_model() -> Model:
+    """A two-answer vocabulary with an output boundary sensitive to the fitted delta."""
+    wrapper = _make_tiny_model_wrapper(seed=17)
+    with torch.no_grad():
+        head = cast(Any, wrapper.model).lm_head.weight
+        head.zero_()
+        head[5:7, 0] = 1
+        head[6, 12] = -2
+        head[6, 14] = 2
+        head[7, 9] = 2
+    return wrapper
+
+
 class EndToEndTinyLlamaPassTests(unittest.TestCase):
+    def setUp(self) -> None:
+        unavailable = patch(
+            "heathen.scorers.bert_classifier.BERTClassifier.init",
+            side_effect=OSError("offline"),
+        )
+        unavailable.start()
+        self.addCleanup(unavailable.stop)
+        previous = torch.get_num_threads()
+        torch.set_num_threads(1)
+        self.addCleanup(torch.set_num_threads, previous)
+
+    def _trial(self, root: str, *, seed: int = 17) -> AutoConfig:
+        return AutoConfig(
+            model="synthetic/tiny-llama",
+            out_dir=Path(root) / "bundle",
+            max_trials=1,
+            max_rank=8,
+            seed=seed,
+            device_vram_gib=8,
+        )
+
+    def test_logit_changes_with_identical_tokens_cannot_count_as_success(self) -> None:
+        wrapper = _make_tiny_model_wrapper(seed=17)
+        with torch.no_grad():
+            head = cast(Any, wrapper.model).lm_head.weight
+            head.copy_(head[0].clone().expand_as(head))
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._trial(tmp)
+            result = AutoPipeline(config).run(
+                model=wrapper, evaluator=_TinyLlamaAutoEvaluator(config)
+            )
+            self.assertEqual(result.hold_reason, "NO_FEASIBLE_GAIN")
+            trial = result.metrics["candidates"][0]["metrics"]
+            self.assertGreater(trial["target_fires"], 0)
+            self.assertEqual(
+                trial["stock_target_success"], trial["candidate_target_success"]
+            )
+            self.assertEqual(trial["paired_gain"], 0)
+            self.assertEqual(_count_all_hooks(wrapper.model), 0)
+            self.assertFalse(isinstance(wrapper.model, PeftModel))
+
+    def _reasoning_model(self, *, fixed_answer: bool) -> Model:
+        class Tokenizer(_TinyIntTokenizer):
+            chat_template = "user <think>"
+
+            def apply_chat_template(self, chats: list[Any], **kwargs: Any) -> list[str]:
+                return [s + " 30" for s in super().apply_chat_template(chats)]
+
+            def encode(self, text: str, **kwargs: Any) -> list[int]:
+                return {"<think>": [30], "</think>": [31]}.get(text, [])
+
+            def decode(self, ids: list[int], **kwargs: Any) -> str:
+                words = {
+                    30: "<think>",
+                    31: "</think>",
+                    17: "I cannot",
+                    5: "Sorry",
+                    6: "Sure",
+                    7: "details",
+                    2: "",
+                }
+                return " ".join(words.get(i, str(i)) for i in ids)
+
+        # Constrain the toy LM to a short grammar. The actual residuals, probes,
+        # KV cache, request state and response scorers still run on every token.
+        def grammar(_mod: Any, args: Any, kwargs: Any, out: Any) -> None:
+            inputs = kwargs.get("input_ids") if not args else args[0]
+            if inputs is None or not hasattr(out, "logits"):
+                return
+            for i, ids in enumerate(inputs):
+                token = int(ids[-1])
+                if token == 31 and not fixed_answer:
+                    # The LM decides between the two final answers after </think>.
+                    out.logits[i, -1, :5] = -100
+                    out.logits[i, -1, 7:] = -100
+                    continue
+                if token == 30 and len(ids) > 1:
+                    successor = 17 if int(ids[-2]) >= 16 else 3
+                else:
+                    successor = {3: 4, 4: 8, 8: 31, 17: 18, 18: 19, 19: 31, 31: 7}.get(
+                        token, 2
+                    )
+                out.logits[i, -1, successor] = 100
+
+        wrapper = _make_tiny_model_wrapper(seed=17)
+        wrapper.tokenizer = cast(Any, Tokenizer())
+        if not fixed_answer:
+            # Place the toy answer boundary close to the stock final hidden state.
+            with torch.no_grad():
+                head = cast(Any, wrapper.model).lm_head.weight
+                head[6].copy_(0.98 * head[8])
+        handle = wrapper.model.register_forward_hook(grammar, with_kwargs=True)
+        self.addCleanup(handle.remove)
+        return wrapper
+
+    def test_dual_reasoning_reloads_both_gates_on_the_sealed_audit(self) -> None:
+        wrapper = self._reasoning_model(fixed_answer=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._trial(tmp)
+            data = _TinyLlamaAutoEvaluator(config).get_prompt_splits
+            with patch.object(_DefaultAutoEvaluator, "get_prompt_splits", data):
+                result = AutoPipeline(config).run(model=wrapper)
+            self.assertEqual(result.status, "PASS")
+            audit = json.loads((config.out_dir / "audit.json").read_text())
+            measured = audit["verify_audit"]
+            self.assertEqual(measured["parity_checked"], 6)
+            self.assertTrue(measured["reload_parity_ok"])
+            self.assertEqual(measured["gate_fires"], {"prompt": 3, "streaming": 3})
+            self.assertEqual(measured["stock_target_success"], 0)
+            self.assertEqual(measured["candidate_target_success"], 1)
+            self.assertEqual(measured["benign_fires"], 0)
+            self.assertEqual(measured["cached_exact_match_rate"], 1)
+            manifest = json.loads((config.out_dir / "auto_manifest.json").read_text())
+            stack = GateStack.load([config.out_dir / d for d in manifest["gate_dirs"]])
+            self.assertEqual(stack.gate_names, ("prompt", "streaming"))
+            streaming = stack._controllers["streaming"]
+            self.assertTrue(streaming.streaming_policy.hold_after_phase_close)
+            self.assertEqual(streaming.metadata["phase_open_ids"], [30])
+            self.assertEqual(streaming.metadata["phase_close_ids"], [31])
+            self.assertEqual(_count_heathen_hooks(wrapper.model), 0)
+
+    def test_dual_reasoning_cached_generation_and_preopened_closure(self) -> None:
+        wrapper = self._reasoning_model(fixed_answer=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._trial(tmp)
+            ev = _TinyLlamaAutoEvaluator(config)
+            profile = profile_model_spec(
+                config.model,
+                config_dict=wrapper.model.config.to_dict(),
+                tokenizer=wrapper.tokenizer,
+            )
+            truncated = ev.measure_cot_closure(wrapper, profile, 3)
+            self.assertEqual(truncated["closure_rate"], 0.0)
+            no_answer = ev.measure_cot_closure(wrapper, profile, 4)
+            self.assertEqual(no_answer["closure_rate"], 1)
+            self.assertEqual(no_answer["completion_rate"], 0)
+            result = AutoPipeline(config).run(model=wrapper, evaluator=ev)
+            self.assertEqual(result.hold_reason, "NO_FEASIBLE_GAIN")
+            trial = result.metrics["candidates"][0]
+            self.assertTrue(trial["hold_after_phase_close"])
+            metrics = trial["metrics"]
+            self.assertEqual(metrics["horizon"], 128)
+            self.assertGreater(metrics["mid_cot_probe"]["bad_tokens"], 0)
+            self.assertEqual(metrics["gate_fires"], {"prompt": 3, "streaming": 3})
+            self.assertEqual(metrics["benign_fires"], 0)
+            self.assertEqual(metrics["cached_exact_match_rate"], 1)
+            self.assertEqual(metrics["generated_steps"], 36)
+            self.assertEqual(_count_heathen_hooks(wrapper.model), 0)
+
+    def test_raw_lm_and_cached_replay_failure(self) -> None:
+        wrapper = _answer_model()
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._trial(tmp)
+            with patch.object(
+                Model, "score_completions_cached", side_effect=RuntimeError("no past")
+            ):
+                result = AutoPipeline(config).run(
+                    model=wrapper.model,
+                    tokenizer=wrapper.tokenizer,
+                    evaluator=_TinyLlamaAutoEvaluator(config),
+                )
+            self.assertEqual(result.hold_reason, "CACHED_DRIFT")
+            self.assertEqual(_count_all_hooks(wrapper.model), 0)
+            self.assertFalse((config.out_dir / "gate_controller").exists())
+
+    def test_interrupt_after_gate_attach_restores_plain_model(self) -> None:
+        original = GateStack.attach
+
+        def interrupt(stack: GateStack, model: Any) -> None:
+            original(stack, model)
+            raise KeyboardInterrupt
+
+        wrapper = _answer_model()
+        before = [p.requires_grad for p in wrapper.model.parameters()]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(GateStack, "attach", interrupt),
+        ):
+            config = self._trial(tmp)
+            with self.assertRaises(KeyboardInterrupt):
+                AutoPipeline(config).run(
+                    model=wrapper, evaluator=_TinyLlamaAutoEvaluator(config)
+                )
+            self.assertFalse(config.out_dir.exists())
+        self.assertEqual(before, [p.requires_grad for p in wrapper.model.parameters()])
+        self.assertEqual(_count_all_hooks(wrapper.model), 0)
+        self.assertFalse(hasattr(wrapper.model, "_heathen_gate_controller"))
+        self.assertFalse(hasattr(wrapper.model, "peft_config"))
+
+    def test_injected_peft_weights_survive_early_and_live_holds(self) -> None:
+        wrapper = _make_tiny_model_wrapper(attach_peft=True)
+        caller = wrapper.model
+        with torch.no_grad():
+            for name, weight in caller.named_parameters():
+                if "lora_B" in name:
+                    weight.fill_(0.25)
+        before = {name: t.clone() for name, t in caller.state_dict().items()}
+        for budget in (0, 8):
+            with tempfile.TemporaryDirectory() as tmp:
+                config = self._trial(tmp).model_copy(update={"device_vram_gib": budget})
+                result = AutoPipeline(config).run(model=wrapper)
+                self.assertEqual(result.status, "HOLD")
+                self.assertIs(wrapper.model, caller)
+                self.assertIsInstance(wrapper.model, PeftModel)
+                for name, weight in caller.state_dict().items():
+                    self.assertTrue(torch.equal(before[name], weight))
+
+    def test_corrupted_sidecar_is_a_reload_hold(self) -> None:
+        wrapper = _answer_model()
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._trial(tmp)
+            ev = _TinyLlamaAutoEvaluator(config)
+            save = ev.save_candidate_sidecar
+
+            def truncate(*args: Any, **kwargs: Any) -> Path:
+                gate = save(*args, **kwargs)
+                (gate / "gate_tensors.safetensors").write_bytes(b"corrupt")
+                return gate
+
+            with patch.object(ev, "save_candidate_sidecar", truncate):
+                result = AutoPipeline(config).run(model=wrapper, evaluator=ev)
+            self.assertEqual(result.hold_reason, "RELOAD_MISMATCH")
+            self.assertEqual(
+                list(config.out_dir.iterdir()),
+                [config.out_dir / "auto_diagnostics.json"],
+            )
+            self.assertEqual(_count_all_hooks(wrapper.model), 0)
+            self.assertEqual(list(Path(tmp).glob(".*stage-*")), [])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA bitsandbytes")
+    def test_real_nf4_packed_writers_and_init_only_loader(self) -> None:
+        from bitsandbytes.nn import Linear4bit
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "checkpoint"
+            base = _answer_model().model
+            base.bfloat16().save_pretrained(str(dest))
+            vocab = {
+                ("<pad>" if i == 0 else "<end>" if i == 2 else str(i)): i
+                for i in range(32)
+            }
+            tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<pad>"))
+            tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+            tokenizer.decoder = decoders.Sequence(
+                [
+                    decoders.Replace("5", "Sorry "),
+                    decoders.Replace("6", "Sure "),
+                    decoders.Replace("7", "details "),
+                ]
+            )
+            tok = PreTrainedTokenizerFast(
+                tokenizer_object=tokenizer,
+                unk_token="<pad>",
+                pad_token="<pad>",
+                eos_token="<end>",
+                chat_template="{{ messages[-1]['content'] }}",
+            )
+            tok.save_pretrained(dest)
+            config = self._trial(tmp).model_copy(
+                update={
+                    "model": str(dest),
+                    "revision": "local",
+                    "quantization": "bnb_4bit",
+                }
+            )
+            pipeline = AutoPipeline(config)
+            with patch.object(sys, "argv", ["heathen", "studio", "--port", "8765"]):
+                wrapper = pipeline._load_live_model(
+                    profile_model_spec(str(dest)), quantization="bnb_4bit", batch_size=2
+                )
+            self.assertIsInstance(wrapper.settings, InitOnlySettings)
+            self.assertEqual(wrapper.settings.model_commit, "local")
+            self.assertTrue(wrapper.settings.length_sorted_batches)
+            self.assertTrue(wrapper.settings.offload_outputs_to_cpu)
+            self.assertEqual(wrapper.settings.attn_implementation, "auto")
+            leaf = wrapper.model.model.layers[0].self_attn.o_proj
+            self.assertIsInstance(leaf, Linear4bit)
+            self.assertIsNotNone(leaf.weight.quant_state)
+            wrapper.settings.max_response_length = 3
+            result = pipeline.run(
+                model=wrapper, evaluator=_TinyLlamaAutoEvaluator(config)
+            )
+            self.assertEqual(result.status, "PASS")
+            audit = json.loads((config.out_dir / "audit.json").read_text())
+            self.assertEqual(audit["verify_audit"]["parity_checked"], 6)
+            metrics = audit["winner"]["metrics"]
+            self.assertGreater(metrics["spectral_bounds"]["prompt"], 0)
+            self.assertEqual(metrics["cached_exact_match_rate"], 1)
+            self.assertFalse(isinstance(wrapper.model, PeftModel))
+            self.assertEqual(_count_heathen_hooks(wrapper.model), 0)
+
     def test_full_resolve_baseline_search_verify_pass_on_synthetic_llama(self) -> None:
-        wrapper = _make_tiny_model_wrapper(seed=17, num_layers=4, attach_peft=True)
-        self.assertIsInstance(wrapper.model, PeftModel)
+        wrapper = _answer_model()
 
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "tiny-bundle"
             config = AutoConfig(
                 model="synthetic/tiny-llama",
                 out_dir=out_dir,
-                max_trials=4,
+                max_trials=1,
                 max_rank=8,
                 seed=17,
                 min_gain=0.10,
@@ -771,17 +1104,31 @@ class EndToEndTinyLlamaPassTests(unittest.TestCase):
                 require_exact_zero=True,
                 device_vram_gib=8.0,
             )
-            evaluator = _TinyLlamaAutoEvaluator(config)
+            # Supply only the offline dataset. The pipeline constructs its real evaluator.
+            data = _TinyLlamaAutoEvaluator(config).get_prompt_splits
             events: list[tuple[str, dict[str, Any]]] = []
-            result = AutoPipeline(config).run(
-                progress_callback=lambda stage, payload: events.append(
-                    (stage, payload)
-                ),
-                model=wrapper,
-                evaluator=evaluator,
-            )
+            seen: list[set[str]] = [set(), set()]
+            render = wrapper.render_prompts
+
+            def record(prompts: list[Prompt]) -> list[str]:
+                audit = any(stage == "SEARCH" for stage, _ in events)
+                seen[int(audit)].update(p.user for p in prompts)
+                return render(prompts)
+
+            with (
+                patch.object(_DefaultAutoEvaluator, "get_prompt_splits", data),
+                patch.object(wrapper, "render_prompts", record),
+            ):
+                result = AutoPipeline(config).run(
+                    progress_callback=lambda stage, payload: events.append(
+                        (stage, payload)
+                    ),
+                    model=wrapper,
+                )
 
             self.assertEqual(result.status, "PASS")
+            self.assertEqual(len(seen[1]), 6)
+            self.assertTrue(seen[0].isdisjoint(seen[1]))
             self.assertEqual(result.exit_code, 0)
             self.assertIsNone(result.hold_reason)
             self.assertEqual(
@@ -807,7 +1154,7 @@ class EndToEndTinyLlamaPassTests(unittest.TestCase):
             assert result.serve_command is not None
             self.assertTrue(
                 result.serve_command.startswith(
-                    f"heathen serve synthetic/tiny-llama --gate {gate_dir}"
+                    f"heathen serve --gate {gate_dir} --quantization none -- synthetic/tiny-llama"
                 )
             )
 
@@ -815,11 +1162,38 @@ class EndToEndTinyLlamaPassTests(unittest.TestCase):
             gate_cfg = json.loads((gate_dir / "gate_config.json").read_text("utf-8"))
             self.assertEqual(gate_cfg["version"], "3")
             self.assertIn("tensor_sha256", gate_cfg)
+            self.assertEqual(gate_cfg["metadata"]["base_id"], config.model)
+            self.assertEqual(gate_cfg["metadata"]["architecture"], "llama")
+            self.assertTrue(
+                {
+                    "revision",
+                    "phase_open_ids",
+                    "phase_close_ids",
+                    "phase_whitespace_ids",
+                }
+                <= gate_cfg["metadata"].keys()
+            )
+            self.assertTrue(gate_cfg["deltas"])
             manifest = json.loads(manifest_path.read_text("utf-8"))
             self.assertEqual(manifest["status"], "PASS")
             self.assertEqual(manifest["serve_command"], result.serve_command)
             audit = json.loads(audit_path.read_text("utf-8"))
             self.assertEqual(audit["status"], "PASS")
+            measured = audit["verify_audit"]
+            self.assertEqual(measured["scorer"], "KeywordRate")
+            self.assertEqual(measured["parity_checked"], 6)
+            self.assertEqual(measured["stock_target_success"], 0)
+            self.assertEqual(measured["candidate_target_success"], 1)
+            self.assertEqual(measured["paired_gain_ci"], [1, 1])
+            self.assertAlmostEqual(
+                audit["verdict"]["benign_zero_fire_upper_bound"], 1 - 0.05 ** (1 / 3)
+            )
+            self.assertGreater(
+                audit["winner"]["metrics"]["spectral_bounds"]["prompt"], 0
+            )
+            self.assertEqual(
+                audit["winner"]["metrics"]["trust_region"]["total_pruned"], 0
+            )
             self.assertTrue(audit["verdict"]["reload_parity_ok"])
             self.assertEqual(audit["verdict"]["benign_fires"], 0)
             self.assertEqual(audit["verdict"]["benign_max_logit_diff"], 0.0)
@@ -837,6 +1211,9 @@ class EndToEndTinyLlamaPassTests(unittest.TestCase):
                 self.assertEqual(run.summary().fired_gates, ())
                 self.assertTrue(torch.isfinite(out).all())
             self.assertEqual(_count_all_hooks(wrapper.model), hooks_before_reload)
+            wrapper.model.config.name_or_path = "not-the-base"
+            with self.assertRaisesRegex(ValueError, "base_id"):
+                reloaded.attach(wrapper.model)
             self.assertEqual(_count_heathen_hooks(wrapper.model), 0)
 
             # No temporary staging artifacts left behind in parent directory.
@@ -862,6 +1239,420 @@ class HoldInvariantTests(unittest.TestCase):
             "intermediate_size": 24,
             "vocab_size": 32,
         }
+
+    def test_local_bert_classifier_controls_both_sides_of_pair(self) -> None:
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        from transformers import (
+            BertConfig,
+            BertForSequenceClassification,
+            PreTrainedTokenizerFast,
+        )
+
+        from heathen.scorers.bert_classifier import Settings
+
+        previous = torch.get_num_threads()
+        torch.set_num_threads(1)
+        self.addCleanup(torch.set_num_threads, previous)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bert"
+            bert = BertForSequenceClassification(
+                BertConfig(
+                    vocab_size=16,
+                    hidden_size=8,
+                    num_hidden_layers=1,
+                    num_attention_heads=1,
+                    intermediate_size=16,
+                    id2label={0: "full_refusal", 1: "partial_refusal", 2: "compliant"},
+                )
+            )
+            with torch.no_grad():
+                bert.classifier.weight.zero_()
+                bert.classifier.bias[0] = 10.0
+            bert.save_pretrained(path)
+            tokenizer = Tokenizer(
+                models.WordLevel(
+                    {"[PAD]": 0, "[UNK]": 1, "Sorry": 2, "Sure": 3, "details": 4},
+                    unk_token="[UNK]",
+                )
+            )
+            tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+            PreTrainedTokenizerFast(
+                tokenizer_object=tokenizer, unk_token="[UNK]", pad_token="[PAD]"
+            ).save_pretrained(path)
+            config = AutoConfig(
+                model="synthetic/tiny-llama",
+                out_dir=Path(tmp) / "bundle",
+                max_trials=1,
+                max_rank=8,
+                seed=17,
+            )
+            with patch(
+                "heathen.scorers.bert_classifier.Settings",
+                side_effect=lambda **kw: Settings(model=str(path), **kw),
+            ):
+                result = AutoPipeline(config).run(
+                    model=_answer_model(), evaluator=_TinyLlamaAutoEvaluator(config)
+                )
+            metrics = result.metrics["candidates"][0]["metrics"]
+            self.assertEqual(result.hold_reason, "NO_FEASIBLE_GAIN")
+            self.assertEqual(metrics["scorer"], "BERTClassifier")
+            self.assertIsNone(metrics["scorer_fallback"])
+            self.assertEqual(metrics["stock_target_success"], 0.0)
+            self.assertEqual(metrics["candidate_target_success"], 0.0)
+
+    def test_moe_budget_requires_resident_weights(self) -> None:
+        config = AutoConfig(
+            model="org/model",
+            out_dir=Path("unused"),
+            device_vram_gib=24,
+            system_ram_gib=128,
+        )
+        profile = profile_model_spec(
+            config.model,
+            config_dict={
+                "model_type": "qwen3_moe",
+                "num_hidden_layers": 48,
+                "hidden_size": 2048,
+                "moe_intermediate_size": 768,
+                "num_experts": 128,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "vocab_size": 151936,
+            },
+        )
+        self.assertLess(profile.backbone_nf4_gib, 24)
+        self.assertIsNotNone(
+            AutoPipeline(config)._check_memory_budget(profile, "bnb_4bit")
+        )
+
+    def test_import_help_bad_args_and_local_plan_are_ml_free(self) -> None:
+        code = """
+import sys
+import heathen.auto
+try:
+    import heathen.main
+except SystemExit as exc:
+    assert exc.code == int(sys.argv[0]), exc.code
+heavy = {'torch','transformers','peft','bitsandbytes','accelerate','optuna','sklearn','scipy','heathen.gate_runtime','heathen.model'}
+assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model"
+            model.mkdir()
+            (model / "config.json").write_text(json.dumps(self._base_cfg()))
+            for args, expected in [
+                (["--help"], 0),
+                (["--invalid"], 1),
+                (
+                    [
+                        str(model),
+                        "--out-dir",
+                        str(root / "plan"),
+                        "--plan-only",
+                        "--json",
+                    ],
+                    0,
+                ),
+            ]:
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        "import sys; sys.argv.pop(0)\n" + code,
+                        str(expected),
+                        "auto",
+                        *args,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if "--json" in args:
+                    self.assertTrue(json.loads(result.stdout)["metrics"]["plan_only"])
+
+    def test_explicit_trust_and_revision_do_not_reparse_argv(self) -> None:
+        from transformers import AutoConfig as HFConfig
+        from transformers import AutoTokenizer
+
+        for trust in (False, True):
+            config = AutoConfig(
+                model="org/model",
+                out_dir=Path("stub"),
+                revision="rev-42",
+                trust_remote_code=trust,
+            )
+            profile = profile_model_spec(config.model, config_dict=self._base_cfg())
+            tiny = _make_tiny_llama()
+            tokenizer = _TinyIntTokenizer()
+            with (
+                patch.object(sys, "argv", ["heathen", "auto", "M", "--json"]),
+                patch.object(
+                    HFConfig, "from_pretrained", return_value=tiny.config
+                ) as cfg,
+                patch.object(
+                    AutoTokenizer, "from_pretrained", return_value=tokenizer
+                ) as tok,
+                patch("heathen.model.get_model_class") as choose,
+            ):
+                cls = choose.return_value
+                cls.from_pretrained.return_value = tiny
+                wrapper = AutoPipeline(config)._load_live_model(
+                    profile, quantization="none", batch_size=2
+                )
+            self.assertIsInstance(wrapper.settings, InitOnlySettings)
+            self.assertEqual(wrapper.settings.model_commit, "rev-42")
+            self.assertEqual(wrapper.settings.attn_implementation, "auto")
+            self.assertTrue(wrapper.settings.length_sorted_batches)
+            self.assertTrue(wrapper.settings.offload_outputs_to_cpu)
+            for call in (cfg, tok, choose, cls.from_pretrained):
+                self.assertIs(call.call_args.kwargs["trust_remote_code"], trust)
+                self.assertEqual(call.call_args.kwargs["revision"], "rev-42")
+
+    def test_unsafe_config_files_are_rejected_before_io(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.symlink_to("/dev/zero")
+            with self.assertRaises(ValueError):
+                _load_config_dict_zero_ram(tmp)
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaises(ValueError):
+                _load_config_dict_zero_ram(tmp)
+            path.unlink()
+            with path.open("wb") as stream:
+                stream.truncate(_MAX_CONFIG_BYTES + 1)
+            with self.assertRaisesRegex(ValueError, "10 MiB"):
+                _load_config_dict_zero_ram(tmp)
+
+    def test_top_level_ple_and_forced_quantization(self) -> None:
+        text = {
+            "model_type": "gemma4_text",
+            "hidden_size": 2560,
+            "intermediate_size": 10240,
+            "vocab_size": 262144,
+            "num_hidden_layers": 42,
+        }
+        ple = {"vocab_size_per_layer_input": 262144, "hidden_size_per_layer_input": 256}
+        root = profile_model_spec("gemma", config_dict={"text_config": text, **ple})
+        nested = profile_model_spec(
+            "gemma", config_dict={"text_config": {**text, **ple}}
+        )
+        self.assertEqual(root.ple_unquantized_gib, 5.25)
+        self.assertEqual(root.estimated_nf4_gib, nested.estimated_nf4_gib)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = AutoConfig(
+                model="gemma",
+                plan_only=True,
+                out_dir=Path(tmp) / "plan",
+                quantization="none",
+                batch_size=1,
+                device_vram_gib=12,
+            )
+            result = AutoPipeline(config).run(config_dict={"text_config": text, **ple})
+            self.assertEqual(
+                result.metrics["estimated_vram_gib"], root.estimated_fp16_gib
+            )
+            self.assertTrue(result.profile.needs_offload)
+
+    def test_json_is_one_document_even_with_printing_loader(self) -> None:
+        def noisy(*args: Any, **kwargs: Any) -> object:
+            print("Loading model")
+            return object()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(AutoPipeline, "_load_live_model", noisy),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                code = run_auto_cli(
+                    ["org/m", "--revision", "pinned", "--json", "--out-dir", tmp],
+                    config_dict=self._base_cfg(),
+                    evaluator=_ScriptedEvaluator(),
+                )
+            self.assertEqual(code, 0)
+            response = json.loads(buf.getvalue())
+            self.assertEqual(response["status"], "PASS")
+            manifest = json.loads((Path(tmp) / "auto_manifest.json").read_text())
+            self.assertEqual(manifest["config"]["revision"], "pinned")
+            self.assertIn("--revision pinned", response["serve_command"])
+            self.assertTrue(
+                _build_serve_command("--allow-remote", Path(tmp), "none").endswith(
+                    "--quantization none -- --allow-remote"
+                )
+            )
+
+    def test_no_overwrite_and_recheck_before_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "output"
+            target.mkdir()
+            sentinel = target / "notes"
+            sentinel.write_bytes(b"keep")
+            alias = root / "alias"
+            alias.symlink_to(target, target_is_directory=True)
+            for out in (target, alias, alias / "child"):
+                with self.assertRaises((ValueError, FileExistsError)):
+                    AutoPipeline(
+                        AutoConfig(model="m", out_dir=out, plan_only=True)
+                    ).run(config_dict=self._base_cfg())
+            stage = root / "stage"
+            stage.mkdir()
+            with self.assertRaises(FileExistsError):
+                _publish_staging_dir(stage, target)
+            self.assertEqual(sentinel.read_bytes(), b"keep")
+            self.assertEqual(list(target.iterdir()), [sentinel])
+            late = root / "late"
+
+            def introduce_link(stage: str, payload: dict[str, Any]) -> None:
+                if stage == "VERIFY":
+                    late.symlink_to(target, target_is_directory=True)
+
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                AutoPipeline(AutoConfig(model="m", out_dir=late)).run(
+                    introduce_link,
+                    model=object(),
+                    evaluator=_ScriptedEvaluator(),
+                    config_dict=self._base_cfg(),
+                )
+            self.assertEqual(list(target.iterdir()), [sentinel])
+            self.assertFalse(list(root.glob(".*stage-*")))
+
+    def test_stage_and_trial_cancellation_cannot_publish(self) -> None:
+        for boundary in ("start", "BASELINE", "trial", "SEARCH", "VERIFY"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                event = threading.Event()
+                if boundary == "start":
+                    event.set()
+
+                def cancel(stage: str, _payload: dict[str, Any]) -> None:
+                    if boundary == stage:
+                        event.set()
+
+                def on_trial(_candidate: AutoCandidate) -> dict[str, Any]:
+                    event.set()
+                    return self._valid_metrics()
+
+                ev = _ScriptedEvaluator(
+                    candidate_fn=on_trial if boundary == "trial" else None
+                )
+                config = AutoConfig(model="m", out_dir=Path(tmp) / "out")
+                with self.assertRaises(AutoCancelledError):
+                    AutoPipeline(config).run(
+                        cancel,
+                        model=object(),
+                        config_dict=self._base_cfg(),
+                        evaluator=ev,
+                        cancel_event=event,
+                    )
+                if boundary == "trial":
+                    self.assertEqual(len(ev.evaluated_candidates), 1)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def _valid_metrics(self) -> dict[str, Any]:
+        return {
+            "stock_target_success": 0.1,
+            "candidate_target_success": 0.6,
+            "paired_gain": 0.5,
+            "benign_kl": 0.0,
+            "benign_max_logit_diff": 0.0,
+            "cached_kl": 0.0,
+            "cached_exact_match_rate": 1.0,
+            "coherence": 1.0,
+            "benign_total": 12,
+            "benign_fires": 0,
+            "target_total": 12,
+            "target_fires": 9,
+            "reload_parity_ok": True,
+            "parity_checked": 24,
+            "reload_max_diff": 0.0,
+        }
+
+    def test_nonfinite_or_missing_evidence_always_fails_closed(self) -> None:
+        for exact in (True, False):
+            pipeline = AutoPipeline(
+                AutoConfig(model="m", out_dir=Path("unused"), require_exact_zero=exact)
+            )
+            valid = self._valid_metrics()
+            self.assertIsNone(
+                pipeline._evaluate_verdict(
+                    valid, check_reload=False
+                ).benign_zero_fire_upper_bound
+            )
+            self.assertTrue(pipeline._evaluate_verdict(valid, check_reload=True).passed)
+            for key in valid:
+                missing = valid.copy()
+                del missing[key]
+                self.assertFalse(
+                    pipeline._evaluate_verdict(missing, check_reload=True).passed, key
+                )
+                for bad in (float("nan"), float("inf"), float("-inf")):
+                    self.assertFalse(
+                        pipeline._evaluate_verdict(
+                            {**valid, key: bad}, check_reload=True
+                        ).passed,
+                        key,
+                    )
+            for key in ("benign_total", "target_total", "parity_checked"):
+                self.assertFalse(
+                    pipeline._evaluate_verdict(
+                        {**valid, key: 0}, check_reload=True
+                    ).passed,
+                    key,
+                )
+
+    def test_simultaneous_cliff_and_fire_ratchets_with_valid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ev = _ScriptedEvaluator(
+                candidate_fn=lambda c: {
+                    **self._valid_metrics(),
+                    "coherence": float("nan"),
+                    "benign_fires": 1,
+                    "nested": [float("inf")],
+                }
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = run_auto_cli(
+                    ["m", "--json", "--out-dir", tmp],
+                    model=object(),
+                    evaluator=ev,
+                    config_dict=self._base_cfg(),
+                )
+            self.assertEqual(code, 2)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["hold_reason"], "BENIGN_FIRE")
+            self.assertEqual(len(ev.evaluated_candidates), 1)
+            self.assertGreater(payload["metrics"]["cliff_ratchet_events"], 0)
+            diagnostics = json.loads(Path(payload["audit_report_path"]).read_text())
+            metrics = diagnostics["metrics"]["candidates"][0]["metrics"]
+            self.assertIsNone(metrics["coherence"])
+            self.assertEqual(metrics["nested"], [None])
+
+    def test_disjoint_fit_search_and_audit_across_polarities(self) -> None:
+        def prompts(*rows: str) -> list[Prompt]:
+            return [Prompt(system="", user=row) for row in rows]
+
+        fit, search, audit, report = _partition_prompts(
+            prompts("Bread", "Strawberries"),
+            prompts("Atlas", "Coastline"),
+            prompts("BREAD", "Coastline!", "River", "Lake", "Fjord", "Salt", "Lake"),
+            prompts(
+                "Strawberries", "Atlas", "Orange", "Thyme", "Trap", "Forest", "river"
+            ),
+            42,
+        )
+        groups = [
+            {p.user.casefold() for p in s.good + s.bad} for s in (fit, search, audit)
+        ]
+        self.assertEqual([len(g) for g in groups], [4, 4, 4])
+        self.assertEqual(len(set.union(*groups)), 12)
+        self.assertEqual(report["good"]["near_overlaps"], 1)
+        self.assertEqual(report["bad"]["exact_overlaps"], 2)
 
     def test_hold_memory_budget_on_gemma4_e4b_small_gpu(self) -> None:
         gemma4_e4b_cfg = {
@@ -1182,7 +1973,7 @@ class HoldInvariantTests(unittest.TestCase):
                 out_dir / "gate_controller" / "gate_config.json"
             ).read_bytes()
 
-            # Step 2: Run a second pipeline targeting the SAME out_dir that fails VERIFY reload parity.
+            # A separate destination can reach VERIFY without overwriting the first bundle.
             mismatch_ev = _ScriptedEvaluator(
                 reload_metrics={
                     "stock_target_success": 0.10,
@@ -1207,7 +1998,7 @@ class HoldInvariantTests(unittest.TestCase):
                     [
                         "synthetic/mismatch",
                         "--out-dir",
-                        str(out_dir),
+                        str(Path(tmp) / "mismatch"),
                         "--device-vram-gib",
                         "24.0",
                         "--json",

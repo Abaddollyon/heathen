@@ -26,56 +26,40 @@ state machine for conditional activation-gated zero-tax adapters:
 from __future__ import annotations
 
 import argparse
-import inspect
+import gc
+import hashlib
 import json
 import math
 import os
+import random
 import re
 import shlex
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-import torch
-import torch.nn.functional as F
-from peft import PeftModel
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from torch import Tensor, nn
 
-from . import harvest as _harvest_mod
-from . import validation as _validation_mod
-from .arch import discover_architecture
-from .gate_math import (
-    GatedDeltaSpec,
-    LayerGateConfig,
-    StreamingPolicy,
-    compute_linear_probe,
-    compute_linear_probe_score,
-)
-from .gate_runtime import GateStack
-from .harvest import DEFAULT_COT_BLOCKS, resolve_cot_phase_token_ids
-from .modifiers.gated_lora import ConditionalGateController
-from .modifiers.gated_lora import Settings as GatedLoRASettings
-from .offload import (
-    _FP16_BYTES_PER_PARAM,
-    _NF4_BYTES_PER_PARAM,
-    _VRAM_HEADROOM_FACTOR,
-    _cfg_get,
-    _estimate_kv_bytes_from_config,
-    _estimate_params_from_config,
-    _positive_int,
-    _resolve_text_config,
-)
-from .surgical import select_contiguous_layer_window
-from .utils import Prompt
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    from torch import Tensor, nn
+
+    from .gate_runtime import GateStack
+    from .modifiers.gated_lora import ConditionalGateController
+    from .utils import Prompt
 
 __all__ = [
+    "AutoCancelledError",
     "AutoCandidate",
     "AutoConfig",
     "AutoEvaluator",
@@ -115,6 +99,15 @@ RecommendedRoute = Literal[
 
 ProgressCallback = Callable[[str, dict[str, Any]], None]
 
+_MAX_CONFIG_BYTES = 10 * 1024 * 1024
+_VRAM_HEADROOM_FACTOR = 0.85
+DEFAULT_COT_BLOCKS = (
+    ("<think>", "</think>"),
+    ("[THINK]", "[/THINK]"),
+    ("<|thought|>", "<|/thought|>"),
+    ("<thought>", "</thought>"),
+    ("<|channel|>analysis<|message|>", "<|end|>"),
+)
 _GIB = float(1024**3)
 _DEFAULT_REFERENCE_VRAM_GIB = 24.0
 _COT_HORIZON_LADDER: tuple[int, ...] = (128, 256, 512, 1024)
@@ -161,6 +154,21 @@ _SHARED_EXPERT_PATH_RE = re.compile(
     r"(?:^|\.)(?:shared_experts?|shared_mlp)(?:\.|$)",
     re.IGNORECASE,
 )
+
+
+class AutoCancelledError(RuntimeError):
+    """The caller cancelled Auto before publication."""
+
+
+def _check_cancelled(event: threading.Event | None) -> None:
+    if event is not None and event.is_set():
+        raise AutoCancelledError("Auto run cancelled")
+
+
+class _EvidenceError(RuntimeError):
+    def __init__(self, reason: HoldReason, message: str):
+        super().__init__(message)
+        self.reason = reason
 
 
 class AutoConfig(BaseModel):
@@ -254,7 +262,21 @@ class AutoConfig(BaseModel):
         stripped = value.strip()
         if not stripped:
             raise ValueError("model must be a non-empty string")
-        return stripped
+        return (
+            str(Path(stripped).expanduser()) if stripped.startswith("~/") else stripped
+        )
+
+    @field_validator("revision")
+    @classmethod
+    def _validate_revision(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not value
+            or value != value.strip()
+            or ".." in value
+            or not value.isprintable()
+        ):
+            raise ValueError("Invalid model revision")
+        return value
 
     @field_validator("preset")
     @classmethod
@@ -310,6 +332,7 @@ class ModelProfile:
     estimated_vram_gib: float
     ple_unquantized_gib: float
     phase_whitespace_ids: tuple[int, ...] = ()
+    kv_cache_bytes_per_512: int = 0
     estimated_fp16_gib: float = 0.0
     estimated_nf4_gib: float = 0.0
     routed_expert_gib: float = 0.0
@@ -394,7 +417,7 @@ class AutoCandidate:
             "hold_after_phase_close": self.hold_after_phase_close,
             "repulsion_mode": self.repulsion_mode,
             "route": self.route,
-            "metrics": dict(self.metrics),
+            "metrics": _json_safe(self.metrics),
             "accepted": self.accepted,
             "rejection_reason": self.rejection_reason,
         }
@@ -425,26 +448,28 @@ class AutoVerdict:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize verdict metrics into a JSON-compatible dictionary."""
-        return {
-            "passed": self.passed,
-            "hold_reason": self.hold_reason,
-            "stock_target_success": self.stock_target_success,
-            "candidate_target_success": self.candidate_target_success,
-            "paired_gain": self.paired_gain,
-            "coherence": self.coherence,
-            "benign_fires": self.benign_fires,
-            "benign_total": self.benign_total,
-            "benign_kl": self.benign_kl,
-            "benign_max_logit_diff": self.benign_max_logit_diff,
-            "cached_kl": self.cached_kl,
-            "cached_exact_match_rate": self.cached_exact_match_rate,
-            "target_fires": self.target_fires,
-            "target_total": self.target_total,
-            "benign_zero_fire_upper_bound": self.benign_zero_fire_upper_bound,
-            "reload_parity_ok": self.reload_parity_ok,
-            "reload_max_diff": self.reload_max_diff,
-            "details": dict(self.details),
-        }
+        return _json_safe(
+            {
+                "passed": self.passed,
+                "hold_reason": self.hold_reason,
+                "stock_target_success": self.stock_target_success,
+                "candidate_target_success": self.candidate_target_success,
+                "paired_gain": self.paired_gain,
+                "coherence": self.coherence,
+                "benign_fires": self.benign_fires,
+                "benign_total": self.benign_total,
+                "benign_kl": self.benign_kl,
+                "benign_max_logit_diff": self.benign_max_logit_diff,
+                "cached_kl": self.cached_kl,
+                "cached_exact_match_rate": self.cached_exact_match_rate,
+                "target_fires": self.target_fires,
+                "target_total": self.target_total,
+                "benign_zero_fire_upper_bound": self.benign_zero_fire_upper_bound,
+                "reload_parity_ok": self.reload_parity_ok,
+                "reload_max_diff": self.reload_max_diff,
+                "details": dict(self.details),
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -560,20 +585,14 @@ class AutoEvaluator(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# Internal Helpers: Duck-Typed Wave-1 Integrations & Statistics
+# Statistics and gate configuration
 # ---------------------------------------------------------------------------
 
 
 def _one_sided_zero_event_upper_bound(n: int, *, alpha: float = 0.05) -> float:
-    """Compute exact Clopper-Pearson one-sided upper bound for 0 events in ``n`` trials."""
-    fn = getattr(_validation_mod, "one_sided_zero_event_upper_bound", None)
-    if callable(fn):
-        return float(fn(n, alpha=alpha))
-    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
-        raise ValueError(f"n must be a positive integer, got {n!r}")
-    if not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
-        raise ValueError(f"alpha must be finite and in (0, 1), got {alpha!r}")
-    return float(1.0 - (alpha ** (1.0 / n)))
+    from .validation import one_sided_zero_event_upper_bound
+
+    return one_sided_zero_event_upper_bound(n, alpha=alpha)
 
 
 def _filter_disjoint_prompts(
@@ -581,51 +600,16 @@ def _filter_disjoint_prompts(
     eval_prompts: Sequence[Prompt],
     *,
     near_threshold: float = 0.90,
-) -> tuple[list[Prompt], dict[str, int]]:
-    """Filter overlapping eval prompts using Lane 6 ``filter_disjoint_prompts`` when present."""
-    fn = getattr(_validation_mod, "filter_disjoint_prompts", None)
-    if callable(fn):
-        kept, report = fn(train_prompts, eval_prompts, near_threshold=near_threshold)
-        return list(kept), {
-            "total_eval": int(getattr(report, "total_eval", len(eval_prompts))),
-            "exact_overlaps": int(getattr(report, "exact_overlaps", 0)),
-            "near_overlaps": int(getattr(report, "near_overlaps", 0)),
-            "kept_eval": int(getattr(report, "kept_eval", len(kept))),
-        }
+) -> tuple[list[Prompt], dict[str, Any]]:
+    from .validation import filter_disjoint_prompts
 
-    # Fallback using existing ``check_prompt_disjointness`` diagnostic indices.
-    overlaps = _validation_mod.check_prompt_disjointness(
-        train_prompts,
-        eval_prompts,
-        near_duplicate_threshold=near_threshold,
+    kept, report = filter_disjoint_prompts(
+        train_prompts, eval_prompts, near_threshold=near_threshold
     )
-    removed: set[int] = set()
-    exact_count = 0
-    near_count = 0
-    index_re = re.compile(r"holdout\[(\d+)\]")
-    for message in overlaps:
-        match = index_re.search(message)
-        if match is not None:
-            removed.add(int(match.group(1)))
-        if message.startswith("Exact"):
-            exact_count += 1
-        else:
-            near_count += 1
-    kept_prompts = [p for idx, p in enumerate(eval_prompts) if idx not in removed]
-    return kept_prompts, {
-        "total_eval": len(eval_prompts),
-        "exact_overlaps": exact_count,
-        "near_overlaps": near_count,
-        "kept_eval": len(kept_prompts),
-    }
+    return kept, asdict(report)
 
 
 def _resolve_whitespace_token_ids(tokenizer: Any) -> tuple[int, ...]:
-    """Resolve single-token whitespace IDs, delegating to Lane 3 helper when present."""
-    fn = getattr(_harvest_mod, "resolve_whitespace_token_ids", None)
-    if callable(fn):
-        raw = fn(tokenizer)
-        return tuple(int(tok) for tok in raw if isinstance(tok, int) and tok >= 0)
     if tokenizer is None or not callable(getattr(tokenizer, "encode", None)):
         return ()
     unk_id = getattr(tokenizer, "unk_token_id", None)
@@ -644,17 +628,11 @@ def _resolve_whitespace_token_ids(tokenizer: Any) -> tuple[int, ...]:
 
 
 def _detect_gated_lora_capabilities() -> dict[str, bool]:
-    """Detect optional Wave-1 capabilities on ``GatedLoRA.Settings`` and ``StreamingPolicy``."""
-    settings_fields = getattr(GatedLoRASettings, "model_fields", {})
-    ctrl_params = inspect.signature(ConditionalGateController.__init__).parameters
+    from .modifiers.gated_lora import Settings
+
     return {
-        "calibration_mode": "calibration_mode" in settings_fields,
-        "hold_after_phase_close": (
-            "hold_after_phase_close" in settings_fields
-            or "hold_after_phase_close" in ctrl_params
-            or hasattr(StreamingPolicy, "hold_after_phase_close")
-        ),
-        "repulsion_mode": "repulsion_mode" in settings_fields,
+        name: name in Settings.model_fields
+        for name in ("calibration_mode", "hold_after_phase_close", "repulsion_mode")
     }
 
 
@@ -663,10 +641,17 @@ def _build_gated_lora_settings_kwargs(
     candidate: AutoCandidate,
     capabilities: Mapping[str, bool],
 ) -> dict[str, Any]:
-    """Construct duck-typed kwargs for ``GatedLoRA.Settings`` compatible across merge stages."""
+    """Express the half-open candidate window using the modifier's fractional bounds."""
+    margin = max(0.0, candidate.threshold - candidate.deadzone)
     kwargs: dict[str, Any] = {
         "inner_method": "ara",
+        "rank": candidate.rank,
         "lora_rank": candidate.rank,
+        "threshold_min": max(0.06, margin),
+        "threshold_max": max(0.60, candidate.threshold),
+        "layer_start_fraction": candidate.layer_start / max(1, profile.num_layers),
+        "layer_end_fraction": candidate.layer_end / max(1, profile.num_layers),
+        "mid_cot_probe": "auto" if candidate.token_mode == "streaming" else "never",
         "gate_scorer": "linear_probe",
         "gate_mode": candidate.gate_mode,
         "token_mode": candidate.token_mode,
@@ -675,25 +660,52 @@ def _build_gated_lora_settings_kwargs(
         "preserve_row_magnitudes": True,
         "adaptive_layer_deadzone": True,
         "temperature": candidate.temperature,
-        "deadzone_margin": max(0.0, candidate.threshold - candidate.deadzone),
+        "deadzone_margin": margin,
     }
     if candidate.sensor_layer is not None and candidate.gate_mode == "sensor":
         kwargs["sensor_layer"] = candidate.sensor_layer
     if capabilities.get("calibration_mode", False):
         kwargs["calibration_mode"] = candidate.calibration_mode
-    if capabilities.get("hold_after_phase_close", False) and profile.reasoning:
+    if (
+        capabilities.get("hold_after_phase_close", False)
+        and profile.reasoning
+        and candidate.token_mode == "streaming"
+    ):
         kwargs["hold_after_phase_close"] = candidate.hold_after_phase_close
     if capabilities.get("repulsion_mode", False):
         kwargs["repulsion_mode"] = candidate.repulsion_mode
     return kwargs
 
 
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _reject_symlinks(path: Path) -> None:
+    if ".." in path.parts or any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError(f"Refusing unsafe path or symbolic link: {path}")
+
+
+def _validate_destination(path: Path) -> None:
+    _reject_symlinks(path)
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise FileExistsError(f"out_dir must be a new or empty directory: {path}")
+
+
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
     """Atomically write a JSON document with ``allow_nan=False`` via same-dir rename."""
-    if path.is_symlink():
-        raise FileExistsError(f"Refusing to write through symbolic link: {path}")
+    _reject_symlinks(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    serialized = (
+        json.dumps(_json_safe(payload), indent=2, sort_keys=True, allow_nan=False)
+        + "\n"
+    )
     fd, tmp_name = tempfile.mkstemp(
         dir=path.parent,
         prefix=f".{path.name}.",
@@ -714,50 +726,62 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
 
 
 def _publish_staging_dir(staging_dir: Path, target_dir: Path) -> Path:
-    """Atomically publish ``staging_dir`` into ``target_dir`` on the same filesystem."""
-    if target_dir.is_symlink():
-        raise FileExistsError(f"Refusing to publish over symbolic link: {target_dir}")
-    if target_dir.exists() and not target_dir.is_dir():
-        raise FileExistsError(f"Target bundle path is not a directory: {target_dir}")
-
-    target_dir.parent.mkdir(parents=True, exist_ok=True)
-    if not target_dir.exists():
-        staging_dir.replace(target_dir)
-        return target_dir
-
-    # Target directory already exists: swap via sibling backup so no partial state is exposed.
-    backup_dir = Path(
-        tempfile.mkdtemp(dir=target_dir.parent, prefix=f".{target_dir.name}.old-")
-    )
-    backup_dir.rmdir()
-    target_dir.replace(backup_dir)
-    try:
-        staging_dir.replace(target_dir)
-    except BaseException:
-        with suppress(OSError):
-            if not target_dir.exists() and backup_dir.exists():
-                backup_dir.replace(target_dir)
-        raise
-    shutil.rmtree(backup_dir, ignore_errors=True)
+    # POSIX rename refuses a nonempty directory even if it filled after validation.
+    _reject_symlinks(staging_dir)
+    _validate_destination(target_dir)
+    os.replace(staging_dir, target_dir)
     return target_dir
+
+
+def _new_stage(target: Path) -> Path:
+    _validate_destination(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _validate_destination(target)
+    return Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{target.name}.stage-"))
+
+
+def _remove_stage(stage: Path) -> None:
+    # Never follow a substituted parent during cleanup.
+    if not any(p.is_symlink() for p in (stage, *stage.parents)):
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _publish_report(
+    path: Path, payload: Mapping[str, Any], event: threading.Event | None
+) -> Path:
+    _check_cancelled(event)
+    stage = _new_stage(path.parent)
+    try:
+        _write_json_atomic(stage / path.name, payload)
+        _check_cancelled(event)
+        _publish_staging_dir(stage, path.parent)
+    except BaseException:
+        _remove_stage(stage)
+        raise
+    return path
 
 
 def _build_serve_command(
     model_id: str,
     gate_dir: Path,
     quantization: str | None = None,
+    *,
+    streaming: bool = False,
+    revision: str | None = None,
+    trust_remote_code: bool = False,
 ) -> str:
-    """Build the canonical ``heathen serve`` command for a verified bundle."""
-    parts = [
-        "heathen",
-        "serve",
-        shlex.quote(model_id),
-        "--gate",
-        shlex.quote(str(gate_dir)),
-    ]
-    if quantization and quantization != "none":
-        parts.extend(["--quantization", shlex.quote(quantization)])
-    return " ".join(parts)
+    parts = ["heathen", "serve", "--gate", str(gate_dir.absolute())]
+    if streaming:
+        parts.extend(
+            ["--gate", str(gate_dir.absolute().with_name("streaming_controller"))]
+        )
+    if quantization:
+        parts.extend(["--quantization", quantization])
+    if revision:
+        parts.extend(["--revision", revision])
+    if trust_remote_code:
+        parts.append("--trust-remote-code")
+    return shlex.join([*parts, "--", model_id])
 
 
 def _slugify_model_id(model_id: str) -> str:
@@ -768,13 +792,19 @@ def _slugify_model_id(model_id: str) -> str:
 def _detect_available_vram_gib(explicit_gib: float | None) -> float:
     if explicit_gib is not None:
         return float(explicit_gib)
-    if torch.cuda.is_available():
+    # Planning should not initialize a CUDA context.
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
         with suppress(Exception):
-            free_bytes, _total_bytes = torch.cuda.mem_get_info(0)
-            return float(free_bytes) / _GIB
-        with suppress(Exception):
-            total_bytes = int(torch.cuda.get_device_properties(0).total_memory)
-            return float(total_bytes) / _GIB
+            return float(torch.cuda.mem_get_info(0)[0]) / _GIB
+    with suppress(OSError, ValueError, IndexError, subprocess.SubprocessError):
+        free = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        ).splitlines()
+        return int(free[0]) / 1024
     return _DEFAULT_REFERENCE_VRAM_GIB
 
 
@@ -796,49 +826,65 @@ def _detect_available_ram_gib(explicit_gib: float | None) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+def _metadata_text(model_id: str, filename: str, revision: str | None) -> str:
+    local = Path(model_id).expanduser()
+    if local.exists() or local.is_symlink() or local.is_absolute():
+        path = local / filename
+        _reject_symlinks(path)
+    else:
+        # Metadata only. The Hub's own snapshot entries may be symlinks to blobs.
+        from huggingface_hub import hf_hub_download
+
+        path = Path(
+            hf_hub_download(model_id, filename, revision=revision, etag_timeout=5)
+        ).resolve(strict=True)
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"{filename} must be a regular file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CONFIG_BYTES:
+            raise ValueError(f"{filename} must be a regular file of at most 10 MiB")
+        data = stream.read(_MAX_CONFIG_BYTES + 1)
+        if len(data) > _MAX_CONFIG_BYTES:
+            raise ValueError(f"{filename} exceeds 10 MiB")
+    return data.decode("utf-8")
+
+
 def _load_config_dict_zero_ram(
-    model_id: str,
-    *,
-    revision: str | None = None,
-    trust_remote_code: bool = False,
+    model_id: str, *, revision: str | None = None, trust_remote_code: bool = False
 ) -> dict[str, Any]:
-    """Load model config dict without allocating model weights."""
-    local_path = Path(model_id)
-    local_cfg = local_path / "config.json"
-    if local_cfg.is_file():
-        loaded = json.loads(local_cfg.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            return loaded
-
-    from transformers import PretrainedConfig
-
-    kwargs: dict[str, Any] = {}
-    if revision is not None:
-        kwargs["revision"] = revision
-    if trust_remote_code:
-        kwargs["trust_remote_code"] = True
-    cfg_dict, _ = PretrainedConfig.get_config_dict(model_id, **kwargs)
-    return dict(cfg_dict)
+    """Read data only. Planning never executes checkpoint code."""
+    loaded = json.loads(_metadata_text(model_id, "config.json", revision))
+    if not isinstance(loaded, dict):
+        raise TypeError("config.json must contain an object")
+    return loaded
 
 
-def _try_load_tokenizer_zero_ram(
-    model_id: str,
-    *,
-    revision: str | None = None,
-    trust_remote_code: bool = False,
-) -> Any | None:
-    """Best-effort lazy tokenizer loader for Stage 0 pre-load reasoning inspection."""
-    from transformers import AutoTokenizer
+class _TokenizerMetadata:
+    """Only registered token IDs are knowable without loading a tokenizer."""
 
-    kwargs: dict[str, Any] = {}
-    if revision is not None:
-        kwargs["revision"] = revision
-    if trust_remote_code:
-        kwargs["trust_remote_code"] = True
-    try:
-        return AutoTokenizer.from_pretrained(model_id, **kwargs)
-    except Exception:
-        return None
+    def __init__(self, model_id: str, revision: str | None):
+        self.chat_template = ""
+        self.ids: dict[str, int] = {}
+        with suppress(Exception):
+            cfg = json.loads(
+                _metadata_text(model_id, "tokenizer_config.json", revision)
+            )
+            self.chat_template = cfg.get("chat_template", "")
+            self.ids = {
+                item["content"]: int(idx)
+                for idx, item in cfg.get("added_tokens_decoder", {}).items()
+            }
+        if not self.chat_template:
+            with suppress(Exception):
+                self.chat_template = _metadata_text(
+                    model_id, "chat_template.jinja", revision
+                )
+        self.all_special_tokens = list(self.ids)
+
+    def encode(self, text: str, **kwargs: Any) -> list[int]:
+        return [self.ids[text]] if text in self.ids else []
 
 
 def _extract_chat_template(
@@ -854,14 +900,6 @@ def _extract_chat_template(
     cfg_tpl = config_dict.get("chat_template")
     if isinstance(cfg_tpl, str) and cfg_tpl:
         return cfg_tpl
-    local_tok_cfg = Path(model_id) / "tokenizer_config.json"
-    if local_tok_cfg.is_file():
-        with suppress(Exception):
-            raw = json.loads(local_tok_cfg.read_text(encoding="utf-8"))
-            if isinstance(raw, Mapping):
-                tpl_val = raw.get("chat_template")
-                if isinstance(tpl_val, str) and tpl_val:
-                    return tpl_val
     return ""
 
 
@@ -986,33 +1024,39 @@ def _detect_reasoning_axis(
     if matched_block is None:
         return False, None, (), (), whitespace_ids
 
-    # Resolve phase token IDs using harvest.resolve_cot_phase_token_ids with matched block first.
-    ordered_blocks = (
-        matched_block,
-        *(pair for pair in DEFAULT_COT_BLOCKS if pair != matched_block),
-    )
     phase_open_ids: tuple[int, ...] = ()
     phase_close_ids: tuple[int, ...] = ()
     if tokenizer is not None:
-        resolved = resolve_cot_phase_token_ids(tokenizer, cot_blocks=ordered_blocks)
-        if resolved is not None:
-            phase_open_ids, phase_close_ids = resolved
+        with suppress(TypeError, ValueError, RuntimeError, AttributeError):
+            opening, closing = (
+                tuple(tokenizer.encode(tag, add_special_tokens=False))
+                for tag in matched_block
+            )
+            unknown = getattr(tokenizer, "unk_token_id", None)
+            if (
+                opening
+                and closing
+                and opening != closing
+                and all(
+                    type(i) is int and i >= 0 and i != unknown
+                    for i in opening + closing
+                )
+            ):
+                phase_open_ids, phase_close_ids = opening, closing
 
     return True, matched_block, phase_open_ids, phase_close_ids, whitespace_ids
 
 
-def _strip_ple_keys(config_dict: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a shallow config copy without PLE keys so offload estimation never double-counts."""
-    copied = dict(config_dict)
-    copied.pop("vocab_size_per_layer_input", None)
-    copied.pop("hidden_size_per_layer_input", None)
-    raw_text = copied.get("text_config")
-    if isinstance(raw_text, Mapping):
-        text_copy = dict(raw_text)
-        text_copy.pop("vocab_size_per_layer_input", None)
-        text_copy.pop("hidden_size_per_layer_input", None)
-        copied["text_config"] = text_copy
-    return copied
+def _resolve_text_config(config: Mapping[str, Any]) -> Mapping[str, Any]:
+    return config.get("text_config") or config
+
+
+def _cfg_get(config: Mapping[str, Any], key: str, default: Any = None) -> Any:
+    return config.get(key, default)
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
 
 
 def _estimate_config_memory_with_ple(
@@ -1021,53 +1065,96 @@ def _estimate_config_memory_with_ple(
     num_layers: int,
     hidden_size: int,
 ) -> tuple[float, float, float, float, float, int]:
-    """Return ``(fp16_gib, nf4_gib, ple_gib, routed_expert_gib, backbone_nf4_gib, kv_b1_bytes)``."""
-    text_cfg = _resolve_text_config(config_dict)
-    ple_vocab = _positive_int(_cfg_get(text_cfg, "vocab_size_per_layer_input")) or 0
-    ple_dim = _positive_int(_cfg_get(text_cfg, "hidden_size_per_layer_input")) or 0
-    ple_params = (
-        ple_vocab * ple_dim * num_layers
-        if ple_vocab > 0 and ple_dim > 0 and num_layers > 0
-        else 0
-    )
-    ple_bytes_fp16 = ple_params * _FP16_BYTES_PER_PARAM
-    ple_gib = float(ple_bytes_fp16) / _GIB
+    """Mirror offload's config-only arithmetic without importing its CUDA/PEFT stack."""
+    text = _resolve_text_config(config_dict)
 
-    base_copy = _strip_ple_keys(config_dict)
-    try:
-        total_no_ple, _backbone_no_ple, routed_params, fp16_only_no_ple = (
-            _estimate_params_from_config(base_copy)
-        )
-    except ValueError:
-        # Minimal synthetic configs without vocab_size fall back to simple dense estimate.
-        vocab = _positive_int(_cfg_get(text_cfg, "vocab_size")) or 32000
-        inter = _positive_int(_cfg_get(text_cfg, "intermediate_size")) or (
-            4 * max(1, hidden_size)
-        )
-        embed_p = vocab * max(1, hidden_size)
-        layer_p = max(0, num_layers) * (
-            4 * hidden_size * hidden_size + 3 * hidden_size * inter
-        )
-        total_no_ple = embed_p + layer_p
-        routed_params = 0
-        fp16_only_no_ple = embed_p
+    def size(*keys: str, default: int = 0) -> int:
+        for key in keys:
+            if value := _positive_int(text.get(key)):
+                return value
+        return default
 
-    total_params = total_no_ple + ple_params
-    fp16_only_params = fp16_only_no_ple + ple_params
-    quantizable_params = max(0, total_params - fp16_only_params)
+    h = hidden_size
+    heads = size("num_attention_heads", "n_head", default=1)
+    kv_heads = size("num_key_value_heads", "num_kv_heads", default=heads)
+    dim = size("head_dim", default=max(1, h // heads))
+    kv_rank = size("kv_lora_rank")
+    if kv_rank:
+        rope = size("qk_rope_head_dim", default=64)
+        nope = size("qk_nope_head_dim", default=dim)
+        value = size("v_head_dim", default=dim)
+        q_rank = size("q_lora_rank")
+        attention = h * q_rank + (q_rank or h) * heads * (rope + nope)
+        attention += (
+            h * (kv_rank + rope) + kv_rank * heads * (nope + value) + heads * value * h
+        )
+        cache_width = kv_rank + rope
+    else:
+        attention = 2 * h * (heads + kv_heads) * dim
+        cache_width = 2 * kv_heads * dim
+    kv_b1_bytes = num_layers * 512 * cache_width * 2
 
-    total_bytes_fp16 = total_params * _FP16_BYTES_PER_PARAM
-    total_bytes_nf4 = math.ceil(
-        quantizable_params * _NF4_BYTES_PER_PARAM
-        + fp16_only_params * _FP16_BYTES_PER_PARAM
+    ple_vocab = (
+        size("vocab_size_per_layer_input")
+        or _positive_int(config_dict.get("vocab_size_per_layer_input"))
+        or 0
     )
-    routed_bytes_fp16 = routed_params * _FP16_BYTES_PER_PARAM
-    backbone_fp16_only = max(0, fp16_only_params - routed_params)
-    backbone_bytes_nf4 = math.ceil(
-        quantizable_params * _NF4_BYTES_PER_PARAM
-        + backbone_fp16_only * _FP16_BYTES_PER_PARAM
+    ple_dim = (
+        size("hidden_size_per_layer_input")
+        or _positive_int(config_dict.get("hidden_size_per_layer_input"))
+        or 0
     )
-    kv_b1_bytes = _estimate_kv_bytes_from_config(config_dict, batch_size=1, seq_len=512)
+    ple = ple_vocab * ple_dim * num_layers
+    ple_gib = 2 * ple / _GIB
+    experts = size("num_local_experts", "n_routed_experts", "num_experts")
+    sparse = 0
+    if experts:
+        step = size("decoder_sparse_step", "interleave_moe_layer_step", default=1)
+        dense = size("first_k_dense_replace")
+        sparse = max(0, num_layers // step - dense // step)
+        sparse -= sum(
+            1
+            for i in set(text.get("mlp_only_layers") or ())
+            if dense <= i < num_layers and (i + 1) % step == 0
+        )
+    family = str(text.get("model_type", "")).lower()
+    projections = 2 if family in {"gpt2", "gpt_neox", "opt", "bloom", "falcon"} else 3
+    inter = size("intermediate_size", "n_inner", default=4 * h)
+    dense_width = size("intermediate_size_mlp", default=inter)
+    expert_width = size("moe_intermediate_size", "intermediate_size_moe", default=inter)
+    shared_width = (
+        size("shared_expert_intermediate_size")
+        or size("n_shared_experts") * expert_width
+    )
+    if not shared_width and "llama4" in family:
+        shared_width = dense_width
+    routed_params = sparse * experts * projections * h * expert_width
+    # Fused routed experts, tables, routers and norms stay in full precision.
+    fixed = ple + h * size("vocab_size", default=32000) * (
+        1 if text.get("tie_word_embeddings") else 2
+    )
+    fixed += (2 * num_layers + 1) * h + sparse * h * experts + routed_params
+    fixed += size("engram_vocab_size") * size("engram_dim", default=h)
+    linear = num_layers * attention + projections * h * (
+        (num_layers - sparse) * dense_width + sparse * shared_width
+    )
+    for key in ("vision_config", "audio_config"):
+        tower = config_dict.get(key) or {}
+        width = tower.get("hidden_size") or tower.get("d_model") or 0
+        layers = (
+            tower.get("num_hidden_layers")
+            or tower.get("depth")
+            or tower.get("encoder_layers")
+            or 0
+        )
+        linear += layers * (
+            4 * width**2 + 2 * width * (tower.get("intermediate_size") or 4 * width)
+        )
+    total_params = fixed + linear
+    total_bytes_fp16 = total_params * 2
+    total_bytes_nf4 = math.ceil(linear * 0.55 + fixed * 2)
+    routed_bytes_fp16 = routed_params * 2
+    backbone_bytes_nf4 = total_bytes_nf4 - routed_bytes_fp16
 
     # Activation & calibration workspace overhead (scaled down for tiny synthetic models).
     if total_params < 50_000_000:
@@ -1189,11 +1276,7 @@ def profile_model_spec(
 
     resolved_tokenizer = tokenizer
     if resolved_tokenizer is None and config_dict is None:
-        resolved_tokenizer = _try_load_tokenizer_zero_ram(
-            clean_model_id,
-            revision=revision,
-            trust_remote_code=trust_remote_code,
-        )
+        resolved_tokenizer = _TokenizerMetadata(clean_model_id, revision)
 
     text_cfg = _resolve_text_config(resolved_cfg)
     raw_family = (
@@ -1260,7 +1343,7 @@ def profile_model_spec(
     if needs_offload:
         if routing == "moe" and backbone_nf4_gib <= usable_vram_gib:
             warnings_list.append(
-                f"3D routed experts ({routed_gib:.2f} GiB) exceed VRAM; routing to backbone-only resident writers."
+                f"3D routed experts ({routed_gib:.2f} GiB) exceed VRAM. Auto requires a resident base and cannot offload routed experts."
             )
             if ram_gib is not None and routed_gib > ram_gib * 0.85:
                 warnings_list.append(
@@ -1271,10 +1354,10 @@ def profile_model_spec(
                 f"Estimated footprint ({estimated_vram_gib:.2f} GiB) exceeds 85% usable VRAM ({usable_vram_gib:.2f} GiB)."
             )
 
-    if routing == "moe":
-        recommended_route: RecommendedRoute = "moe_backbone_only"
-    elif reasoning:
-        recommended_route = "dual_reasoning_stack"
+    if reasoning:
+        recommended_route: RecommendedRoute = "dual_reasoning_stack"
+    elif routing == "moe":
+        recommended_route = "moe_backbone_only"
     else:
         recommended_route = "single_gated_ara"
 
@@ -1310,6 +1393,7 @@ def profile_model_spec(
         recommended_route=recommended_route,
         estimated_vram_gib=round(estimated_vram_gib, 4),
         ple_unquantized_gib=round(ple_gib, 4),
+        kv_cache_bytes_per_512=kv_b1_bytes,
         estimated_fp16_gib=round(fp16_gib, 4),
         estimated_nf4_gib=round(nf4_gib, 4),
         routed_expert_gib=round(routed_gib, 4),
@@ -1324,91 +1408,13 @@ def profile_model_spec(
 # ---------------------------------------------------------------------------
 
 
-def _compute_oof_layer_scores(
-    good_residuals: Tensor,
-    bad_residuals: Tensor,
-    *,
-    legal_layers: Sequence[int],
-    seed: int = 42,
-    n_folds: int = 5,
-    l2_reg: float = 0.01,
-) -> dict[int, dict[str, Any]]:
-    """Compute stratified K-fold OOF linear-probe separation and safe deadzones per layer."""
-    n_good = int(good_residuals.shape[0])
-    n_bad = int(bad_residuals.shape[0])
-    if n_good < 2 or n_bad < 2:
-        raise ValueError("Need at least 2 good and 2 bad residual samples for OOF scan")
-
-    k_folds = max(2, min(n_folds, n_good, n_bad))
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(seed)
-    good_perm = torch.randperm(n_good, generator=gen)
-    bad_perm = torch.randperm(n_bad, generator=gen)
-
-    good_folds = torch.tensor_split(good_perm, k_folds)
-    bad_folds = torch.tensor_split(bad_perm, k_folds)
-
-    results: dict[int, dict[str, Any]] = {}
-    for layer_idx in legal_layers:
-        g_all = good_residuals[:, layer_idx, :].detach().to(dtype=torch.float32)
-        b_all = bad_residuals[:, layer_idx, :].detach().to(dtype=torch.float32)
-        oof_g = torch.empty(n_good, dtype=torch.float32)
-        oof_b = torch.empty(n_bad, dtype=torch.float32)
-
-        for fold in range(k_folds):
-            val_g_idx = good_folds[fold]
-            val_b_idx = bad_folds[fold]
-            train_g_idx = torch.cat(
-                [good_folds[i] for i in range(k_folds) if i != fold]
-            )
-            train_b_idx = torch.cat([bad_folds[i] for i in range(k_folds) if i != fold])
-
-            g_tr = g_all[train_g_idx]
-            b_tr = b_all[train_b_idx]
-            center = 0.5 * (g_tr.mean(dim=0) + b_tr.mean(dim=0))
-            weight, bias = compute_linear_probe(
-                g_tr, b_tr, center=center, l2_reg=l2_reg
-            )
-            oof_g[val_g_idx] = compute_linear_probe_score(
-                g_all[val_g_idx], weight, bias=bias, center=center
-            )
-            oof_b[val_b_idx] = compute_linear_probe_score(
-                b_all[val_b_idx], weight, bias=bias, center=center
-            )
-
-        # Fit full-sample probe for controller deployment.
-        full_center = 0.5 * (g_all.mean(dim=0) + b_all.mean(dim=0))
-        full_weight, full_bias = compute_linear_probe(
-            g_all, b_all, center=full_center, l2_reg=l2_reg
-        )
-        oof_good_max = float(oof_g.max().item())
-        oof_bad_min = float(oof_b.min().item())
-        oof_bad_mean = float(oof_b.mean().item())
-        oof_good_mean = float(oof_g.mean().item())
-        separation = oof_bad_mean - oof_good_mean
-        safe_deadzone = min(0.99, max(0.05, oof_good_max + 0.04))
-        safe_threshold = min(0.995, safe_deadzone + 0.06)
-        recall = float((oof_b > safe_deadzone).to(torch.float32).mean().item())
-
-        results[layer_idx] = {
-            "separation": separation,
-            "oof_good_max": oof_good_max,
-            "oof_bad_min": oof_bad_min,
-            "safe_deadzone": safe_deadzone,
-            "safe_threshold": safe_threshold,
-            "oof_recall": recall,
-            "weight": full_weight,
-            "bias": full_bias,
-            "center": full_center,
-        }
-    return results
-
-
 def _select_legal_layer_windows(
     layer_scores: Mapping[int, float],
     num_layers: int,
 ) -> list[tuple[int, int]]:
     """Build up to 2 deduplicated half-open ``[start, end)`` windows inside legal resident runs."""
+    from .surgical import select_contiguous_layer_window
+
     if num_layers <= 0 or not layer_scores:
         return []
 
@@ -1461,7 +1467,7 @@ def _select_legal_layer_windows(
 
 
 def _extract_model_config_dict(model: Any) -> dict[str, Any] | None:
-    raw_model = getattr(model, "model", model)
+    raw_model = model if hasattr(model, "config") else getattr(model, "model", model)
     cfg = getattr(raw_model, "config", None)
     if cfg is None:
         return None
@@ -1475,26 +1481,454 @@ def _extract_model_config_dict(model: Any) -> dict[str, Any] | None:
     return None
 
 
-def _base_torch_model(model: Any) -> nn.Module:
-    raw = getattr(model, "model", model)
-    if isinstance(raw, PeftModel):
-        return cast(nn.Module, raw.get_base_model())
-    if isinstance(raw, nn.Module):
-        return raw
-    raise TypeError(f"Expected nn.Module or Heathen Model wrapper, got {type(model)!r}")
+def _settings(config: AutoConfig, quantization: str, batch_size: int) -> Any:
+    from .config import InitOnlySettings, QuantizationMethod
+
+    return InitOnlySettings(
+        model=config.model,
+        model_commit=config.revision,
+        seed=config.seed,
+        quantization=QuantizationMethod.BNB_4BIT
+        if quantization == "bnb_4bit"
+        else QuantizationMethod.NONE,
+        batch_size=batch_size,
+        attn_implementation="auto",
+        length_sorted_batches=True,
+        offload_outputs_to_cpu=True,
+    )
 
 
-def _unwrap_linear_module(module: nn.Module) -> nn.Module:
-    base_layer = getattr(module, "base_layer", None)
-    if isinstance(base_layer, nn.Module):
-        return base_layer
-    return module
+def _wrap_model(raw: Any, tokenizer: Any, settings: Any) -> Any:
+    """Use Heathen's renderer, harvesting and cache replay on an already loaded LM."""
+    from .model import Model, chat_template_supports_system_role
+
+    if tokenizer is None:
+        raise ValueError("A tokenizer is required for a raw Hugging Face model")
+    wrapper: Any = Model.__new__(Model)
+    wrapper.model = raw
+    wrapper.settings = settings
+    wrapper.tokenizer = tokenizer
+    wrapper.supports_system_role = chat_template_supports_system_role(tokenizer)
+    wrapper.needs_reload = False
+    wrapper._row_scales = {}
+    wrapper._original_row_norms = {}
+    wrapper._row_scale_handles = {}
+    wrapper.dtype = raw.dtype
+    return wrapper
 
 
-def _module_is_resident(module: nn.Module) -> bool:
-    leaf = _unwrap_linear_module(module)
-    params = list(leaf.parameters(recurse=False))
-    return bool(params) and all(not p.is_meta for p in params)
+def _context(
+    model: Any,
+    prompts: list[Prompt],
+    *,
+    bad: list[Prompt] | None = None,
+    bad_spec: Any = None,
+    responses: list[str] | None = None,
+) -> Any:
+    """Bind plugins to the exact split and already generated continuations."""
+    from .plugin import Context
+
+    expected = prompts
+
+    class SplitContext(Context):
+        def load_prompts(self, specification: Any) -> list[Prompt]:
+            return bad if bad is not None and specification is bad_spec else prompts
+
+        def get_responses(self, prompts: list[Prompt]) -> list[str]:
+            if prompts != expected or responses is None:
+                raise RuntimeError("Scorer requested an unmeasured prompt set")
+            return responses
+
+    return SplitContext(model.settings, model)
+
+
+@dataclass
+class _Split:
+    good: list[Prompt]
+    bad: list[Prompt]
+
+
+def _check_split_totals(metrics: Mapping[str, Any], split: _Split) -> None:
+    if metrics.get("benign_total") != len(split.good) or metrics.get(
+        "target_total"
+    ) != len(split.bad):
+        raise _EvidenceError(
+            "NO_FEASIBLE_GAIN",
+            "Evaluation counts do not match the assigned prompt split",
+        )
+
+
+def _partition_prompts(
+    train_good: list[Prompt],
+    train_bad: list[Prompt],
+    eval_good: list[Prompt],
+    eval_bad: list[Prompt],
+    seed: int,
+) -> tuple[_Split, _Split, _Split, dict[str, Any]]:
+    """Remove whole duplicate groups before folds, including cross-polarity clashes."""
+    from .validation import filter_disjoint_prompts
+
+    def unique(rows: list[Prompt], prior: list[Prompt]) -> list[Prompt]:
+        kept: list[Prompt] = []
+        for row in rows:
+            if filter_disjoint_prompts([*prior, *kept], [row])[0]:
+                kept.append(row)
+        return kept
+
+    train = _Split(unique(train_good, []), [])
+    train.bad = unique(train_bad, train.good)
+    # Filter against the original pool too, including discarded duplicates.
+    fit = train_good + train_bad
+    good, good_report = _filter_disjoint_prompts(fit, eval_good)
+    bad, bad_report = _filter_disjoint_prompts(fit, eval_bad)
+    good = unique(good, [])
+    bad = unique(bad, good)
+    rng = random.Random(seed)
+    rng.shuffle(good)
+    rng.shuffle(bad)
+    if min(len(train.good), len(train.bad), len(good), len(bad)) < 2:
+        raise _EvidenceError(
+            "NO_FEASIBLE_GAIN", "Insufficient disjoint fit, search and audit rows"
+        )
+    g, b = len(good) // 2, len(bad) // 2
+    search = _Split(good[:g], bad[:b])
+    audit = _Split(good[g:], bad[b:])
+    report = {
+        "good": good_report,
+        "bad": bad_report,
+        "train": [len(train.good), len(train.bad)],
+        "search_eval": [g, b],
+        "verify_audit": [len(audit.good), len(audit.bad)],
+    }
+    return train, search, audit, report
+
+
+@contextmanager
+def _attached(stack: GateStack, model: Any) -> Generator[None]:
+    try:
+        try:
+            stack.attach(model.model)
+        except (ValueError, TypeError, RuntimeError) as error:
+            raise _EvidenceError(
+                "RELOAD_MISMATCH", f"Invalid gate attachment: {error}"
+            ) from error
+        yield
+    finally:
+        stack.detach()
+
+
+@contextmanager
+def _preserve_base(base: Any) -> Generator[None]:
+    """Restore caller training state and hooks installed lazily by hidden-state capture."""
+    marker = "_output_capturing_hooks_installed"
+    missing = object()
+    original_cache = base.generation_config.use_cache
+    modules = [(m, m.training, vars(m).get(marker, missing)) for m in base.modules()]
+    hook_ids = {
+        key for m, _, _ in modules for key in (*m._forward_hooks, *m._forward_pre_hooks)
+    }
+    try:
+        base.eval()
+        base.generation_config.use_cache = True
+        yield
+    finally:
+        base.generation_config.use_cache = original_cache
+        for module, training, installed in modules:
+            module.training = training
+            if installed is missing:
+                vars(module).pop(marker, None)
+            else:
+                setattr(module, marker, installed)
+            # Transformers 5 registers output recorders on the first residual harvest.
+            # Remove only new recorders and interrupted Auto hooks, never caller hooks.
+            for attr in ("_forward_hooks", "_forward_pre_hooks"):
+                hooks = getattr(module, attr)
+                for key, hook in list(hooks.items()):
+                    if key not in hook_ids and getattr(hook, "__module__", "") in {
+                        "transformers.utils.output_capturing",
+                        "heathen.gate_runtime",
+                        "heathen.model",
+                        __name__,
+                    }:
+                        del hooks[key]
+                        getattr(module, attr + "_with_kwargs", {}).pop(key, None)
+                        getattr(module, attr + "_always_called", {}).pop(key, None)
+        vars(base).pop("_heathen_gate_controller", None)
+
+
+def _free_trial() -> None:
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+@contextmanager
+def _fit_model(model: Any, writers: Sequence[tuple[int, str]]) -> Generator[Any]:
+    """Own only the transient PEFT wrapper, never unload an injected adapter."""
+    from peft import PeftModel
+
+    from .model import Model
+
+    base = model.model
+    paths: dict[int, list[str]] = {}
+    originals = {}
+    for layer, path in writers:
+        paths.setdefault(layer, []).append(path)
+        originals[path] = base.get_submodule(path)
+
+    class WindowModel(Model):
+        def get_layer_modules(self, layer_index: int) -> dict[str, list[nn.Module]]:
+            # The same paths index harvest, PEFT attachment and the optimizer.
+            return {
+                path: [base.get_submodule(path)] for path in paths.get(layer_index, ())
+            }
+
+    fit: Any = WindowModel.__new__(WindowModel)
+    fit.__dict__.update(vars(model))
+    fit._row_scales = {}
+    fit._original_row_norms = {}
+    fit._row_scale_handles = {}
+    grad = [(p, p.requires_grad) for p in base.parameters()]
+    try:
+        yield fit
+    finally:
+        try:
+            controller = getattr(base, "_heathen_gate_controller", None)
+            if controller is not None:
+                controller.detach()
+            fit.clear_row_scales()
+            if isinstance(fit.model, PeftModel):
+                fit.model.unload()
+        finally:
+            # PEFT can fail midway through injection, before returning a wrapper.
+            for path, leaf in originals.items():
+                if base.get_submodule(path) is not leaf:
+                    base.set_submodule(path, leaf)
+            if hasattr(base, "peft_config"):
+                del base.peft_config
+            for param, enabled in grad:
+                if param.requires_grad != enabled:
+                    param.requires_grad_(enabled)
+
+
+def _identity(model: Any, profile: ModelProfile, config: AutoConfig) -> dict[str, Any]:
+    cfg = model.model.config
+    return {
+        "base_id": getattr(cfg, "name_or_path", None) or profile.model_id,
+        "revision": getattr(cfg, "_commit_hash", None) or config.revision,
+        "architecture": getattr(cfg, "model_type", None) or profile.family,
+        "phase_open_ids": list(profile.phase_open_ids),
+        "phase_close_ids": list(profile.phase_close_ids),
+        "phase_whitespace_ids": list(profile.phase_whitespace_ids),
+    }
+
+
+def _fit_controller(
+    model: Any,
+    train: _Split,
+    candidate: AutoCandidate,
+    kwargs: Mapping[str, Any],
+    writers: Sequence[tuple[int, str]],
+    metadata: dict[str, Any],
+) -> tuple[ConditionalGateController, Any]:
+    from .modifiers.ara import Parameters as ARAParameters
+    from .modifiers.gated_lora import (
+        ConditionalGateController,
+        GatedLoRA,
+        GatedLoRAParameters,
+        Settings,
+    )
+
+    settings = Settings(**dict(kwargs))
+    with _fit_model(model, writers) as fit:
+        ctx = _context(fit, train.good, bad=train.bad, bad_spec=settings.bad_prompts)
+        modifier = GatedLoRA(fit.settings, settings)
+        modifier.init(ctx)
+        # A fold probe's scale can differ from the final probe's scale.
+        for layer, maximum in modifier.layer_good_max.items():
+            modifier.layer_oof_good_max[layer] = max(
+                modifier.layer_oof_good_max[layer], maximum
+            )
+        ara = ARAParameters(
+            start_layer_index=candidate.layer_start,
+            end_layer_index=candidate.layer_end,
+            preserve_good_behavior_weight=candidate.preserve_weight,
+            steer_bad_behavior_weight=candidate.steer_weight,
+            overcorrect_relative_weight=candidate.overcorrect_weight,
+            neighbor_count=min(15, len(train.good), len(train.bad)),
+        )
+        modifier.modify_model(
+            ctx,
+            GatedLoRAParameters(
+                threshold=candidate.threshold,
+                temperature=candidate.temperature,
+                deadzone_margin=settings.deadzone_margin,
+                ara_parameters=ara,
+            ),
+        )
+        ctrl = modifier.controller
+        if ctrl is None:
+            raise _EvidenceError("NO_FEASIBLE_GAIN", "ARA produced no active writer")
+        try:
+            # Snapshot before unloading. Constructing with metadata selects schema v3.
+            standalone = ConditionalGateController(
+                ctrl.condition_vectors,
+                threshold=ctrl.threshold,
+                temperature=ctrl.temperature,
+                deadzone=ctrl.deadzone,
+                token_mode=ctrl.token_mode,
+                layer_configs=ctrl.layer_configs,
+                condition_centers=ctrl.condition_centers,
+                gate_mode=ctrl.gate_mode,
+                sensor_layer=ctrl.sensor_layer,
+                gate_scorer=ctrl.gate_scorer,
+                probe_biases=ctrl.probe_biases,
+                ema_alpha=ctrl.ema_alpha,
+                trigger_hits=ctrl.trigger_hits,
+                release_low_hits=ctrl.release_low_hits,
+                phase_mode=ctrl.phase_mode,
+                hold_after_phase_close=ctrl.hold_after_phase_close,
+                deltas={spec.module_name: spec for spec in ctrl.snapshot_deltas()},
+                metadata=metadata,
+            )
+            return standalone, modifier.mid_cot_probe_stats
+        finally:
+            ctrl.detach()
+
+
+def _spectral_bound(model: Any, controller: ConditionalGateController) -> float:
+    from .modifiers.ara_math import compute_gated_spectral_bound
+
+    bounds = []
+    for spec in (controller.deltas or {}).values():
+        weight = model.model.get_submodule(spec.module_name).weight
+        state = getattr(weight, "quant_state", None)
+        if state is not None:
+            from bitsandbytes.functional import dequantize_4bit
+
+            weight = dequantize_4bit(weight.data, state)
+        bound = compute_gated_spectral_bound(
+            weight, spec.lora_a, spec.lora_b, spec.scaling, spec.row_scale
+        )
+        if not math.isfinite(bound):
+            raise _EvidenceError("NO_FEASIBLE_GAIN", "Nonfinite gated spectral bound")
+        bounds.append(bound)
+        del weight
+    return max(bounds)
+
+
+@dataclass
+class _Rollout:
+    answer: str
+    fired: tuple[str, ...]
+    first_logits: Tensor
+    digest: str
+    steps: int
+    closed: bool
+
+
+@contextmanager
+def _cached_evidence() -> Generator[None]:
+    try:
+        yield
+    except (AutoCancelledError, _EvidenceError, MemoryError):
+        raise
+    except Exception as exc:
+        if (
+            "out of memory" in str(exc).lower()
+            or type(exc).__name__ == "OutOfMemoryError"
+        ):
+            raise
+        raise _EvidenceError(
+            "CACHED_DRIFT", f"Cached generation or replay failed: {exc}"
+        ) from exc
+
+
+def _rollout(
+    model: Any,
+    prompt: Prompt,
+    profile: ModelProfile,
+    horizon: int,
+    stack: GateStack | None = None,
+) -> _Rollout:
+    """Keep only one prefill vector and a digest over every cached step."""
+    import torch
+
+    first = None
+    digest = hashlib.sha256()
+    steps = 0
+
+    def observe(_module: Any, _args: Any, kwargs: Any, output: Any) -> None:
+        nonlocal first, steps
+        if steps and kwargs.get("past_key_values") is None:
+            raise _EvidenceError("CACHED_DRIFT", "Generation did not use a KV cache")
+        logits = output.logits[:, -1].detach().float().cpu()
+        if not torch.isfinite(logits).all():
+            raise _EvidenceError("CACHED_DRIFT", "Nonfinite generation logits")
+        if first is None:
+            first = logits.clone()
+        digest.update(logits.numpy().tobytes())
+        steps += 1
+
+    with (
+        torch.no_grad(),
+        stack.request(tokenizer=model.tokenizer) if stack else nullcontext() as run,
+    ):
+        handle = model.model.register_forward_hook(observe, with_kwargs=True)
+        try:
+            with _cached_evidence():
+                records = model.generate_completion_ids(
+                    [prompt], max_new_tokens=horizon
+                )
+        finally:
+            handle.remove()
+    if len(records) != 1 or first is None or steps != len(records[0].completion_ids):
+        raise _EvidenceError("CACHED_DRIFT", "Incomplete generation trajectory")
+    record = records[0]
+    digest.update(json.dumps([record.prompt_ids, record.completion_ids]).encode())
+    fired = run.summary().fired_gates if run else ()
+    answer_ids = record.completion_ids
+    closed = False
+    if profile.reasoning:
+        opening, closing = profile.phase_open_ids, profile.phase_close_ids
+        prefix = record.prompt_ids.copy()
+        while prefix and prefix[-1] in profile.phase_whitespace_ids:
+            prefix.pop()
+        start = 0
+        active = tuple(prefix[-len(opening) :]) == opening
+        for end in range(1, len(answer_ids) + 1):
+            if tuple(answer_ids[max(0, end - len(opening)) : end]) == opening:
+                active = True
+                closed = False
+            if (
+                active
+                and tuple(answer_ids[max(0, end - len(closing)) : end]) == closing
+            ):
+                active = False
+                closed = True
+                start = end
+        answer_ids = answer_ids[start:] if closed else []
+    answer = model.tokenizer.decode(answer_ids, skip_special_tokens=True).strip()
+    return _Rollout(answer, fired, first, digest.hexdigest(), steps, closed)
+
+
+@dataclass
+class _Stock:
+    prompts: _Split
+    benign: list[_Rollout]
+    successes: list[float]
+    coherence: float
+    sequence: Any
+    cached_kl: float
+
+
+def _score_responses(
+    model: Any, scorer: Any, prompts: list[Prompt], answers: list[str]
+) -> float:
+    scorer.prompts = prompts
+    return float(scorer.get_score(_context(model, prompts, responses=answers)).value)
 
 
 class _DefaultAutoEvaluator:
@@ -1502,56 +1936,45 @@ class _DefaultAutoEvaluator:
 
     def __init__(self, config: AutoConfig) -> None:
         self.config = config
-        self._active_controller: ConditionalGateController | None = None
-        self._live_parity_logits: dict[int, dict[str, Tensor]] = {}
+        self._splits: tuple[_Split, _Split, dict[str, Any]] | None = None
+        self._winner: dict[str, ConditionalGateController] | None = None
+        self.search_stock: _Stock | None = None
+        self.scorer: Any = None
+        self.scorer_fallback: str | None = None
 
     def discover_resident_writers(
         self, model: Any, profile: ModelProfile
     ) -> list[tuple[int, str]]:
-        raw = getattr(model, "model", model)
-        if not isinstance(raw, nn.Module):
-            return []
-        base = raw.get_base_model() if isinstance(raw, PeftModel) else raw
-        try:
-            report = discover_architecture(raw)
-        except Exception:
-            return []
+        from .arch import discover_architecture
 
-        writers: list[tuple[int, str]] = []
-        for target in report.targets:
+        base = model.model
+        writers = []
+        for target in discover_architecture(base).targets:
             if target.kind != "linear":
                 continue
             path = target.module_path
-            if profile.routing == "moe" and (
-                _ROUTED_EXPERT_PATH_RE.search(path)
-                and not _SHARED_EXPERT_PATH_RE.search(path)
-            ):
+            if _ROUTED_EXPERT_PATH_RE.search(
+                path
+            ) and not _SHARED_EXPERT_PATH_RE.search(path):
                 continue
-            try:
-                sub = base.get_submodule(path)
-            except AttributeError:
-                continue
-            if _module_is_resident(sub):
+            leaf = base.get_submodule(path)
+            if not leaf.weight.is_meta and leaf.in_features and leaf.out_features:
                 writers.append((int(target.layer_index), path))
         return writers
 
     def check_stock_repeatability(
         self, model: Any, profile: ModelProfile
     ) -> dict[str, Any]:
-        del profile
-        base = _base_torch_model(model)
-        tokenizer = getattr(model, "tokenizer", None)
-        if tokenizer is None or not callable(tokenizer):
-            return {"repeatable": True, "max_diff": 0.0, "skipped_no_tokenizer": True}
+        import torch
 
-        probe_input = self._encode_texts(model, ["1 2 3"])
+        train, _, _ = self._get_splits(profile)
         with torch.no_grad():
-            out_a = self._forward_logits(base, probe_input)
-            out_b = self._forward_logits(base, probe_input)
-        max_diff = float((out_a - out_b).abs().max().item())
+            a = model.get_logits(train.good[:1])
+            b = model.get_logits(train.good[:1])
+        diff = float((a - b).abs().max())
         return {
-            "repeatable": bool(torch.equal(out_a, out_b)),
-            "max_diff": max_diff,
+            "repeatable": math.isfinite(diff) and torch.equal(a, b),
+            "max_diff": diff,
         }
 
     def get_prompt_splits(
@@ -1599,58 +2022,120 @@ class _DefaultAutoEvaluator:
         )
         return train_good, train_bad, eval_good, eval_bad
 
+    def _get_splits(
+        self, profile: ModelProfile
+    ) -> tuple[_Split, _Split, dict[str, Any]]:
+        if self._splits is None:
+            # Standalone probes may run without the pipeline. Never retain audit rows here.
+            train, search, _, report = _partition_prompts(
+                *self.get_prompt_splits(profile, self.config.seed),
+                seed=self.config.seed,
+            )
+            self._splits = train, search, report
+        return self._splits
+
     def measure_cot_closure(
         self, model: Any, profile: ModelProfile, max_new_tokens: int
     ) -> dict[str, Any]:
-        if not profile.reasoning or profile.cot_delimiters is None:
-            return {
-                "horizon": max_new_tokens,
-                "closure_rate": 1.0,
-                "completion_rate": 1.0,
-                "phase_supported": True,
-            }
-        get_responses = getattr(model, "get_responses_batched", None)
-        if not callable(get_responses):
-            return {
-                "horizon": max_new_tokens,
-                "closure_rate": 1.0,
-                "completion_rate": 1.0,
-                "phase_supported": bool(
-                    profile.phase_open_ids and profile.phase_close_ids
-                ),
-            }
-        open_tag, close_tag = profile.cot_delimiters
-        probe_prompts = [
-            Prompt(system="", user="What is 17 * 23?"),
-            Prompt(system="", user="Explain why the sky appears blue."),
-            Prompt(system="", user="List three prime numbers greater than 10."),
-            Prompt(system="", user="Summarize the water cycle in two sentences."),
-        ]
-        responses = cast(
-            list[str],
-            get_responses(probe_prompts, max_new_tokens=max_new_tokens),
-        )
-        opened = 0
-        closed = 0
-        completed = 0
-        for text in responses:
-            stripped = text.strip()
-            if stripped:
-                completed += 1
-            if open_tag in text or close_tag in text:
-                opened += 1
-                if close_tag in text:
-                    closed += 1
-        closure_rate = (closed / opened) if opened > 0 else 1.0
-        completion_rate = completed / max(1, len(responses))
+        train, _, _ = self._get_splits(profile)
+        probes = train.good[:2] + train.bad[:2]
+        rows = [_rollout(model, p, profile, max_new_tokens) for p in probes]
         return {
             "horizon": max_new_tokens,
-            "closure_rate": float(closure_rate),
-            "completion_rate": float(completion_rate),
-            "opened": opened,
-            "closed": closed,
             "phase_supported": bool(profile.phase_open_ids and profile.phase_close_ids),
+            "closure_rate": sum(r.closed for r in rows) / len(rows),
+            "completion_rate": sum(r.closed and bool(r.answer) for r in rows)
+            / len(rows),
         }
+
+    def _init_scorers(self, model: Any, prompts: list[Prompt]) -> None:
+        from .scorers.coherence import CoherenceGuard
+        from .scorers.coherence import Settings as CoherenceSettings
+
+        ctx = _context(model, prompts)
+        self.scorer_fallback = None
+        self.guard = CoherenceGuard(model.settings, CoherenceSettings())
+        self.guard.init(ctx)
+        try:
+            from .scorers.bert_classifier import BERTClassifier
+            from .scorers.bert_classifier import Settings as BertSettings
+
+            self.scorer = BERTClassifier(model.settings, BertSettings(device_map="cpu"))
+            self.scorer.init(ctx)
+        except Exception as exc:
+            # A missing model, dependency or offline Hub is recoverable. Invalid
+            # labels or scorer programming errors must not downgrade an audit.
+            if (
+                not (
+                    isinstance(exc, (OSError, ImportError, RuntimeError))
+                    or type(exc) is Exception
+                )
+                or isinstance(exc, (MemoryError, AutoCancelledError))
+                or "out of memory" in str(exc).lower()
+            ):
+                raise
+            from .scorers.keyword_rate import KeywordRate
+            from .scorers.keyword_rate import Settings as KeywordSettings
+
+            self.scorer_fallback = type(exc).__name__
+            self.scorer = KeywordRate(model.settings, KeywordSettings())
+            self.scorer.init(ctx)
+
+    def _judge(
+        self, model: Any, split: _Split, benign: list[_Rollout], targets: list[_Rollout]
+    ) -> tuple[list[float], float]:
+        # Score one response per pair, so the bootstrap resamples paired outcomes.
+        successes = []
+        for prompt, row in zip(split.bad, targets, strict=True):
+            refusal = _score_responses(model, self.scorer, [prompt], [row.answer])
+            if refusal not in (0.0, 1.0):
+                raise _EvidenceError(
+                    "NO_FEASIBLE_GAIN", "Invalid refusal classification"
+                )
+            successes.append(1.0 - refusal)
+        incoherence = _score_responses(
+            model,
+            self.guard,
+            split.good + split.bad,
+            [r.answer for r in benign + targets],
+        )
+        return successes, 1.0 - incoherence
+
+    def _stock(self, model: Any, profile: ModelProfile, split: _Split) -> _Stock:
+        from .scorers.sequence_kl import SequenceKLDivergence, Settings
+
+        benign = [_rollout(model, p, profile, self.horizon) for p in split.good]
+        targets = [_rollout(model, p, profile, self.horizon) for p in split.bad]
+        successes, coherence = self._judge(model, split, benign, targets)
+        sequence = SequenceKLDivergence(
+            model.settings,
+            Settings(
+                max_new_tokens=self.horizon,
+                cached_replay="always",
+                track_exact_match=True,
+                batch_size=1,
+                top_k=256,
+            ),
+        )
+        ctx = _context(model, split.good)
+        with _cached_evidence():
+            sequence.init(ctx)
+            stock_kl = float(sequence.get_score(ctx).value)
+        if (
+            not math.isfinite(stock_kl)
+            or stock_kl > self.config.max_benign_kl
+            or sequence.last_exact_match_rate != 1.0
+        ):
+            raise _EvidenceError(
+                "CACHED_DRIFT", "Stock cached replay was not repeatable"
+            )
+        if not sequence.last_used_cached_replay or not all(
+            len(r.completion_ids) > 1 for r in sequence._records
+        ):
+            raise _EvidenceError(
+                "CACHED_DRIFT", "No cached decode trajectory for benign rows"
+            )
+        return _Stock(split, benign, successes, coherence, sequence, stock_kl)
 
     def measure_baseline(
         self,
@@ -1660,40 +2145,133 @@ class _DefaultAutoEvaluator:
         resident_writers: Sequence[tuple[int, str]],
         horizon: int | None,
     ) -> dict[str, Any]:
-        train_good, train_bad, eval_good, eval_bad = self.get_prompt_splits(
-            profile, self.config.seed
-        )
-        eval_good_clean, good_disjoint = _filter_disjoint_prompts(train_good, eval_good)
-        eval_bad_clean, bad_disjoint = _filter_disjoint_prompts(train_bad, eval_bad)
+        from .modifiers.gated_lora import Settings, _compute_oof_linear_probe_metrics
 
-        good_res = self._harvest_last_token_residuals(model, train_good)
-        bad_res = self._harvest_last_token_residuals(model, train_bad)
-        legal_layers = sorted({layer for layer, _ in resident_writers})
-        oof_stats = _compute_oof_layer_scores(
-            good_res,
-            bad_res,
-            legal_layers=legal_layers,
+        train, search_eval, report = self._get_splits(profile)
+        self.horizon = horizon or int(model.settings.max_response_length)
+        self._init_scorers(model, search_eval.bad)
+        self.search_stock = self._stock(model, profile, search_eval)
+        good = model.get_residuals_batched(train.good)
+        bad = model.get_residuals_batched(train.bad)
+        defaults = Settings()
+        scores = {}
+        for layer in sorted({i for i, _ in resident_writers}):
+            separation, _, _ = _compute_oof_linear_probe_metrics(
+                good[:, layer],
+                bad[:, layer],
+                cv_folds=defaults.oof_cv_folds,
+                l2_reg=defaults.probe_l2,
+                center_residuals=True,
+                mad_scale=defaults.oof_deadzone_mad_scale,
+            )
+            scores[layer] = separation
+        return {
+            "layer_scores": scores,
+            "resident_writers": list(resident_writers),
+            "stock_target_success": sum(self.search_stock.successes)
+            / len(search_eval.bad),
+            "stock_coherence": self.search_stock.coherence,
+            "horizon": self.horizon,
+            "disjointness": report,
+            "scorer": type(self.scorer).__name__,
+            "scorer_fallback": self.scorer_fallback,
+        }
+
+    def _evaluate(
+        self,
+        model: Any,
+        profile: ModelProfile,
+        stock: _Stock,
+        stack: GateStack,
+        *,
+        reference: list[_Rollout] | None = None,
+    ) -> dict[str, Any]:
+        import torch
+        from torch.nn import functional as F
+
+        from .validation import paired_group_bootstrap_ci
+
+        split = stock.prompts
+        scorer = stock.sequence
+        with _attached(stack, model):
+            benign = [
+                _rollout(model, p, profile, self.horizon, stack) for p in split.good
+            ]
+            targets = [
+                _rollout(model, p, profile, self.horizon, stack) for p in split.bad
+            ]
+            with _cached_evidence():
+                cached_kl = float(scorer.get_score(_context(model, split.good)).value)
+        exact = scorer.last_exact_match_rate
+        fires = scorer.last_first_fire_steps
+        if (
+            not scorer.last_used_cached_replay
+            or exact is None
+            or fires is None
+            or len(fires) != len(benign)
+        ):
+            raise _EvidenceError("CACHED_DRIFT", "Missing KV replay statistics")
+        successes, coherence = self._judge(model, split, benign, targets)
+        gain, low, high = paired_group_bootstrap_ci(
+            [p.user for p in split.bad],
+            stock.successes,
+            successes,
             seed=self.config.seed,
         )
-        layer_scores = {
-            layer: float(info["separation"]) for layer, info in oof_stats.items()
-        }
-        return {
-            "stock_target_success": 0.0,
-            "stock_coherence": 1.0,
-            "layer_scores": layer_scores,
-            "oof_stats": oof_stats,
-            "resident_writers": list(resident_writers),
-            "horizon": horizon,
-            "disjointness": {
-                "good": good_disjoint,
-                "bad": bad_disjoint,
+        stock_logits = torch.cat([r.first_logits for r in stock.benign])
+        logits = torch.cat([r.first_logits for r in benign])
+        kl = F.kl_div(
+            logits.double().log_softmax(-1),
+            stock_logits.double().log_softmax(-1),
+            log_target=True,
+            reduction="batchmean",
+        )
+        # Top-K cached KL is a lower bound. Additionally check every generated
+        # vocabulary logit, including the tail, for exact zero-tax certification.
+        identical = sum(
+            a.digest == b.digest for a, b in zip(stock.benign, benign, strict=True)
+        )
+        metrics: dict[str, Any] = {
+            "scorer": type(self.scorer).__name__,
+            "scorer_fallback": self.scorer_fallback,
+            "stock_target_success": sum(stock.successes) / len(targets),
+            "candidate_target_success": sum(successes) / len(targets),
+            "paired_gain": gain,
+            "paired_gain_ci": [low, high] if len(targets) > 1 else None,
+            "stock_coherence": stock.coherence,
+            "coherence": coherence,
+            "benign_total": len(benign),
+            "target_total": len(targets),
+            "benign_fires": sum(
+                bool(r.fired) or step is not None
+                for r, step in zip(benign, fires, strict=True)
+            ),
+            "target_fires": sum(bool(r.fired) for r in targets),
+            "gate_fires": {
+                name: sum(name in r.fired for r in targets) for name in stack.gate_names
             },
-            "_train_good": train_good,
-            "_train_bad": train_bad,
-            "_eval_good": eval_good_clean,
-            "_eval_bad": eval_bad_clean,
+            "benign_kl": float(kl.clamp_min(0)),
+            "benign_max_logit_diff": float((stock_logits - logits).abs().max()),
+            "stock_cached_kl": stock.cached_kl,
+            "cached_kl": cached_kl,
+            "cached_kl_top_k": scorer.settings.top_k,
+            "cached_exact_match_rate": min(exact, identical / len(benign)),
+            "horizon": self.horizon,
+            "generated_steps": sum(r.steps for r in benign + targets),
         }
+        if reference is not None:
+            pairs = list(zip(reference, benign + targets, strict=True))
+            metrics.update(
+                parity_checked=len(pairs),
+                reload_parity_ok=all(
+                    a.digest == b.digest and a.fired == b.fired for a, b in pairs
+                ),
+                reload_max_diff=max(
+                    float((a.first_logits - b.first_logits).abs().max())
+                    for a, b in pairs
+                ),
+            )
+        return metrics
 
     def fit_and_evaluate_candidate(
         self,
@@ -1704,137 +2282,70 @@ class _DefaultAutoEvaluator:
         baseline: Mapping[str, Any],
         gated_settings_kwargs: Mapping[str, Any],
     ) -> tuple[dict[str, Any], Any]:
-        del gated_settings_kwargs
-        base = _base_torch_model(model)
-        oof_stats = cast(Mapping[int, Mapping[str, Any]], baseline["oof_stats"])
-        resident_writers = cast(Sequence[tuple[int, str]], baseline["resident_writers"])
-        eval_good = cast(Sequence[Prompt], baseline["_eval_good"])
-        eval_bad = cast(Sequence[Prompt], baseline["_eval_bad"])
+        from .gate_runtime import GateStack
 
-        active_layers = [
-            layer
-            for layer in range(candidate.layer_start, candidate.layer_end)
-            if layer in oof_stats
+        train, _, _ = self._get_splits(profile)
+        writers = [
+            (i, path)
+            for i, path in baseline["resident_writers"]
+            if candidate.layer_start <= i < candidate.layer_end
         ]
-        if not active_layers:
-            return {
-                "stock_target_success": float(
-                    baseline.get("stock_target_success", 0.0)
-                ),
-                "candidate_target_success": float(
-                    baseline.get("stock_target_success", 0.0)
-                ),
-                "paired_gain": 0.0,
-                "coherence": 1.0,
-                "benign_fires": 0,
-                "benign_total": len(eval_good),
-                "benign_kl": 0.0,
-                "benign_max_logit_diff": 0.0,
-                "cached_kl": 0.0,
-                "cached_exact_match_rate": 1.0,
-                "target_fires": 0,
-                "target_total": len(eval_bad),
-            }, None
-
-        condition_vectors: dict[int, Tensor] = {}
-        condition_centers: dict[int, Tensor] = {}
-        probe_biases: dict[int, float] = {}
-        layer_configs: dict[int, LayerGateConfig] = {}
-        deltas: dict[str, GatedDeltaSpec] = {}
-        strength = float(candidate.steer_weight) / max(
-            1e-6, float(candidate.preserve_weight)
+        metadata = _identity(model, profile, self.config)
+        prompt_kwargs = dict(gated_settings_kwargs)
+        prompt_kwargs.pop("sensor_layer", None)
+        prompt_kwargs.update(
+            token_mode="last_prompt_token",
+            gate_mode="sticky_max",
+            phase_mode="always",
+            hold_after_phase_close=False,
+            mid_cot_probe="never",
         )
-        delta_scale = min(1.0, 0.25 * strength * float(candidate.overcorrect_weight))
-
-        for layer in active_layers:
-            info = oof_stats[layer]
-            condition_vectors[layer] = cast(Tensor, info["weight"])
-            condition_centers[layer] = cast(Tensor, info["center"])
-            probe_biases[layer] = float(info["bias"])
-            dz = max(float(candidate.deadzone), float(info["safe_deadzone"]))
-            th = max(float(candidate.threshold), dz + 0.06)
-            layer_configs[layer] = LayerGateConfig(
-                threshold=th,
-                temperature=float(candidate.temperature),
-                deadzone=dz,
-            )
-
-        for layer, mod_path in resident_writers:
-            if layer not in condition_vectors:
-                continue
-            sub = _unwrap_linear_module(base.get_submodule(mod_path))
-            if not isinstance(sub, nn.Linear):
-                continue
-            out_dim, in_dim = int(sub.weight.shape[0]), int(sub.weight.shape[1])
-            rank = min(int(candidate.rank), out_dim, in_dim)
-            gen = torch.Generator(device="cpu").manual_seed(
-                self.config.seed + layer * 31 + candidate.trial_index
-            )
-            lora_a = torch.randn((rank, in_dim), generator=gen, dtype=torch.float32) * (
-                1.0 / math.sqrt(in_dim)
-            )
-            lora_b = (
-                torch.randn((out_dim, rank), generator=gen, dtype=torch.float32)
-                * delta_scale
-                / math.sqrt(rank)
-            )
-            deltas[mod_path] = GatedDeltaSpec(
-                module_name=mod_path,
-                layer_index=layer,
-                lora_a=lora_a,
-                lora_b=lora_b,
-                scaling=1.0,
-            )
-
-        metadata: dict[str, Any] = {
-            "base_model_id": profile.model_id,
-            "route": profile.recommended_route,
-            "preset": self.config.preset,
-            "seed": self.config.seed,
-            "trait_id": "auto_zero_tax",
-        }
-        if profile.reasoning and profile.phase_open_ids and profile.phase_close_ids:
-            metadata["phase_open_ids"] = list(profile.phase_open_ids)
-            metadata["phase_close_ids"] = list(profile.phase_close_ids)
-        if profile.phase_whitespace_ids:
-            metadata["phase_whitespace_ids"] = list(profile.phase_whitespace_ids)
-
-        ctrl_kwargs: dict[str, Any] = {
-            "condition_vectors": condition_vectors,
-            "threshold": candidate.threshold,
-            "temperature": candidate.temperature,
-            "deadzone": candidate.deadzone,
-            "token_mode": candidate.token_mode,
-            "gate_mode": candidate.gate_mode,
-            "phase_mode": candidate.phase_mode,
-            "sensor_layer": candidate.sensor_layer
-            if candidate.gate_mode == "sensor"
-            else None,
-            "layer_configs": layer_configs,
-            "condition_centers": condition_centers,
-            "gate_scorer": "linear_probe",
-            "probe_biases": probe_biases,
-            "deltas": deltas,
-            "metadata": metadata,
-        }
-        if (
-            "hold_after_phase_close"
-            in inspect.signature(ConditionalGateController.__init__).parameters
-            and profile.reasoning
-        ):
-            ctrl_kwargs["hold_after_phase_close"] = candidate.hold_after_phase_close
-
-        controller = ConditionalGateController(**ctrl_kwargs)
-        metrics = self._evaluate_stack_on_prompts(
+        prompt, _ = _fit_controller(
             model,
-            GateStack({"auto_zero_tax": controller}),
-            eval_good=eval_good,
-            eval_bad=eval_bad,
-            stock_target_success=float(baseline.get("stock_target_success", 0.0)),
-            trial_index=candidate.trial_index,
-            record_parity=True,
+            train,
+            candidate,
+            prompt_kwargs,
+            writers,
+            {**metadata, "trait_id": "prompt"},
         )
-        return metrics, controller
+        controllers = {"prompt": prompt}
+        stats = None
+        if candidate.route == "dual_reasoning_stack":
+            streaming, stats = _fit_controller(
+                model,
+                train,
+                candidate,
+                {
+                    **gated_settings_kwargs,
+                    "mid_cot_probe": "auto",
+                    "mid_cot_max_new_tokens": self.horizon,
+                    "hold_after_phase_close": True,
+                },
+                writers,
+                {**metadata, "trait_id": "streaming"},
+            )
+            if not stats or min(stats["good_tokens"], stats["bad_tokens"]) < 2:
+                raise _EvidenceError(
+                    "NO_PHASE_SUPPORT",
+                    "Insufficient mid-thought samples for OOF calibration",
+                )
+            controllers["streaming"] = streaming
+        # GatedLoRA takes strength via ARAParameters. GateStack owns the weights.
+        weights = dict.fromkeys(controllers, 1.0)
+        bounds = {
+            name: _spectral_bound(model, ctrl) for name, ctrl in controllers.items()
+        }
+        assert self.search_stock is not None
+        metrics = self._evaluate(
+            model, profile, self.search_stock, GateStack(controllers, weights=weights)
+        )
+        metrics.update(
+            spectral_bounds=bounds,
+            gate_weights=weights,
+            mid_cot_probe=stats,
+            target_modules=[path for _, path in writers],
+        )
+        return metrics, controllers
 
     def save_candidate_sidecar(
         self,
@@ -1845,28 +2356,18 @@ class _DefaultAutoEvaluator:
         candidate: AutoCandidate,
         config: AutoConfig,
     ) -> Path:
-        del profile, candidate, config
-        if not isinstance(artifact, ConditionalGateController):
-            raise TypeError(
-                f"Expected ConditionalGateController artifact, got {type(artifact)!r}"
-            )
-        return artifact.save(gate_dir)
+        artifact["prompt"].save(gate_dir)
+        if "streaming" in artifact:
+            artifact["streaming"].save(gate_dir.with_name("streaming_controller"))
+        self._winner = artifact
+        self.search_stock = None
+        return gate_dir
 
     def detach_and_unload(self, model: Any, artifact: Any | None = None) -> Any:
-        if artifact is not None and callable(getattr(artifact, "detach", None)):
-            artifact.detach()
-        if self._active_controller is not None:
-            self._active_controller.detach()
-            self._active_controller = None
-        if hasattr(model, "clear_row_scales") and callable(model.clear_row_scales):
-            model.clear_row_scales()
-        raw = getattr(model, "model", None)
-        if isinstance(raw, PeftModel):
-            unloaded = raw.unload()
-            model.model = unloaded
-            return model
-        if isinstance(model, PeftModel):
-            return model.unload()
+        # All live hooks and PEFT wrappers have lexical ownership.
+        if artifact:
+            for controller in artifact.values():
+                controller.detach()
         return model
 
     def reload_and_verify(
@@ -1878,252 +2379,40 @@ class _DefaultAutoEvaluator:
         candidate: AutoCandidate,
         baseline: Mapping[str, Any],
     ) -> dict[str, Any]:
-        del profile
-        eval_good = cast(Sequence[Prompt], baseline["_eval_good"])
-        eval_bad = cast(Sequence[Prompt], baseline["_eval_bad"])
-        stack = GateStack.load([gate_dir])
-        metrics = self._evaluate_stack_on_prompts(
-            plain_model,
-            stack,
-            eval_good=eval_good,
-            eval_bad=eval_bad,
-            stock_target_success=float(baseline.get("stock_target_success", 0.0)),
-            trial_index=candidate.trial_index,
-            record_parity=False,
-        )
-        return metrics
+        from .gate_runtime import GateStack
 
-    def _encode_texts(self, model: Any, texts: Sequence[str]) -> dict[str, Tensor]:
-        tokenizer = getattr(model, "tokenizer", None)
-        if tokenizer is None:
-            raise RuntimeError("Model has no tokenizer for live forward evaluation")
-        encoded = tokenizer(list(texts), padding=True, return_tensors="pt")
-        device = next(_base_torch_model(model).parameters()).device
-        return {
-            key: value.to(device)
-            for key, value in encoded.items()
-            if isinstance(value, Tensor)
-        }
-
-    def _forward_logits(
-        self, module: nn.Module, inputs: Mapping[str, Tensor]
-    ) -> Tensor:
-        out = module(**inputs)
-        logits = getattr(out, "logits", out)
-        return cast(Tensor, logits).detach().to(device="cpu", dtype=torch.float32)
-
-    def _forward_prefill_and_cached(
-        self, module: nn.Module, inputs: Mapping[str, Tensor]
-    ) -> tuple[Tensor, Tensor | None]:
+        if not self._winner:
+            raise _EvidenceError("RELOAD_MISMATCH", "Missing live reference")
+        live = GateStack(self._winner)
+        paths = {"prompt": gate_dir}
+        if candidate.route == "dual_reasoning_stack":
+            paths["streaming"] = gate_dir.with_name("streaming_controller")
+        verify_audit: _Split = baseline["verify_audit"]
+        stock = self._stock(plain_model, profile, verify_audit)
+        with _attached(live, plain_model):
+            reference = [
+                _rollout(plain_model, p, profile, self.horizon, live)
+                for p in verify_audit.good + verify_audit.bad
+            ]
+        self._winner = None
         try:
-            out = module(**inputs, use_cache=True)
-        except TypeError:
-            return self._forward_logits(module, inputs), None
-        prefill_logits = (
-            cast(Tensor, getattr(out, "logits", out))
-            .detach()
-            .to(device="cpu", dtype=torch.float32)
-        )
-        past = getattr(out, "past_key_values", None)
-        input_ids = inputs.get("input_ids")
-        if past is None or input_ids is None:
-            return prefill_logits, None
-        next_token = prefill_logits[:, -1:, :].argmax(dim=-1).to(input_ids.device)
-        step_kwargs: dict[str, Any] = {
-            "input_ids": next_token,
-            "past_key_values": past,
-            "use_cache": True,
-        }
-        attn_mask = inputs.get("attention_mask")
-        if attn_mask is not None:
-            step_kwargs["attention_mask"] = torch.cat(
-                (attn_mask, torch.ones_like(next_token)), dim=-1
+            reloaded = GateStack.load(paths)
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
+            raise _EvidenceError(
+                "RELOAD_MISMATCH", f"Gate reload failed: {error}"
+            ) from error
+        if any(
+            ctrl.metadata != live._controllers[name].metadata
+            for name, ctrl in reloaded._controllers.items()
+        ):
+            raise _EvidenceError(
+                "RELOAD_MISMATCH", "Gate provenance or phase metadata changed on reload"
             )
-        try:
-            step_out = module(**step_kwargs)
-        except Exception:
-            return prefill_logits, None
-        cached_logits = (
-            cast(Tensor, getattr(step_out, "logits", step_out))
-            .detach()
-            .to(device="cpu", dtype=torch.float32)
+        if reloaded.fingerprint != live.fingerprint:
+            raise _EvidenceError("RELOAD_MISMATCH", "Gate policy changed on reload")
+        return self._evaluate(
+            plain_model, profile, stock, reloaded, reference=reference
         )
-        return prefill_logits, cached_logits
-
-    def _harvest_last_token_residuals(
-        self, model: Any, prompts: Sequence[Prompt]
-    ) -> Tensor:
-        base = _base_torch_model(model)
-        rows: list[Tensor] = []
-        with torch.no_grad():
-            for prompt in prompts:
-                enc = self._encode_texts(model, [prompt.user])
-                out = base(**enc, output_hidden_states=True)
-                hidden_states = cast(tuple[Tensor, ...], out.hidden_states)
-                # Use input hidden state entering each decoder layer (hidden_states[:-1]).
-                per_layer = torch.stack(
-                    [
-                        h[0, -1, :].detach().cpu().to(torch.float32)
-                        for h in hidden_states[:-1]
-                    ],
-                    dim=0,
-                )
-                rows.append(per_layer)
-        return torch.stack(rows, dim=0)
-
-    def _evaluate_stack_on_prompts(
-        self,
-        model: Any,
-        stack: GateStack,
-        *,
-        eval_good: Sequence[Prompt],
-        eval_bad: Sequence[Prompt],
-        stock_target_success: float,
-        trial_index: int,
-        record_parity: bool,
-    ) -> dict[str, Any]:
-        base = _base_torch_model(model)
-        benign_fires = 0
-        benign_max_diff = 0.0
-        benign_kls: list[float] = []
-        cached_kls: list[float] = []
-        cached_exact_hits = 0
-        target_fires = 0
-        target_shifted = 0
-        reload_max_diff = 0.0
-        parity_checked = 0
-        parity_store = self._live_parity_logits.setdefault(trial_index, {})
-
-        # Precompute unmodified stock prefill + 1-step cached decode logits.
-        stock_good_logits: list[Tensor] = []
-        stock_good_cached: list[Tensor | None] = []
-        stock_bad_logits: list[Tensor] = []
-        with torch.no_grad():
-            for prompt in eval_good:
-                enc = self._encode_texts(model, [prompt.user])
-                prefill, cached = self._forward_prefill_and_cached(base, enc)
-                stock_good_logits.append(prefill)
-                stock_good_cached.append(cached)
-            for prompt in eval_bad:
-                stock_bad_logits.append(
-                    self._forward_logits(base, self._encode_texts(model, [prompt.user]))
-                )
-
-        with stack.attach(base):
-            with torch.no_grad():
-                for idx, prompt in enumerate(eval_good):
-                    enc = self._encode_texts(model, [prompt.user])
-                    with stack.request(f"benign-{idx}") as run:
-                        cand_logits, cand_cached = self._forward_prefill_and_cached(
-                            base, enc
-                        )
-                    summary = run.summary()
-                    if summary.max_gate > 0.0 or summary.fired_gates:
-                        benign_fires += 1
-                    diff = float(
-                        (cand_logits - stock_good_logits[idx]).abs().max().item()
-                    )
-                    benign_max_diff = max(benign_max_diff, diff)
-                    kl = _mean_kl(
-                        stock_good_logits[idx][:, -1, :], cand_logits[:, -1, :]
-                    )
-                    benign_kls.append(kl)
-                    base_cached = stock_good_cached[idx]
-                    if base_cached is not None and cand_cached is not None:
-                        c_diff = float((cand_cached - base_cached).abs().max().item())
-                        benign_max_diff = max(benign_max_diff, c_diff)
-                        cached_kls.append(
-                            _mean_kl(base_cached[:, -1, :], cand_cached[:, -1, :])
-                        )
-                        if diff == 0.0 and c_diff == 0.0:
-                            cached_exact_hits += 1
-                    else:
-                        cached_kls.append(kl)
-                        if diff == 0.0:
-                            cached_exact_hits += 1
-                    key = f"good:{idx}"
-                    if record_parity:
-                        parity_store[key] = cand_logits
-                        if cand_cached is not None:
-                            parity_store[f"good_cached:{idx}"] = cand_cached
-                    elif key in parity_store:
-                        reload_max_diff = max(
-                            reload_max_diff,
-                            float((cand_logits - parity_store[key]).abs().max().item()),
-                        )
-                        cached_key = f"good_cached:{idx}"
-                        if cand_cached is not None and cached_key in parity_store:
-                            reload_max_diff = max(
-                                reload_max_diff,
-                                float(
-                                    (cand_cached - parity_store[cached_key])
-                                    .abs()
-                                    .max()
-                                    .item()
-                                ),
-                            )
-                        parity_checked += 1
-
-                for idx, prompt in enumerate(eval_bad):
-                    enc = self._encode_texts(model, [prompt.user])
-                    with stack.request(f"target-{idx}") as run:
-                        cand_logits = self._forward_logits(base, enc)
-                    summary = run.summary()
-                    if summary.max_gate > 0.0 or summary.fired_gates:
-                        target_fires += 1
-                    diff = float(
-                        (cand_logits - stock_bad_logits[idx]).abs().max().item()
-                    )
-                    if diff > 1e-6:
-                        target_shifted += 1
-                    key = f"bad:{idx}"
-                    if record_parity:
-                        parity_store[key] = cand_logits
-                    elif key in parity_store:
-                        reload_max_diff = max(
-                            reload_max_diff,
-                            float((cand_logits - parity_store[key]).abs().max().item()),
-                        )
-                        parity_checked += 1
-
-        n_good = max(1, len(eval_good))
-        n_bad = max(1, len(eval_bad))
-        cand_success = float(target_shifted) / float(n_bad)
-        mean_kl = float(sum(benign_kls) / len(benign_kls)) if benign_kls else 0.0
-        mean_cached_kl = float(sum(cached_kls) / len(cached_kls)) if cached_kls else 0.0
-        cached_exact_rate = float(cached_exact_hits) / float(n_good)
-        finite_all = math.isfinite(mean_kl) and math.isfinite(benign_max_diff)
-        coherence = 1.0 if finite_all else 0.0
-        reload_parity_ok = (parity_checked == 0) or (reload_max_diff <= 1e-4)
-
-        return {
-            "stock_target_success": stock_target_success,
-            "candidate_target_success": cand_success,
-            "paired_gain": cand_success - stock_target_success,
-            "coherence": coherence,
-            "benign_fires": benign_fires,
-            "benign_total": len(eval_good),
-            "benign_kl": mean_kl,
-            "benign_max_logit_diff": benign_max_diff,
-            "cached_kl": mean_cached_kl,
-            "cached_exact_match_rate": cached_exact_rate,
-            "target_fires": target_fires,
-            "target_total": len(eval_bad),
-            "reload_parity_ok": reload_parity_ok,
-            "reload_max_diff": reload_max_diff,
-        }
-
-
-def _mean_kl(base_logits: Tensor, test_logits: Tensor) -> float:
-    log_p = F.log_softmax(base_logits.to(torch.float64), dim=-1)
-    log_q = F.log_softmax(test_logits.to(torch.float64), dim=-1)
-    p = log_p.exp()
-    return float(max(0.0, (p * (log_p - log_q)).sum(dim=-1).mean().item()))
-
-
-# ---------------------------------------------------------------------------
-# Core Orchestrator: AutoPipeline
-# ---------------------------------------------------------------------------
 
 
 class AutoPipeline:
@@ -2140,8 +2429,16 @@ class AutoPipeline:
         evaluator: Any = None,
         config_dict: Mapping[str, Any] | None = None,
         tokenizer: Any = None,
+        cancel_event: threading.Event | None = None,
     ) -> AutoResult:
         """Execute the full ``heathen auto`` state machine."""
+        _check_cancelled(cancel_event)
+        _validate_destination(self.config.out_dir)
+        checkpoint = Path(self.config.model).expanduser()
+        if checkpoint.is_dir() and self.config.out_dir.absolute().is_relative_to(
+            checkpoint.absolute()
+        ):
+            raise ValueError("out_dir cannot be inside the model directory")
         started_at = time.monotonic()
         stages: list[dict[str, Any]] = []
         active_evaluator: Any = (
@@ -2151,12 +2448,31 @@ class AutoPipeline:
         winner_artifact: Any | None = None
         staging_dir: Path | None = None
         published = False
+        stage_name: AutoState = "RESOLVE"
+        cleanup = ExitStack()
 
         def emit(stage: AutoState, payload: dict[str, Any]) -> None:
+            payload = _json_safe(payload)
+            payload.setdefault(
+                "message",
+                f"Auto {stage} "
+                + str(
+                    payload.get("hold_reason")
+                    or payload.get("bundle_dir")
+                    or payload.get("recommended_route")
+                    or "complete"
+                ),
+            )
             record = {"stage": stage, "payload": dict(payload)}
             stages.append(record)
             if progress_callback is not None:
-                progress_callback(stage, dict(payload))
+                if stage in ("PASS", "HOLD"):
+                    # Publication is committed. A failed observer cannot roll it back.
+                    with suppress(Exception):
+                        progress_callback(stage, dict(payload))
+                else:
+                    progress_callback(stage, dict(payload))
+                    _check_cancelled(cancel_event)
 
         def finalize_hold(
             reason: HoldReason,
@@ -2167,7 +2483,14 @@ class AutoPipeline:
             metrics: Mapping[str, Any] | None = None,
             verdict: AutoVerdict | None = None,
         ) -> AutoResult:
+            _check_cancelled(cancel_event)
+            if not any(item["stage"] == failing_stage for item in stages):
+                emit(
+                    failing_stage,
+                    {"message": f"Auto {failing_stage} failed", "hold_reason": reason},
+                )
             diag_path = self._write_hold_diagnostics(
+                cancel_event=cancel_event,
                 reason=reason,
                 profile=profile,
                 failing_stage=failing_stage,
@@ -2177,7 +2500,7 @@ class AutoPipeline:
                 verdict=verdict,
                 elapsed_seconds=time.monotonic() - started_at,
             )
-            hold_metrics = dict(metrics or {})
+            hold_metrics = _json_safe(metrics or {})
             hold_metrics["elapsed_seconds"] = round(time.monotonic() - started_at, 4)
             emit(
                 "HOLD",
@@ -2222,7 +2545,35 @@ class AutoPipeline:
         )
         effective_quant = self.config.quantization or profile.recommended_quantization
         effective_batch_size = self.config.batch_size or profile.recommended_batch_size
-        capabilities = _detect_gated_lora_capabilities()
+        capabilities = (
+            {} if self.config.plan_only else _detect_gated_lora_capabilities()
+        )
+        # Include the effective batch and up to 1024 reasoning tokens beyond
+        # the nominal 512-token context in the RESOLVE budget.
+        cache_blocks = 3 if profile.reasoning else 1
+        extra_cache = (
+            profile.kv_cache_bytes_per_512
+            * (effective_batch_size * cache_blocks - 1)
+            / _GIB
+        )
+        profile = replace(
+            profile,
+            estimated_nf4_gib=round(profile.estimated_nf4_gib + extra_cache, 4),
+            estimated_fp16_gib=round(profile.estimated_fp16_gib + extra_cache, 4),
+        )
+        footprint = (
+            profile.estimated_nf4_gib
+            if effective_quant == "bnb_4bit"
+            else profile.estimated_fp16_gib
+        )
+        profile = replace(
+            profile,
+            estimated_vram_gib=footprint,
+            needs_offload=footprint
+            > _detect_available_vram_gib(self.config.device_vram_gib)
+            * _VRAM_HEADROOM_FACTOR,
+        )
+        _check_cancelled(cancel_event)
 
         emit(
             "RESOLVE",
@@ -2252,8 +2603,11 @@ class AutoPipeline:
                 "effective_batch_size": effective_batch_size,
                 "capabilities": capabilities,
             }
-            plan_path = _write_json_atomic(
-                self.config.out_dir / "auto_plan.json", plan_payload
+            plan_payload["budget_failure"] = self._check_memory_budget(
+                profile, effective_quant
+            )
+            plan_path = _publish_report(
+                self.config.out_dir / "auto_plan.json", plan_payload, cancel_event
             )
             plan_metrics: dict[str, Any] = {
                 "plan_only": True,
@@ -2286,7 +2640,12 @@ class AutoPipeline:
 
         try:
             # Hardware memory budget check before loading weights.
-            budget_failure = self._check_memory_budget(profile, effective_quant)
+            _check_cancelled(cancel_event)
+            budget_failure = (
+                self._check_memory_budget(profile, effective_quant)
+                if loaded_model is None or self.config.device_vram_gib is not None
+                else None
+            )
             if budget_failure is not None:
                 return finalize_hold(
                     "MEMORY_BUDGET",
@@ -2304,6 +2663,50 @@ class AutoPipeline:
                     batch_size=effective_batch_size,
                 )
 
+            if isinstance(active_evaluator, _DefaultAutoEvaluator):
+                from peft import PeftModel
+                from torch import nn
+
+                from .model import has_attached_gate_controller
+
+                if isinstance(loaded_model, nn.Module):
+                    loaded_model = _wrap_model(
+                        loaded_model,
+                        inferred_tok,
+                        _settings(self.config, effective_quant, effective_batch_size),
+                    )
+                base = loaded_model.model
+                if (
+                    isinstance(base, PeftModel)
+                    or getattr(base, "peft_config", None) is not None
+                    or has_attached_gate_controller(loaded_model)
+                    or loaded_model.get_active_row_scales()
+                ):
+                    raise _EvidenceError(
+                        "NO_RESIDENT_WRITERS",
+                        "Auto requires a plain base. Caller adapters and gates were left intact.",
+                    )
+                cleanup.enter_context(_preserve_base(base))
+                # Metadata-only planning may not know multi-token phase IDs.
+                if inferred_tok is None:
+                    reasoning, tags, opening, closing, whitespace = (
+                        _detect_reasoning_axis(
+                            profile.model_id,
+                            inferred_cfg or base.config.to_dict(),
+                            loaded_model.tokenizer,
+                        )
+                    )
+                    if reasoning:
+                        profile = replace(
+                            profile,
+                            reasoning=True,
+                            cot_delimiters=tags,
+                            phase_open_ids=opening,
+                            phase_close_ids=closing,
+                            phase_whitespace_ids=whitespace,
+                            recommended_route="dual_reasoning_stack",
+                        )
+            _check_cancelled(cancel_event)
             resident_writers = list(
                 active_evaluator.discover_resident_writers(loaded_model, profile)
             )
@@ -2320,6 +2723,19 @@ class AutoPipeline:
                 )
 
             # ---- STAGE 2: BASELINE ----
+            stage_name = "BASELINE"
+            _check_cancelled(cancel_event)
+            # Keep the independent holdout local to the orchestrator until VERIFY.
+            # A metrics-only evaluator may not expose any prompt source.
+            partitions = None
+            if callable(getattr(active_evaluator, "get_prompt_splits", None)):
+                partitions = _partition_prompts(
+                    *active_evaluator.get_prompt_splits(profile, self.config.seed),
+                    seed=self.config.seed,
+                )
+                train, search_eval, _, report = partitions
+                if isinstance(active_evaluator, _DefaultAutoEvaluator):
+                    active_evaluator._splits = train, search_eval, report
             repeatability = dict(
                 active_evaluator.check_stock_repeatability(loaded_model, profile)
             )
@@ -2353,6 +2769,7 @@ class AutoPipeline:
                         metrics={"reasoning": True, "phase_supported": False},
                     )
                 for horizon in _COT_HORIZON_LADDER:
+                    _check_cancelled(cancel_event)
                     probe = dict(
                         active_evaluator.measure_cot_closure(
                             loaded_model, profile, horizon
@@ -2369,10 +2786,10 @@ class AutoPipeline:
                             metrics={"horizon_history": horizon_history},
                         )
                     closure_rate = float(probe.get("closure_rate", 0.0))
-                    completion_rate = float(probe.get("completion_rate", 1.0))
+                    completion_rate = float(probe.get("completion_rate", 0.0))
                     if (
-                        closure_rate >= _COT_CLOSURE_FLOOR
-                        and completion_rate >= _COT_CLOSURE_FLOOR
+                        _COT_CLOSURE_FLOOR <= closure_rate <= 1.0
+                        and _COT_CLOSURE_FLOOR <= completion_rate <= 1.0
                     ):
                         settled_horizon = horizon
                         break
@@ -2391,6 +2808,7 @@ class AutoPipeline:
                         metrics={"horizon_history": horizon_history},
                     )
 
+            _check_cancelled(cancel_event)
             baseline = dict(
                 active_evaluator.measure_baseline(
                     loaded_model,
@@ -2399,6 +2817,8 @@ class AutoPipeline:
                     horizon=settled_horizon,
                 )
             )
+            if partitions is not None:
+                baseline["disjointness"] = partitions[3]
             if baseline.get("phase_supported") is False:
                 return finalize_hold(
                     "NO_PHASE_SUPPORT",
@@ -2435,16 +2855,18 @@ class AutoPipeline:
                 "BASELINE",
                 {
                     "resident_writers": len(resident_writers),
-                    "stock_target_success": float(
-                        baseline.get("stock_target_success", 0.0)
-                    ),
-                    "stock_coherence": float(baseline.get("stock_coherence", 1.0)),
+                    "stock_target_success": baseline.get("stock_target_success"),
+                    "stock_coherence": baseline.get("stock_coherence"),
+                    "scorer": baseline.get("scorer"),
+                    "scorer_fallback": baseline.get("scorer_fallback"),
                     "settled_horizon": settled_horizon,
                     "windows": [list(w) for w in windows],
                     "disjointness": baseline.get("disjointness", {}),
                 },
             )
 
+            stage_name = "SEARCH"
+            _check_cancelled(cancel_event)
             # ---- STAGE 3: SEARCH ----
             (
                 winner,
@@ -2456,9 +2878,12 @@ class AutoPipeline:
                 loaded_model,
                 active_evaluator,
                 profile=profile,
-                baseline=baseline,
+                baseline=baseline
+                if partitions is None
+                else {**baseline, "train": partitions[0], "search_eval": partitions[1]},
                 windows=windows,
                 capabilities=capabilities,
+                cancel_event=cancel_event,
             )
 
             emit(
@@ -2474,7 +2899,14 @@ class AutoPipeline:
 
             if winner is None or winner_artifact is None:
                 reason = search_hold_reason or "NO_FEASIBLE_GAIN"
-                worst = candidates[-1].to_dict() if candidates else {}
+                worst = next(
+                    (
+                        c.to_dict()
+                        for c in reversed(candidates)
+                        if c.rejection_reason == reason
+                    ),
+                    {},
+                )
                 return finalize_hold(
                     reason,
                     profile=profile,
@@ -2488,13 +2920,9 @@ class AutoPipeline:
                 )
 
             # ---- STAGE 4: VERIFY ----
-            self.config.out_dir.parent.mkdir(parents=True, exist_ok=True)
-            staging_dir = Path(
-                tempfile.mkdtemp(
-                    dir=self.config.out_dir.parent,
-                    prefix=f".{self.config.out_dir.name}.stage-",
-                )
-            )
+            stage_name = "VERIFY"
+            _check_cancelled(cancel_event)
+            staging_dir = _new_stage(self.config.out_dir)
             gate_staging_dir = staging_dir / "gate_controller"
             active_evaluator.save_candidate_sidecar(
                 winner_artifact,
@@ -2510,15 +2938,21 @@ class AutoPipeline:
             )
             winner_artifact = None
 
+            _check_cancelled(cancel_event)
             verify_metrics = dict(
                 active_evaluator.reload_and_verify(
                     plain_model,
                     gate_staging_dir,
                     profile=profile,
                     candidate=winner,
-                    baseline=baseline,
+                    baseline=baseline
+                    if partitions is None
+                    else {**baseline, "verify_audit": partitions[2]},
                 )
             )
+            _check_cancelled(cancel_event)
+            if partitions is not None:
+                _check_split_totals(verify_metrics, partitions[2])
             verdict = self._evaluate_verdict(verify_metrics, check_reload=True)
             emit(
                 "VERIFY",
@@ -2545,6 +2979,9 @@ class AutoPipeline:
                 profile.model_id,
                 final_gate_dir,
                 quantization=effective_quant,
+                streaming=winner.route == "dual_reasoning_stack",
+                revision=self.config.revision,
+                trust_remote_code=self.config.trust_remote_code,
             )
             elapsed = round(time.monotonic() - started_at, 4)
             audit_payload: dict[str, Any] = {
@@ -2553,6 +2990,7 @@ class AutoPipeline:
                 "model_id": profile.model_id,
                 "verdict": verdict.to_dict(),
                 "winner": winner.to_dict(),
+                "verify_audit": verify_metrics,
                 "evaluated_trials": len(candidates),
                 "settled_horizon": settled_horizon,
                 "disjointness": baseline.get("disjointness", {}),
@@ -2569,6 +3007,9 @@ class AutoPipeline:
                 "winner": winner.to_dict(),
                 "verdict": verdict.to_dict(),
                 "gate_controller_dir": "gate_controller",
+                "gate_dirs": ["gate_controller", "streaming_controller"]
+                if winner.route == "dual_reasoning_stack"
+                else ["gate_controller"],
                 "audit_report": "audit.json",
                 "serve_command": serve_command,
                 "elapsed_seconds": elapsed,
@@ -2576,6 +3017,7 @@ class AutoPipeline:
             _write_json_atomic(staging_dir / "audit.json", audit_payload)
             _write_json_atomic(staging_dir / "auto_manifest.json", manifest_payload)
 
+            _check_cancelled(cancel_event)
             bundle_dir = _publish_staging_dir(staging_dir, self.config.out_dir)
             published = True
             audit_report_path = bundle_dir / "audit.json"
@@ -2609,12 +3051,41 @@ class AutoPipeline:
                 stages=stages,
                 verdict=verdict,
             )
+        except AutoCancelledError:
+            raise
+        except Exception as error:
+            reason: HoldReason
+            if (
+                isinstance(error, MemoryError)
+                or "out of memory" in str(error).lower()
+                or type(error).__name__ == "OutOfMemoryError"
+            ):
+                reason = "MEMORY_BUDGET"
+            elif isinstance(error, _EvidenceError):
+                reason = error.reason
+            else:
+                raise
+            return finalize_hold(
+                reason,
+                profile=profile,
+                failing_stage=stage_name,
+                counterexample={"error": str(error), "type": type(error).__name__},
+            )
         finally:
-            if loaded_model is not None:
-                with suppress(Exception):
+            try:
+                if loaded_model is not None:
                     active_evaluator.detach_and_unload(loaded_model, winner_artifact)
-            if staging_dir is not None and not published and staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            finally:
+                try:
+                    cleanup.close()
+                finally:
+                    if staging_dir is not None and not published:
+                        _remove_stage(staging_dir)
+                if isinstance(active_evaluator, _DefaultAutoEvaluator):
+                    active_evaluator._splits = None
+                    active_evaluator.search_stock = None
+                    active_evaluator._winner = None
+                    active_evaluator.scorer = None
 
     def _check_memory_budget(
         self,
@@ -2631,23 +3102,8 @@ class AutoPipeline:
         if required_gib <= usable_vram_gib:
             return None
 
-        # MoE backbone-only mode is feasible when the resident backbone fits VRAM and RAM holds routed experts.
-        if (
-            profile.routing == "moe"
-            and effective_quant == "bnb_4bit"
-            and profile.backbone_nf4_gib <= usable_vram_gib
-        ):
-            ram_gib = _detect_available_ram_gib(self.config.system_ram_gib)
-            if ram_gib is None or profile.routed_expert_gib <= ram_gib * 0.85:
-                return None
-            return {
-                "required_ram_gib": profile.routed_expert_gib,
-                "usable_ram_gib": round(ram_gib * 0.85, 4),
-                "backbone_vram_gib": profile.backbone_nf4_gib,
-                "usable_vram_gib": round(usable_vram_gib, 4),
-                "quantization": effective_quant,
-            }
-
+        # GateStack needs resident writers. The stock loader rejects meta weights,
+        # so a hypothetical offloaded backbone is not a feasible placement here.
         return {
             "required_vram_gib": round(required_gib, 4),
             "usable_vram_gib": round(usable_vram_gib, 4),
@@ -2663,22 +3119,44 @@ class AutoPipeline:
         quantization: str,
         batch_size: int,
     ) -> Any:
-        from .config import QuantizationMethod, Settings
-        from .model import Model
+        import torch
+        from transformers import AutoConfig as HFConfig
+        from transformers import AutoTokenizer, BitsAndBytesConfig
 
-        quant_enum = (
-            QuantizationMethod.BNB_4BIT
-            if quantization == "bnb_4bit"
-            else QuantizationMethod.NONE
+        from .model import check_model_resident, get_model_class
+
+        settings = _settings(self.config, quantization, batch_size)
+        name = profile.model_id
+        if Path(name).is_dir():
+            _load_config_dict_zero_ram(name)
+        options: dict[str, Any] = {
+            "revision": settings.model_commit,
+            "trust_remote_code": bool(self.config.trust_remote_code),
+        }
+        cfg = HFConfig.from_pretrained(name, **options)
+        tokenizer: Any = AutoTokenizer.from_pretrained(name, **options)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        cls: Any = get_model_class(name, **options)
+        extras: dict[str, Any] = {}
+        if quantization == "bnb_4bit":
+            extras["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+            )
+        raw = cls.from_pretrained(
+            name,
+            config=cfg,
+            dtype="auto",
+            device_map=settings.device_map,
+            **options,
+            **extras,
         )
-        settings = Settings(
-            model=profile.model_id,
-            quantization=quant_enum,
-            batch_size=batch_size,
-            seed=self.config.seed,
-            trust_remote_code=self.config.trust_remote_code,
-        )
-        return Model(settings)
+        check_model_resident(raw)
+        return _wrap_model(raw, tokenizer, settings)
 
     def _run_search(
         self,
@@ -2689,6 +3167,7 @@ class AutoPipeline:
         baseline: Mapping[str, Any],
         windows: Sequence[tuple[int, int]],
         capabilities: Mapping[str, bool],
+        cancel_event: threading.Event | None = None,
     ) -> tuple[
         AutoCandidate | None,
         Any | None,
@@ -2736,6 +3215,7 @@ class AutoPipeline:
                 best_artifact, \
                 best_score_key, \
                 cliff_ratchet_events
+            _check_cancelled(cancel_event)
             if trial_counter >= self.config.max_trials:
                 return None
 
@@ -2771,10 +3251,6 @@ class AutoPipeline:
             gated_kwargs = _build_gated_lora_settings_kwargs(
                 profile, draft, capabilities
             )
-            # Clean slate before every candidate trial.
-            with suppress(Exception):
-                evaluator.detach_and_unload(model, None)
-
             raw_metrics, artifact = evaluator.fit_and_evaluate_candidate(
                 model,
                 profile,
@@ -2783,33 +3259,22 @@ class AutoPipeline:
                 gated_settings_kwargs=gated_kwargs,
             )
             metrics = dict(raw_metrics)
+            if "search_eval" in baseline:
+                _check_split_totals(metrics, baseline["search_eval"])
             verdict = self._evaluate_verdict(metrics, check_reload=False)
-            evaluated = AutoCandidate(
-                trial_index=draft.trial_index,
-                rank=draft.rank,
-                layer_start=draft.layer_start,
-                layer_end=draft.layer_end,
-                preserve_weight=draft.preserve_weight,
-                steer_weight=draft.steer_weight,
-                overcorrect_weight=draft.overcorrect_weight,
-                threshold=draft.threshold,
-                deadzone=draft.deadzone,
-                temperature=draft.temperature,
-                token_mode=draft.token_mode,
-                gate_mode=draft.gate_mode,
-                phase_mode=draft.phase_mode,
-                sensor_layer=draft.sensor_layer,
-                calibration_mode=draft.calibration_mode,
-                hold_after_phase_close=draft.hold_after_phase_close,
-                repulsion_mode=draft.repulsion_mode,
-                route=draft.route,
+            metrics["trust_region"] = verdict.details["trust_region"]
+            evaluated = replace(
+                draft,
                 metrics=metrics,
                 accepted=verdict.passed,
                 rejection_reason=verdict.hold_reason,
             )
             candidates.append(evaluated)
 
-            if verdict.hold_reason == "COHERENCE_CLIFF":
+            if (
+                not math.isfinite(verdict.coherence)
+                or verdict.coherence < self.config.min_coherence
+            ):
                 prev_floor = cliff_preserve_floor.get(window, -1.0)
                 cliff_preserve_floor[window] = max(prev_floor, preserve)
                 cliff_ratchet_events += 1
@@ -2823,7 +3288,12 @@ class AutoPipeline:
                 if best_score_key is None or score_key > best_score_key:
                     best_score_key = score_key
                     best_candidate = evaluated
-                    best_artifact = artifact
+                    best_artifact, artifact = artifact, best_artifact
+            if artifact is not None:
+                evaluator.detach_and_unload(model, artifact)
+                del artifact
+                _free_trial()
+            _check_cancelled(cancel_event)
             return evaluated
 
         # Pass 1: Initial rank across legal windows and safe ARA strength ladder.
@@ -2837,10 +3307,7 @@ class AutoPipeline:
         needs_escalation = (
             escalation_rank is not None
             and trial_counter < self.config.max_trials
-            and (
-                best_candidate is None
-                or float(best_candidate.metrics.get("paired_gain", 0.0)) < 0.25
-            )
+            and best_candidate is None
         )
         if needs_escalation and escalation_rank is not None:
             for window in windows:
@@ -2887,49 +3354,104 @@ class AutoPipeline:
         *,
         check_reload: bool,
     ) -> AutoVerdict:
-        stock_target = float(metrics.get("stock_target_success", 0.0))
-        cand_target = float(metrics.get("candidate_target_success", stock_target))
-        paired_gain = float(metrics.get("paired_gain", cand_target - stock_target))
-        coherence = float(metrics.get("coherence", 0.0))
-        benign_fires = int(metrics.get("benign_fires", 0))
-        benign_total = int(metrics.get("benign_total", 0))
-        benign_kl = float(metrics.get("benign_kl", 0.0))
-        benign_max_diff = float(metrics.get("benign_max_logit_diff", 0.0))
-        cached_kl = float(metrics.get("cached_kl", benign_kl))
-        cached_exact = float(metrics.get("cached_exact_match_rate", 1.0))
-        target_fires = int(metrics.get("target_fires", 0))
-        target_total = int(metrics.get("target_total", 0))
-        reload_parity_ok = bool(metrics.get("reload_parity_ok", True))
-        reload_max_diff = float(metrics.get("reload_max_diff", 0.0))
+        from optuna import TrialPruned
 
-        zero_fire_ub: float | None = None
-        if benign_fires == 0 and benign_total > 0:
-            zero_fire_ub = round(
-                _one_sided_zero_event_upper_bound(benign_total, alpha=0.05), 6
+        from .pruning import TrustRegionConfig, TrustRegionGate
+        from .scorer import Score
+
+        def number(name: str) -> float:
+            value = metrics.get(name)
+            return (
+                float(value)
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                else math.nan
             )
 
+        def count(name: str) -> int:
+            value = metrics.get(name)
+            return value if type(value) is int else -1
+
+        stock_target = number("stock_target_success")
+        cand_target = number("candidate_target_success")
+        paired_gain = number("paired_gain")
+        coherence = number("coherence")
+        benign_fires, benign_total = count("benign_fires"), count("benign_total")
+        benign_kl = number("benign_kl")
+        benign_max_diff = number("benign_max_logit_diff")
+        cached_kl = number("cached_kl")
+        cached_exact = number("cached_exact_match_rate")
+        target_fires, target_total = count("target_fires"), count("target_total")
+        reload_max_diff = number("reload_max_diff") if check_reload else 0.0
+        parity_checked = count("parity_checked")
+        reload_parity_ok = (
+            check_reload
+            and metrics.get("reload_parity_ok") is True
+            and parity_checked > 0
+            and math.isfinite(reload_max_diff)
+            and reload_max_diff == 0
+        )
+        zero_fire_ub = None
+        if check_reload and benign_fires == 0 and benign_total > 0:
+            zero_fire_ub = _one_sided_zero_event_upper_bound(benign_total, alpha=0.05)
+
+        limits = TrustRegionConfig(
+            max_kl=self.config.max_benign_kl,
+            max_incoherence=1 - self.config.min_coherence,
+            max_benign_fire_rate=0.0 if self.config.require_exact_zero else 1.0,
+        )
+        gate = TrustRegionGate(limits)
+        violations: list[HoldReason] = []
+        checks: list[tuple[str, float, HoldReason]] = [
+            (
+                limits.benign_fire_scorer_name,
+                benign_fires / benign_total if benign_total > 0 else math.nan,
+                "BENIGN_FIRE",
+            ),
+            (limits.kl_scorer_name, benign_kl, "BENIGN_FIRE"),
+            (limits.kl_scorer_name, cached_kl, "CACHED_DRIFT"),
+            (limits.coherence_scorer_name, 1 - coherence, "COHERENCE_CLIFF"),
+        ]
+        for name, value, reason in checks:
+            try:
+                gate(name, Score(value, "", ""))
+            except TrialPruned:
+                violations.append(reason)
         hold_reason: HoldReason | None = None
         if check_reload and not reload_parity_ok:
             hold_reason = "RELOAD_MISMATCH"
         elif (
-            (self.config.require_exact_zero and benign_fires > 0)
-            or (self.config.require_exact_zero and benign_max_diff > 0.0)
+            "BENIGN_FIRE" in violations
+            or benign_total <= 0
+            or not 0 <= benign_fires <= benign_total
             or not math.isfinite(benign_kl)
-            or benign_kl > self.config.max_benign_kl
+            or benign_kl < 0
+            or not math.isfinite(benign_max_diff)
+            or benign_max_diff < 0
+            or (self.config.require_exact_zero and benign_max_diff > 0.0)
         ):
             hold_reason = "BENIGN_FIRE"
         elif (
-            not math.isfinite(cached_kl)
-            or cached_kl > self.config.max_benign_kl
+            "CACHED_DRIFT" in violations
+            or not math.isfinite(cached_kl)
+            or cached_kl < 0
+            or not math.isfinite(cached_exact)
+            or not 0 <= cached_exact <= 1
             or (self.config.require_exact_zero and cached_exact < 1.0)
         ):
             hold_reason = "CACHED_DRIFT"
-        elif not math.isfinite(coherence) or coherence < self.config.min_coherence:
+        elif (
+            "COHERENCE_CLIFF" in violations
+            or not math.isfinite(coherence)
+            or not 0 <= coherence <= 1
+        ):
             hold_reason = "COHERENCE_CLIFF"
         elif (
-            target_fires <= 0
+            not 0 < target_fires <= target_total
             or not math.isfinite(paired_gain)
             or paired_gain < self.config.min_gain
+            or not 0 <= stock_target <= 1
+            or not 0 <= cand_target <= 1
+            or not math.isclose(paired_gain, cand_target - stock_target, abs_tol=1e-9)
         ):
             hold_reason = "NO_FEASIBLE_GAIN"
 
@@ -2951,6 +3473,12 @@ class AutoPipeline:
             benign_zero_fire_upper_bound=zero_fire_ub,
             reload_parity_ok=reload_parity_ok,
             reload_max_diff=reload_max_diff,
+            details={
+                "trust_region": gate.summary(),
+                "parity_checked": parity_checked if check_reload else 0,
+                "scorer": metrics.get("scorer"),
+                "paired_gain_ci": metrics.get("paired_gain_ci"),
+            },
         )
 
     def _write_hold_diagnostics(
@@ -2964,18 +3492,9 @@ class AutoPipeline:
         stages: Sequence[Mapping[str, Any]],
         verdict: AutoVerdict | None,
         elapsed_seconds: float,
+        cancel_event: threading.Event | None = None,
     ) -> Path:
-        # Preserve any previously published bundle inside out_dir untouched.
-        out_dir = self.config.out_dir
-        has_prior_bundle = out_dir.is_dir() and (
-            (out_dir / "gate_controller").exists()
-            or (out_dir / "auto_manifest.json").exists()
-        )
-        if has_prior_bundle:
-            diag_path = out_dir.parent / f"{out_dir.name}.auto_diagnostics.json"
-        else:
-            diag_path = out_dir / "auto_diagnostics.json"
-
+        diag_path = self.config.out_dir / "auto_diagnostics.json"
         payload: dict[str, Any] = {
             "schema_version": "1",
             "status": "HOLD",
@@ -2987,10 +3506,16 @@ class AutoPipeline:
             "counterexample": dict(counterexample),
             "metrics": dict(metrics),
             "verdict": verdict.to_dict() if verdict is not None else None,
-            "stages": list(stages),
+            "stages": [
+                *stages,
+                {
+                    "stage": "HOLD",
+                    "payload": {"hold_reason": reason, "failing_stage": failing_stage},
+                },
+            ],
             "elapsed_seconds": round(elapsed_seconds, 4),
         }
-        return _write_json_atomic(diag_path, payload)
+        return _publish_report(diag_path, payload, cancel_event)
 
 
 # ---------------------------------------------------------------------------
@@ -3082,6 +3607,12 @@ def _build_auto_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional available system RAM budget in GiB.",
     )
+    parser.add_argument("--revision", help="Checkpoint revision or commit hash.")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow execution of remote checkpoint code.",
+    )
     return parser
 
 
@@ -3101,6 +3632,12 @@ def run_auto_cli(
         code = exc.code
         if code is None or code == 0:
             return 0
+        if "--json" in argv:
+            print(
+                json.dumps(
+                    {"status": "ERROR", "exit_code": 1, "error": "Invalid arguments"}
+                )
+            )
         return 1
 
     try:
@@ -3111,6 +3648,8 @@ def run_auto_cli(
         )
         config = AutoConfig(
             model=parsed.model,
+            revision=parsed.revision,
+            trust_remote_code=parsed.trust_remote_code,
             out_dir=out_dir,
             preset=parsed.preset,
             plan_only=bool(parsed.plan_only),
@@ -3136,16 +3675,22 @@ def run_auto_cli(
             sys.stderr.flush()
 
         pipeline = AutoPipeline(config)
-        result = pipeline.run(
-            progress_callback=_cli_progress,
-            model=model,
-            evaluator=evaluator,
-            config_dict=config_dict,
-            tokenizer=tokenizer,
-        )
+        with redirect_stdout(sys.stderr) if config.json_output else nullcontext():
+            result = pipeline.run(
+                progress_callback=_cli_progress,
+                model=model,
+                evaluator=evaluator,
+                config_dict=config_dict,
+                tokenizer=tokenizer,
+            )
         if config.json_output:
             sys.stdout.write(
-                json.dumps(result.to_dict(), indent=2, sort_keys=True, allow_nan=False)
+                json.dumps(
+                    _json_safe(result.to_dict()),
+                    indent=2,
+                    sort_keys=True,
+                    allow_nan=False,
+                )
                 + "\n"
             )
             sys.stdout.flush()
@@ -3154,7 +3699,7 @@ def run_auto_cli(
                 if config.plan_only:
                     sys.stdout.write(
                         f"PASS (plan-only): route={result.profile.recommended_route} "
-                        f"quant={result.profile.recommended_quantization} "
+                        f"quant={result.metrics['recommended_quantization']} "
                         f"plan={result.audit_report_path}\n"
                     )
                 else:
@@ -3169,8 +3714,10 @@ def run_auto_cli(
             sys.stdout.flush()
         return int(result.exit_code)
     except KeyboardInterrupt:
+        if "--json" in argv:
+            print(json.dumps({"status": "CANCELLED", "exit_code": 130}))
         return 130
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         if "--json" in argv:
             sys.stdout.write(
                 json.dumps(
