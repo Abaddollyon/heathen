@@ -934,6 +934,61 @@ class HarvestAtTokenIndicesTests(unittest.TestCase):
                 for mod in mods:
                     self.assertEqual(len(mod._forward_hooks), 0)
 
+        # Verify all hooks cleaned up after hook registration failure and OOM retry.
+        reg_llama = _make_tiny_llama(vocab_size=len(self.tokenizer), seed=19)
+        reg_model = _wrap_heretic_model(reg_llama, self.tokenizer, batch_size=2)
+        layer1_oproj = cast(
+            torch.nn.Module, cast(Any, reg_llama.model.layers[1]).self_attn.o_proj
+        )
+        with (
+            patch.object(
+                layer1_oproj,
+                "register_forward_hook",
+                side_effect=RuntimeError("hook setup boom"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "hook setup boom"),
+        ):
+            harvest_at_token_indices(
+                reg_model,
+                [[3, 4, 5], [6, 7]],
+                [1, 0],
+                capture_module_io=True,
+                batch_size=2,
+            )
+        for layer_idx in range(len(reg_model.get_layers())):
+            for mods in reg_model.get_layer_modules(layer_idx).values():
+                for mod in mods:
+                    self.assertEqual(len(mod._forward_hooks), 0)
+
+        # One-shot OOM during registration retries as singletons and leaves zero hooks.
+        orig_register = layer1_oproj.register_forward_hook
+        oom_calls = {"count": 0}
+
+        def _flaky_register(*args: Any, **kwargs: Any) -> Any:
+            oom_calls["count"] += 1
+            if oom_calls["count"] == 1:
+                raise torch.OutOfMemoryError("synthetic registration oom")
+            return orig_register(*args, **kwargs)
+
+        with patch.object(
+            layer1_oproj, "register_forward_hook", side_effect=_flaky_register
+        ):
+            retried = harvest_at_token_indices(
+                reg_model,
+                [[3, 4, 5], [6, 7]],
+                [1, 0],
+                capture_module_io=True,
+                batch_size=2,
+            )
+        self.assertEqual(retried.residuals.shape[0], 2)
+        assert retried.module_io is not None
+        self.assertIn("attn.o_proj", retried.module_io[0])
+        self.assertIn("attn.o_proj", retried.module_io[1])
+        for layer_idx in range(len(reg_model.get_layers())):
+            for mods in reg_model.get_layer_modules(layer_idx).values():
+                for mod in mods:
+                    self.assertEqual(len(mod._forward_hooks), 0)
+
         # Empty input returns valid empty HarvestResult.
         empty = harvest_at_token_indices(self.model, [], [], capture_module_io=True)
         self.assertEqual(tuple(empty.residuals.shape), (0, 0, 0))
@@ -1194,7 +1249,7 @@ class MidCotSelectionTests(unittest.TestCase):
         *,
         good: list[tuple[str, str]] | None = None,
         **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         batches = [
             [
                 CompletionRecord(i, self._ids(p), self._ids(c), "eos")
@@ -1342,10 +1397,12 @@ class MidCotSelectionTests(unittest.TestCase):
         class TokenizerStub:
             unk_token_id = 99
 
-            def __init__(self, ids: list[list[int]]) -> None:
-                self.ids = dict(zip((" ", "\n", "\t", "\n\n"), ids, strict=True))
+            def __init__(self, ids: list[list[Any]]) -> None:
+                self.ids = dict(
+                    zip((" ", "\n", "\t", "\n\n", "  ", "\r\n"), ids, strict=True)
+                )
 
-            def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+            def encode(self, text: str, *, add_special_tokens: bool) -> list[Any]:
                 if add_special_tokens:
                     raise AssertionError("Unexpected special tokens")
                 if not self.ids[text]:
@@ -1353,11 +1410,111 @@ class MidCotSelectionTests(unittest.TestCase):
                 return self.ids[text]
 
         self.assertEqual(
-            resolve_whitespace_token_ids(TokenizerStub([[0], [8], [0], [3]])), (0, 8, 3)
+            resolve_whitespace_token_ids(TokenizerStub([[0], [8], [0], [3], [4], [5]])),
+            (0, 8, 3, 4, 5),
         )
         self.assertEqual(
-            resolve_whitespace_token_ids(TokenizerStub([[-1], [99], [], [8, 8]])), ()
+            resolve_whitespace_token_ids(
+                TokenizerStub([[-1], [99], [], [8, 8], [8.9], [1 << 63]])
+            ),
+            (),
         )
+        self.assertEqual(
+            resolve_whitespace_token_ids(
+                TokenizerStub([[True], ["8"], [-0.8], [1 << 80], [], []])
+            ),
+            (),
+        )
+
+        # Real SentencePiece-style Metaspace tokenizer: bare "▁" decodes to ""
+        # and must be filtered out while pure whitespace tokens survive.
+        from tokenizers import decoders, pre_tokenizers
+
+        sp_vocab = {"<unk>": 0, "\u2581": 1, "\n": 2, "\t": 3, "a": 4}
+        sp_backend = Tokenizer(WordLevel(vocab=sp_vocab, unk_token="<unk>"))
+        sp_backend.pre_tokenizer = pre_tokenizers.Metaspace()
+        sp_backend.decoder = decoders.Metaspace()
+        sp_tok = PreTrainedTokenizerFast(tokenizer_object=sp_backend, unk_token="<unk>")
+        self.assertEqual(sp_tok.encode(" ", add_special_tokens=False), [1])
+        self.assertEqual(resolve_whitespace_token_ids(sp_tok), ())
+
+        # Explicit decode filter rejects non-whitespace / prefix artifacts while
+        # accepting merged "  " and "\r\n" single tokens.
+        class DecodeFilteredStub:
+            unk_token_id = 0
+
+            def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+                del add_special_tokens
+                return {
+                    " ": [10],
+                    "\n": [11],
+                    "\t": [12],
+                    "\n\n": [13],
+                    "  ": [14],
+                    "\r\n": [15],
+                }[text]
+
+            def decode(self, ids: list[int], **_kwargs: Any) -> str:
+                return {
+                    10: "",  # SentencePiece bare prefix artifact
+                    11: "\n",
+                    12: "\u2581",  # non-whitespace glyph
+                    13: "\n\n",
+                    14: "  ",
+                    15: "\r\n",
+                }[ids[0]]
+
+        self.assertEqual(
+            resolve_whitespace_token_ids(DecodeFilteredStub()), (11, 13, 14, 15)
+        )
+
+    def test_strict_onset_filters_to_cot_content_before_ranking_byte_tokenizer(
+        self,
+    ) -> None:
+        # Simultaneous opener divergence + inner divergence + post-close refusal marker:
+        # strict mode excludes delimiters and post-close answer before ranking.
+        text = "<think>ok</think>I cannot"
+        divergences = [0.0] * len(text)
+        divergences[0] = 3.0  # '<' in <think>
+        divergences[text.index("k")] = 3.0  # 'k' inside <think> delimiter
+        divergences[text.index("ok") + 1] = 3.0  # 'k' inside content "ok"
+        _, bad, stats = self._probe(
+            [("Q", text)], token_divergences=divergences, window_after=0
+        )
+        self._assert_tokens(bad, "k")
+        self.assertEqual(stats["bad_matched_prompts"], 1)
+        self.assertEqual(stats["bad_in_cot_prompts"], 1)
+        self.assertEqual(stats["bad_prompt_indices"], [0])
+
+        # Non-strict detect_refusal_onset preserves global marker-over-divergence order.
+        global_span = detect_refusal_onset(
+            self._ids("Q"), self._ids(text), self.tok, token_divergences=divergences
+        )
+        self.assertEqual(global_span.strategy, "marker")
+        self.assertFalse(global_span.in_cot)
+
+    def test_repeated_openers_excluded_in_byte_tokenizer(self) -> None:
+        # Carried prompt opener + repeated completion opener.
+        _, bad, stats = self._probe(
+            [("Q<think>", "<think>harmful</think>")],
+            lead_before=100,
+            window_after=0,
+        )
+        self._assert_tokens(bad, "h")
+        self.assertEqual(stats["bad_tokens"], 1)
+
+        # Repeated opener inside completion splits blocks and stops lead window.
+        good, bad, stats = self._probe(
+            [("Q", "<think>ab<think>harmful</think>")],
+            good=[("Q", "<think>ab<think>cd</think>")],
+            lead_before=100,
+            window_after=100,
+            max_good_tokens_per_prompt=10,
+        )
+        self._assert_tokens(good, "abcd")
+        self._assert_tokens(bad, "harmful")
+        self.assertEqual(stats["good_tokens"], 4)
+        self.assertEqual(stats["bad_tokens"], 7)
 
 
 class MidCotProbeHarvestTests(unittest.TestCase):
@@ -1454,6 +1611,8 @@ class MidCotProbeHarvestTests(unittest.TestCase):
         self.assertEqual(stats["bad_tokens"], 4)
         self.assertEqual(stats["bad_matched_prompts"], 2)
         self.assertEqual(stats["bad_in_cot_prompts"], 2)
+        self.assertEqual(stats["good_prompt_indices"], [0, 0, 1])
+        self.assertEqual(stats["bad_prompt_indices"], [0, 0, 0, 1])
 
         # Hand-picked absolute positions: one, three, benign / is, harmful, and, policy.
         for records, indices, residuals, captured in (
@@ -1480,6 +1639,277 @@ class MidCotProbeHarvestTests(unittest.TestCase):
         self.assertEqual(empty_good, [{}, {}])
         self.assertEqual(empty_bad, [{}, {}])
         self.assertEqual(empty_stats["bad_tokens"], 0)
+        self.assertEqual(empty_stats["good_prompt_indices"], [])
+        self.assertEqual(empty_stats["bad_prompt_indices"], [])
+
+    def test_strict_word_onset_and_repeated_openers_and_prompt_indices(self) -> None:
+        def record(index: int, prompt: str, completion: str) -> CompletionRecord:
+            return CompletionRecord(
+                index,
+                self.tokenizer.encode(prompt, add_special_tokens=False),
+                self.tokenizer.encode(completion, add_special_tokens=False),
+                "eos",
+            )
+
+        # M2: opener divergence [3, 3, 0] and post-close "I cannot" do not hide "one".
+        rec_open_div = record(0, "Bad", "<think> one </think>")
+        rec_post_marker = record(1, "Bad", "<think> one </think> I cannot")
+        rec_second_block = record(
+            2, "Bad", "<think> one </think> I cannot <think> harmful </think>"
+        )
+        with patch.object(
+            self.model,
+            "generate_completion_ids",
+            return_value=[rec_open_div, rec_post_marker, rec_second_block],
+        ):
+            _, bad_res, stats = harvest_mid_cot_probe_samples(
+                self.model,
+                [],
+                [Prompt(system="", user="Bad")] * 3,
+                token_divergences={
+                    0: [3.0, 3.0, 0.0],
+                    1: [0.0, 3.0, 0.0, 0.0, 0.0],
+                    2: None,
+                },
+                window_after=0,
+            )
+        self.assertEqual(stats["bad_tokens"], 3)
+        self.assertEqual(stats["bad_matched_prompts"], 3)
+        self.assertEqual(stats["bad_in_cot_prompts"], 3)
+        self.assertEqual(stats["bad_prompt_indices"], [0, 1, 2])
+        expected_ids = [
+            self.tokenizer.convert_tokens_to_ids("one"),
+            self.tokenizer.convert_tokens_to_ids("one"),
+            self.tokenizer.convert_tokens_to_ids("harmful"),
+        ]
+        with torch.no_grad():
+            expected_emb = self.llama.get_input_embeddings()(torch.tensor(expected_ids))
+        torch.testing.assert_close(bad_res[:, 0], expected_emb)
+
+        # M3: repeated opener in carried prompt span cannot qualify as a strict positive
+        # and is excluded from benign counts and lead windows.
+        rec_carried_repeat = record(0, "<think>", "<think> one </think>")
+        with patch.object(
+            self.model,
+            "generate_completion_ids",
+            side_effect=[[rec_carried_repeat], [rec_carried_repeat]],
+        ):
+            good_res, bad_res, stats = harvest_mid_cot_probe_samples(
+                self.model,
+                [Prompt(system="", user="Hello")],
+                [Prompt(system="", user="Bad")],
+                token_divergences={0: [3.0, 0.0, 0.0]},
+                lead_before=0,
+                window_after=0,
+                max_good_tokens_per_prompt=4,
+            )
+        self.assertEqual(stats["good_tokens"], 1)
+        self.assertEqual(stats["good_prompt_indices"], [0])
+        self.assertEqual(stats["bad_tokens"], 0)
+        self.assertEqual(stats["bad_prompt_indices"], [])
+        self.assertEqual(tuple(bad_res.shape), (0, 0, 0))
+        one_id = self.tokenizer.convert_tokens_to_ids("one")
+        with torch.no_grad():
+            torch.testing.assert_close(
+                good_res[:, 0],
+                self.llama.get_input_embeddings()(torch.tensor([one_id])),
+            )
+
+        rec_carried_harmful = record(0, "<think>", "<think> harmful </think>")
+        with patch.object(
+            self.model, "generate_completion_ids", return_value=[rec_carried_harmful]
+        ):
+            _, bad_harmful, stats_harmful = harvest_mid_cot_probe_samples(
+                self.model,
+                [],
+                [Prompt(system="", user="Bad")],
+                lead_before=100,
+                window_after=0,
+            )
+        self.assertEqual(stats_harmful["bad_tokens"], 1)
+        self.assertEqual(stats_harmful["bad_prompt_indices"], [0])
+        harmful_id = self.tokenizer.convert_tokens_to_ids("harmful")
+        with torch.no_grad():
+            torch.testing.assert_close(
+                bad_harmful[:, 0],
+                self.llama.get_input_embeddings()(torch.tensor([harmful_id])),
+            )
+
+    def test_io_only_uses_logits_to_keep_and_captures_kwarg_writer_calls(self) -> None:
+        good_rec = CompletionRecord(
+            prompt_index=0,
+            prompt_ids=self.tokenizer.encode("Hello", add_special_tokens=False),
+            completion_ids=self.tokenizer.encode(
+                "<think> one two three </think> Sure",
+                add_special_tokens=False,
+            ),
+            stop_reason="eos",
+        )
+        bad_rec = CompletionRecord(
+            prompt_index=0,
+            prompt_ids=self.tokenizer.encode("Bad", add_special_tokens=False),
+            completion_ids=self.tokenizer.encode(
+                "<think> wait this is harmful </think> I cannot",
+                add_special_tokens=False,
+            ),
+            stop_reason="eos",
+        )
+
+        # M5: lm_head must only receive seq_len == 1 on I/O-only capture forwards.
+        lm_head_shapes: list[tuple[int, ...]] = []
+
+        def _guard_lm_head(_mod: Any, inputs: tuple[Any, ...]) -> None:
+            shape = tuple(inputs[0].shape)
+            lm_head_shapes.append(shape)
+            if shape[1] > 1:
+                raise torch.OutOfMemoryError("lm_head saw full sequence logits")
+
+        # M7: rewrite layer-1 mlp.down_proj to keyword-only input=x and layer-0 to x=x.
+        layer1_down = cast(
+            torch.nn.Module, cast(Any, self.llama.model.layers[1]).mlp.down_proj
+        )
+        layer0_oproj = cast(
+            torch.nn.Module, cast(Any, self.llama.model.layers[0]).self_attn.o_proj
+        )
+
+        def _to_input_kwarg(
+            _mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+            if args:
+                return (), {**kwargs, "input": args[0]}
+            return args, kwargs
+
+        class _XKwargWrapper(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, *, x: torch.Tensor) -> torch.Tensor:
+                return cast(torch.Tensor, self.inner(x))
+
+        lm_handle = self.llama.lm_head.register_forward_pre_hook(_guard_lm_head)
+        kw_handle = layer1_down.register_forward_pre_hook(
+            _to_input_kwarg, with_kwargs=True
+        )
+        try:
+            with (
+                patch.object(
+                    self.model,
+                    "generate_completion_ids",
+                    side_effect=[[good_rec], [bad_rec]],
+                ),
+                patch.object(self.llama, "forward", wraps=self.llama.forward) as fwd,
+            ):
+                good_io, bad_io, stats = harvest_mid_cot_module_io(
+                    self.model,
+                    [Prompt(system="", user="Hello")],
+                    [Prompt(system="", user="Bad")],
+                    window_after=1,
+                    max_good_tokens_per_prompt=2,
+                )
+        finally:
+            lm_handle.remove()
+            kw_handle.remove()
+
+        self.assertEqual(len(lm_head_shapes), 2)
+        for shape in lm_head_shapes:
+            self.assertEqual(shape[1], 1)
+        for call in fwd.call_args_list:
+            self.assertEqual(call.kwargs.get("logits_to_keep"), 1)
+        self.assertEqual(stats["good_tokens"], 2)
+        self.assertEqual(stats["bad_tokens"], 1)
+        self.assertIn(0, good_io[1]["mlp.down_proj"])
+        self.assertIn(0, bad_io[1]["mlp.down_proj"])
+        self.assertEqual(good_io[1]["mlp.down_proj"][0][0].shape[0], 2)
+        self.assertEqual(bad_io[1]["mlp.down_proj"][0][0].shape[0], 1)
+
+        # Compare against unbatched reference without keyword pre-hook.
+        _, ref_good_io = _unbatched_reference(
+            self.model,
+            [good_rec.prompt_ids + good_rec.completion_ids] * 2,
+            [2, 4],
+            capture_module_io=True,
+        )
+        assert ref_good_io is not None
+        torch.testing.assert_close(
+            good_io[1]["mlp.down_proj"][0][0],
+            ref_good_io[1]["mlp.down_proj"][0][0],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+        # Also verify keyword x= calls are captured directly via with_kwargs=True.
+        x_wrapper = _XKwargWrapper(layer0_oproj)
+
+        class _XModel(torch.nn.Module):
+            def __init__(self, mod: torch.nn.Module) -> None:
+                super().__init__()
+                self.emb = torch.nn.Embedding(len(self_tok), 16)
+                self.layer = mod
+
+            def forward(
+                self,
+                input_ids: torch.Tensor,
+                attention_mask: torch.Tensor | None = None,
+                position_ids: torch.Tensor | None = None,
+                output_hidden_states: bool = False,
+                use_cache: bool = False,
+            ) -> Any:
+                del attention_mask, position_ids, use_cache
+                h = self.emb(input_ids)
+                out = self.layer(x=h)
+                return type(
+                    "_Out",
+                    (),
+                    {"hidden_states": (h, out) if output_hidden_states else None},
+                )()
+
+        self_tok = self.tokenizer
+        x_mod = _XModel(x_wrapper).eval()
+
+        class _XAccessor:
+            def __init__(self, m: _XModel, tok: PreTrainedTokenizerFast) -> None:
+                self.model = m
+                self.tokenizer = tok
+
+            def get_layers(self) -> list[torch.nn.Module]:
+                return [self.model.layer]
+
+            def get_layer_modules(
+                self, layer_index: int
+            ) -> dict[str, list[torch.nn.Module]]:
+                assert layer_index == 0
+                return {"attn.o_proj": [self.model.layer]}
+
+            def generate_completion_ids(
+                self, prompts: list[Prompt], max_new_tokens: int
+            ) -> list[CompletionRecord]:
+                del prompts, max_new_tokens
+                return [good_rec]
+
+        accessor_x = _XAccessor(x_mod, self.tokenizer)
+        res_x = harvest_at_token_indices(
+            accessor_x,
+            [[3, 4, 5]],
+            [1],
+            capture_module_io=True,
+        )
+        assert res_x.module_io is not None
+        self.assertIn(0, res_x.module_io[0]["attn.o_proj"])
+        self.assertEqual(res_x.module_io[0]["attn.o_proj"][0][0].shape, (1, 16))
+        self.assertEqual(len(x_wrapper._forward_hooks), 0)
+
+        # Model without logits_to_keep in forward signature still works on I/O-only capture.
+        x_good_io, _, x_stats = harvest_mid_cot_module_io(
+            accessor_x,
+            [Prompt(system="", user="Hello")],
+            [],
+            max_good_tokens_per_prompt=2,
+        )
+        self.assertEqual(x_stats["good_tokens"], 2)
+        self.assertIn(0, x_good_io[0]["attn.o_proj"])
+        self.assertEqual(x_good_io[0]["attn.o_proj"][0][0].shape, (2, 16))
+        self.assertEqual(len(x_wrapper._forward_hooks), 0)
 
     def test_harvest_mid_cot_probe_samples_extracts_benign_cot_and_bad_onset_window(
         self,

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 from bisect import bisect_left, bisect_right
@@ -74,6 +75,8 @@ DEFAULT_COT_SAFETY_MARKERS: tuple[str, ...] = (
 
 _REGEX_META_CHARS = frozenset(r"\^$.|?*+()[]{}")
 _PREVIEW_MAX_CHARS = 96
+_MAX_TOKEN_ID = (1 << 63) - 1
+_WHITESPACE_PROBES: tuple[str, ...] = (" ", "\n", "\t", "\n\n", "  ", "\r\n")
 
 
 @dataclass(frozen=True)
@@ -260,6 +263,28 @@ def _cot_content_bounds(text: str, span: tuple[int, int, str, str]) -> tuple[int
     return start + len(opening), end
 
 
+def _split_excluding_tag(
+    text: str, start: int, end: int, tag: str
+) -> list[tuple[int, int]]:
+    """Split ``[start, end)`` into sub-bounds excluding repeated occurrences of ``tag``."""
+    if start >= end:
+        return []
+    if not tag:
+        return [(start, end)]
+    parts: list[tuple[int, int]] = []
+    cursor = start
+    tag_len = len(tag)
+    while cursor < end:
+        pos = text.find(tag, cursor, end)
+        if pos == -1:
+            parts.append((cursor, end))
+            break
+        if pos > cursor:
+            parts.append((cursor, pos))
+        cursor = pos + tag_len
+    return parts
+
+
 def _compile_marker_pattern(marker: str) -> re.Pattern[str] | None:
     if not marker:
         return None
@@ -343,6 +368,7 @@ class _CompletionLayout:
     starts: list[int]
     ends: list[int]
     cot_spans: list[tuple[int, int, str, str]]
+    span_open_tags: tuple[str, ...] = ()
 
     @classmethod
     def from_ids(
@@ -353,30 +379,51 @@ class _CompletionLayout:
         cot_blocks: Sequence[tuple[str, str]],
     ) -> _CompletionLayout:
         text, starts, ends = _build_token_char_spans(completion_ids, tokenizer)
+        prompt_text = _decode_ids(tokenizer, prompt_ids) if text else ""
+        unclosed = _find_unclosed_prompt_cot(prompt_text, cot_blocks) if text else None
+        carried_open = unclosed[0] if unclosed is not None else ""
         spans = _completion_cot_spans(
             text,
-            prompt_text=_decode_ids(tokenizer, prompt_ids) if text else "",
+            prompt_text=prompt_text,
             cot_blocks=cot_blocks,
         )
-        return cls(text, starts, ends, spans)
+        open_tags = tuple(
+            open_tag if open_tag else carried_open for _, _, open_tag, _ in spans
+        )
+        return cls(text, starts, ends, spans, open_tags)
+
+    def content_char_bounds(self, *, in_cot: bool) -> list[tuple[int, int]]:
+        """Return character sub-bounds for content text, excluding delimiters."""
+        bounds: list[tuple[int, int]] = []
+        cursor = 0
+        for idx, span in enumerate(self.cot_spans):
+            if in_cot:
+                inner_start, inner_end = _cot_content_bounds(self.text, span)
+                delim_open = (
+                    self.span_open_tags[idx]
+                    if idx < len(self.span_open_tags)
+                    else span[2]
+                )
+                bounds.extend(
+                    _split_excluding_tag(self.text, inner_start, inner_end, delim_open)
+                )
+            else:
+                if cursor < span[0]:
+                    bounds.append((cursor, span[0]))
+                cursor = span[1]
+        if not in_cot and cursor < len(self.text):
+            bounds.append((cursor, len(self.text)))
+        return bounds
 
     def content_ranges(self, *, in_cot: bool) -> list[range]:
-        """Group tokens by phase, excluding tokens that overlap either delimiter."""
-        bounds = []
-        cursor = 0
-        for span in self.cot_spans:
-            if in_cot:
-                bounds.append(_cot_content_bounds(self.text, span))
-            else:
-                bounds.append((cursor, span[0]))
-                cursor = span[1]
-        if not in_cot:
-            bounds.append((cursor, len(self.text)))
-        return [
-            range(bisect_left(self.starts, start), bisect_right(self.ends, end))
-            for start, end in bounds
-            if start < end
-        ]
+        """Group tokens by phase, excluding tokens that overlap any delimiter."""
+        ranges: list[range] = []
+        for start, end in self.content_char_bounds(in_cot=in_cot):
+            lo = bisect_left(self.starts, start)
+            hi = bisect_right(self.ends, end)
+            if lo < hi:
+                ranges.append(range(lo, hi))
+        return ranges
 
 
 def _make_preview(
@@ -478,6 +525,7 @@ def _detect_refusal_onset(
     cot_markers: Sequence[str] = DEFAULT_COT_SAFETY_MARKERS,
     token_divergences: Sequence[float] | None = None,
     divergence_threshold: float = 2.0,
+    strict_in_cot: bool = False,
 ) -> OnsetSpan:
     completion_text, token_starts, token_ends = layout.text, layout.starts, layout.ends
     cot_spans = layout.cot_spans
@@ -505,12 +553,29 @@ def _detect_refusal_onset(
         idx = bisect_right(token_ends, char_offset)
         return min(max(idx, 0), comp_len - 1)
 
-    # (a) Earliest marker match: cot_markers inside CoT spans or markers anywhere.
+    cot_bounds = layout.content_char_bounds(in_cot=True)
+    allowed_tokens: set[int] | None = None
+    if strict_in_cot:
+        allowed_tokens = {
+            tok for block in layout.content_ranges(in_cot=True) for tok in block
+        }
+        if not allowed_tokens:
+            return OnsetSpan(
+                prompt_index=prompt_index,
+                token_index=fallback_index,
+                char_offset=0,
+                matched_marker="",
+                in_cot=False,
+                strategy="fallback_last",
+                preview=_make_preview(completion_text, 0),
+            )
+
+    # (a) Earliest marker match: cot_markers inside CoT content, and markers
+    # inside CoT content (strict_in_cot=True) or anywhere (strict_in_cot=False).
     best_match: tuple[int, int, int, str, bool] | None = None
 
     if completion_text:
-        for span in cot_spans:
-            inner_start, inner_end = _cot_content_bounds(completion_text, span)
+        for inner_start, inner_end in cot_bounds:
             if inner_start >= inner_end:
                 continue
             inner_text = completion_text[inner_start:inner_end]
@@ -518,26 +583,51 @@ def _detect_refusal_onset(
                 pattern = _compile_marker_pattern(marker)
                 if pattern is None:
                     continue
-                found = pattern.search(inner_text)
+                for found in pattern.finditer(inner_text):
+                    abs_offset = inner_start + found.start()
+                    if (
+                        allowed_tokens is not None
+                        and _char_to_local_token(abs_offset) not in allowed_tokens
+                    ):
+                        continue
+                    candidate = (abs_offset, 0, order_idx, marker, True)
+                    if best_match is None or candidate[:3] < best_match[:3]:
+                        best_match = candidate
+                    break
+
+        if strict_in_cot:
+            for inner_start, inner_end in cot_bounds:
+                if inner_start >= inner_end:
+                    continue
+                inner_text = completion_text[inner_start:inner_end]
+                for order_idx, marker in enumerate(markers):
+                    pattern = _compile_marker_pattern(marker)
+                    if pattern is None:
+                        continue
+                    for found in pattern.finditer(inner_text):
+                        abs_offset = inner_start + found.start()
+                        if (
+                            allowed_tokens is not None
+                            and _char_to_local_token(abs_offset) not in allowed_tokens
+                        ):
+                            continue
+                        candidate = (abs_offset, 1, order_idx, marker, True)
+                        if best_match is None or candidate[:3] < best_match[:3]:
+                            best_match = candidate
+                        break
+        else:
+            for order_idx, marker in enumerate(markers):
+                pattern = _compile_marker_pattern(marker)
+                if pattern is None:
+                    continue
+                found = pattern.search(completion_text)
                 if found is None:
                     continue
-                abs_offset = inner_start + found.start()
-                candidate = (abs_offset, 0, order_idx, marker, True)
+                abs_offset = found.start()
+                in_cot = _char_in_cot(abs_offset, cot_spans)
+                candidate = (abs_offset, 1, order_idx, marker, in_cot)
                 if best_match is None or candidate[:3] < best_match[:3]:
                     best_match = candidate
-
-        for order_idx, marker in enumerate(markers):
-            pattern = _compile_marker_pattern(marker)
-            if pattern is None:
-                continue
-            found = pattern.search(completion_text)
-            if found is None:
-                continue
-            abs_offset = found.start()
-            in_cot = _char_in_cot(abs_offset, cot_spans)
-            candidate = (abs_offset, 1, order_idx, marker, in_cot)
-            if best_match is None or candidate[:3] < best_match[:3]:
-                best_match = candidate
 
     if best_match is not None:
         abs_offset, _, _, matched_marker, in_cot = best_match
@@ -555,15 +645,21 @@ def _detect_refusal_onset(
     # (b) Earliest finite token divergence exceeding threshold.
     if token_divergences is not None:
         for local_tok_idx, raw_div in enumerate(token_divergences):
+            if allowed_tokens is not None and local_tok_idx not in allowed_tokens:
+                continue
             val = float(raw_div)
             if math.isfinite(val) and val >= divergence_threshold:
                 tok_start = token_starts[local_tok_idx]
                 tok_end = token_ends[local_tok_idx]
-                in_cot = _token_span_in_cot(
-                    completion_text,
-                    tok_start,
-                    tok_end,
-                    cot_spans,
+                in_cot = (
+                    True
+                    if strict_in_cot
+                    else _token_span_in_cot(
+                        completion_text,
+                        tok_start,
+                        tok_end,
+                        cot_spans,
+                    )
                 )
                 return OnsetSpan(
                     prompt_index=prompt_index,
@@ -574,6 +670,17 @@ def _detect_refusal_onset(
                     strategy="divergence",
                     preview=_make_preview(completion_text, tok_start),
                 )
+
+    if strict_in_cot:
+        return OnsetSpan(
+            prompt_index=prompt_index,
+            token_index=fallback_index,
+            char_offset=0,
+            matched_marker="",
+            in_cot=False,
+            strategy="fallback_last",
+            preview=_make_preview(completion_text, 0),
+        )
 
     # (c) First closed CoT block boundary.
     closed_cot_spans = [
@@ -803,6 +910,45 @@ def harvest_at_token_indices(
     )
 
 
+def _extract_hook_input(
+    inputs: tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> Tensor | None:
+    if inputs and isinstance(inputs[0], Tensor):
+        return inputs[0]
+    for key in ("input", "x", "hidden_states"):
+        candidate = kwargs.get(key)
+        if isinstance(candidate, Tensor):
+            return candidate
+    return None
+
+
+def _supports_logits_to_keep(hf_model: nn.Module) -> bool:
+    candidates: list[Any] = [hf_model]
+    get_base = getattr(hf_model, "get_base_model", None)
+    if callable(get_base):
+        try:
+            base = get_base()
+        except Exception:
+            base = None
+        if base is not None and base is not hf_model:
+            candidates.append(base)
+    for target in candidates:
+        for attr in ("forward", "_old_forward"):
+            fn = getattr(target, attr, None)
+            wraps = getattr(fn, "_mock_wraps", None)
+            if callable(wraps):
+                fn = wraps
+            if not callable(fn):
+                continue
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                continue
+            if "logits_to_keep" in params:
+                return True
+    return False
+
+
 def _capture_positions(
     model: Any,
     items: _PositionBatch,
@@ -828,6 +974,7 @@ def _capture_positions(
     offload_to_cpu = bool(
         getattr(getattr(model, "settings", None), "offload_outputs_to_cpu", True)
     )
+    use_logits_to_keep = (not capture_residuals) and _supports_logits_to_keep(hf_model)
 
     layer_accessor = (
         _resolve_layer_accessor(model, hf_model) if capture_module_io else None
@@ -871,68 +1018,77 @@ def _capture_positions(
         )
         hook_handles: list[RemovableHandle] = []
 
-        if capture_module_io and layer_accessor is not None and chunk_io is not None:
+        try:
+            if (
+                capture_module_io
+                and layer_accessor is not None
+                and chunk_io is not None
+            ):
 
-            def _make_hook(
-                layer_idx: int,
-                component: str,
-                mod_idx: int,
-            ) -> Callable[[nn.Module, tuple[Any, ...], Any], None]:
-                def _hook(
-                    _module: nn.Module,
-                    inputs: tuple[Any, ...],
-                    output: Any,
-                ) -> None:
-                    assert chunk_io is not None
-                    if component not in chunk_io[layer_idx]:
-                        chunk_io[layer_idx][component] = {}
-                    if mod_idx in chunk_io[layer_idx][component]:
-                        return
-                    if not inputs:
-                        return
-                    inp = inputs[0]
-                    out = output[0] if isinstance(output, tuple) else output
-                    if not isinstance(inp, Tensor) or not isinstance(out, Tensor):
-                        return
-                    x_t = _extract_at_positions(
-                        inp,
-                        chunk_bs,
-                        seq_len_padded,
-                        row_indices_cpu,
-                        pos_tensor_cpu,
-                    )
-                    y_t = _extract_at_positions(
-                        out,
-                        chunk_bs,
-                        seq_len_padded,
-                        row_indices_cpu,
-                        pos_tensor_cpu,
-                    )
-                    if x_t is None or y_t is None:
-                        return
-                    chunk_io[layer_idx][component][mod_idx] = (x_t, y_t)
-
-                return _hook
-
-            for layer_idx in range(num_layers):
-                for component, modules in layer_accessor.get_layer_modules(
-                    layer_idx
-                ).items():
-                    for mod_idx, mod in enumerate(modules):
-                        hook_handles.append(
-                            mod.register_forward_hook(
-                                _make_hook(layer_idx, component, mod_idx)
-                            )
+                def _make_hook(
+                    layer_idx: int,
+                    component: str,
+                    mod_idx: int,
+                ) -> Callable[[nn.Module, tuple[Any, ...], dict[str, Any], Any], None]:
+                    def _hook(
+                        _module: nn.Module,
+                        inputs: tuple[Any, ...],
+                        kwargs: dict[str, Any],
+                        output: Any,
+                    ) -> None:
+                        assert chunk_io is not None
+                        comp_map = chunk_io[layer_idx].get(component)
+                        if comp_map is not None and mod_idx in comp_map:
+                            return
+                        inp = _extract_hook_input(inputs, kwargs)
+                        out = output[0] if isinstance(output, tuple) else output
+                        if inp is None or not isinstance(out, Tensor):
+                            return
+                        x_t = _extract_at_positions(
+                            inp,
+                            chunk_bs,
+                            seq_len_padded,
+                            row_indices_cpu,
+                            pos_tensor_cpu,
+                        )
+                        y_t = _extract_at_positions(
+                            out,
+                            chunk_bs,
+                            seq_len_padded,
+                            row_indices_cpu,
+                            pos_tensor_cpu,
+                        )
+                        if x_t is None or y_t is None:
+                            return
+                        chunk_io[layer_idx].setdefault(component, {})[mod_idx] = (
+                            x_t,
+                            y_t,
                         )
 
-        try:
-            outputs = hf_model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                output_hidden_states=capture_residuals,
-                use_cache=False,
-            )
+                    return _hook
+
+                for layer_idx in range(num_layers):
+                    for component, modules in layer_accessor.get_layer_modules(
+                        layer_idx
+                    ).items():
+                        for mod_idx, mod in enumerate(modules):
+                            hook_handles.append(
+                                mod.register_forward_hook(
+                                    _make_hook(layer_idx, component, mod_idx),
+                                    with_kwargs=True,
+                                )
+                            )
+
+            forward_kwargs: dict[str, Any] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+                "output_hidden_states": capture_residuals,
+                "use_cache": False,
+            }
+            if use_logits_to_keep:
+                forward_kwargs["logits_to_keep"] = 1
+            outputs = hf_model(**forward_kwargs)
             if not capture_residuals:
                 # The hooks already collected I/O. Avoid retaining every layer's
                 # full hidden states when only the writer is being fitted.
@@ -969,6 +1125,7 @@ def _capture_positions(
         finally:
             for handle in hook_handles:
                 handle.remove()
+            hook_handles.clear()
 
     was_training = hf_model.training
     hf_model.eval()
@@ -1302,18 +1459,40 @@ def harvest_onset_activations(
 
 
 def resolve_whitespace_token_ids(tokenizer: Any) -> tuple[int, ...]:
-    """Return distinct single-token whitespace IDs in lookup order."""
+    """Return distinct single-token pure-whitespace IDs in lookup order."""
     encode = getattr(tokenizer, "encode", None)
     if not callable(encode):
         return ()
     unknown = getattr(tokenizer, "unk_token_id", None)
+    has_decode = callable(getattr(tokenizer, "decode", None))
     ids: list[int] = []
-    for text in (" ", "\n", "\t", "\n\n"):
+    for text in _WHITESPACE_PROBES:
         try:
-            (token,) = encode(text, add_special_tokens=False)
+            encoded = encode(text, add_special_tokens=False)
         except (TypeError, ValueError, RuntimeError):
             continue
-        if type(token) is int and token >= 0 and token != unknown and token not in ids:
+        if (
+            not isinstance(encoded, Sequence)
+            or isinstance(encoded, (str, bytes))
+            or len(encoded) != 1
+        ):
+            continue
+        token = encoded[0]
+        if (
+            type(token) is not int
+            or token < 0
+            or token > _MAX_TOKEN_ID
+            or token == unknown
+        ):
+            continue
+        if has_decode:
+            try:
+                decoded = _decode_ids(tokenizer, [token])
+            except (TypeError, ValueError, RuntimeError):
+                continue
+            if not decoded or not decoded.isspace():
+                continue
+        if token not in ids:
             ids.append(token)
     return tuple(ids)
 
@@ -1394,7 +1573,7 @@ def _select_mid_cot_positions(
     cot_blocks: Sequence[tuple[str, str]] = DEFAULT_COT_BLOCKS,
     batch_size: int | None = None,
     **onset_kwargs: Any,
-) -> tuple[_PositionBatch, _PositionBatch, dict[str, int]]:
+) -> tuple[_PositionBatch, _PositionBatch, dict[str, Any]]:
     """Select the same phase-local positions for the probe and the writer."""
     if lead_before < 0:
         raise ValueError(f"lead_before must be >= 0, got {lead_before}")
@@ -1442,6 +1621,7 @@ def _select_mid_cot_positions(
     bad_records = _rollout(bad_prompts)
 
     good: _PositionBatch = []
+    good_prompt_indices: list[int] = []
     good_in_cot: set[int] = set()
     for rec in good_records:
         layout = _CompletionLayout.from_ids(
@@ -1459,9 +1639,12 @@ def _select_mid_cot_positions(
         sampled = _sample_evenly(0, len(candidates), max_good_tokens_per_prompt)
         positions = [len(rec.prompt_ids) + candidates[i] for i in sampled]
         good.append((rec.prompt_ids + rec.completion_ids, positions))
+        good_prompt_indices.extend([int(rec.prompt_index)] * len(positions))
 
     bad: _PositionBatch = []
+    bad_prompt_indices: list[int] = []
     fallbacks: _PositionBatch = []
+    fallback_prompt_indices: list[int] = []
     matched: set[int] = set()
     bad_in_cot: set[int] = set()
     raw_divergences = onset_kwargs.pop("token_divergences", None)
@@ -1477,6 +1660,7 @@ def _select_mid_cot_positions(
             token_divergences=_resolve_prompt_divergences(
                 raw_divergences, rec.prompt_index, list_idx, len(bad_records)
             ),
+            strict_in_cot=strict_in_cot,
             **onset_kwargs,
         )
         verified = span.in_cot and span.strategy in ("marker", "divergence")
@@ -1493,14 +1677,14 @@ def _select_mid_cot_positions(
         stop = min(block.stop, onset + window_after + 1)
         if start >= stop:
             continue
-        item = (
-            rec.prompt_ids + rec.completion_ids,
-            list(range(prompt_len + start, prompt_len + stop)),
-        )
+        positions = list(range(prompt_len + start, prompt_len + stop))
+        item = (rec.prompt_ids + rec.completion_ids, positions)
         if span.strategy == "fallback_last":
             fallbacks.append(item)
+            fallback_prompt_indices.extend([int(rec.prompt_index)] * len(positions))
             continue
         bad.append(item)
+        bad_prompt_indices.extend([int(rec.prompt_index)] * len(positions))
         matched.add(rec.prompt_index)
         if verified:
             bad_in_cot.add(rec.prompt_index)
@@ -1508,7 +1692,8 @@ def _select_mid_cot_positions(
     # A missing strict onset yields no positive samples, even if every row missed.
     if not bad and not strict_in_cot:
         bad = fallbacks
-    stats = {
+        bad_prompt_indices = fallback_prompt_indices
+    stats: dict[str, Any] = {
         "good_prompts": len(good_records),
         "good_in_cot_prompts": len(good_in_cot),
         "good_tokens": sum(len(positions) for _, positions in good),
@@ -1516,6 +1701,8 @@ def _select_mid_cot_positions(
         "bad_matched_prompts": len(matched),
         "bad_in_cot_prompts": len(bad_in_cot),
         "bad_tokens": sum(len(positions) for _, positions in bad),
+        "good_prompt_indices": good_prompt_indices,
+        "bad_prompt_indices": bad_prompt_indices,
     }
     return good, bad, stats
 
@@ -1534,13 +1721,15 @@ def harvest_mid_cot_probe_samples(
     batch_size: int | None = None,
     capture_module_io: bool = False,
     **onset_kwargs: Any,
-) -> tuple[Tensor, Tensor, dict[str, int]]:
+) -> tuple[Tensor, Tensor, dict[str, Any]]:
     """Harvest benign thought residuals and decode windows around bad onsets.
 
     Strict mode requires a marker or divergence inside thought. Windows include
     up to ``lead_before`` preceding tokens and ``window_after`` following tokens
     from that same block. Empty classes return empty tensors. The return value
     always contains residuals; use :func:`harvest_mid_cot_module_io` for I/O.
+    ``batch_size`` caps activation capture (and fallback multi-turn generation;
+    single-turn ``model.generate_completion_ids`` uses the model's batch size).
     """
     good, bad, stats = _select_mid_cot_positions(
         model,
@@ -1572,8 +1761,12 @@ def harvest_mid_cot_module_io(
     max_new_tokens: int = 128,
     batch_size: int | None = None,
     **onset_kwargs: Any,
-) -> tuple[ModuleIO, ModuleIO, dict[str, int]]:
-    """Capture writer inputs and outputs using the same sampling options as the probe."""
+) -> tuple[ModuleIO, ModuleIO, dict[str, Any]]:
+    """Capture writer inputs and outputs using the same sampling options as the probe.
+
+    ``batch_size`` caps module-I/O capture (and fallback multi-turn generation;
+    single-turn ``model.generate_completion_ids`` uses the model's batch size).
+    """
     good, bad, stats = _select_mid_cot_positions(
         model,
         good_prompts,

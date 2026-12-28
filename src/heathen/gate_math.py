@@ -524,55 +524,59 @@ class StreamingState:
 
 
 def advance_streaming(
-    scores: Tensor,
+    score: Tensor,
     eligible: Tensor,
     state: StreamingState | None,
     policy: StreamingPolicy,
-    config: LayerGateConfig,
+    cfg: LayerGateConfig,
     *,
     live: Tensor | None = None,
 ) -> StreamingState:
     """Advance one token per row.
 
-    With phase hold, ineligible rows pause until sensing resumes or the row
-    finishes. Omitting ``live`` treats all rows as live.
+    With phase hold, finite ineligible rows pause until sensing resumes or the
+    row finishes; non-finite scores fail closed and reset their row state.
+    Omitting ``live`` treats all rows as live.
     """
-    score = scores.float()
-    eligible = eligible & torch.isfinite(score)
-    score = torch.where(eligible, score, 0.0)
+    score_f = score.float()
+    phase_eligible = eligible.to(dtype=torch.bool)
+    finite = torch.isfinite(score_f)
+    active = phase_eligible & finite
+    safe_score = torch.where(active, score_f, 0.0)
     if state is None:
-        zeros = torch.zeros_like(score)
-        counts = torch.zeros_like(score, dtype=torch.long)
-        state = StreamingState(zeros, torch.zeros_like(eligible), counts, counts, zeros)
+        zeros = torch.zeros_like(safe_score)
+        counts = torch.zeros_like(safe_score, dtype=torch.long)
+        state = StreamingState(
+            zeros, torch.zeros_like(phase_eligible), counts, counts, zeros
+        )
     ema = torch.where(
         state.initialized,
-        (1 - policy.ema_alpha) * state.ema + policy.ema_alpha * score,
-        score,
+        (1 - policy.ema_alpha) * state.ema + policy.ema_alpha * safe_score,
+        safe_score,
     )
-    high = torch.where(
-        (ema > config.deadzone) & (ema >= config.threshold), state.high + 1, 0
-    )
-    low = torch.where(ema <= config.deadzone, state.low + 1, 0)
+    high = torch.where((ema > cfg.deadzone) & (ema >= cfg.threshold), state.high + 1, 0)
+    low = torch.where(ema <= cfg.deadzone, state.low + 1, 0)
     gate = compute_gate(
         ema,
-        threshold=config.threshold,
-        temperature=config.temperature,
-        deadzone=config.deadzone,
+        threshold=cfg.threshold,
+        temperature=cfg.temperature,
+        deadzone=cfg.deadzone,
     )
     latched = (high >= policy.trigger_hits) | (state.held > 0)
     held = torch.where(latched, torch.maximum(state.held, gate), 0.0)
-    initialized = eligible
+    initialized = active
     if policy.hold_after_phase_close:
-        # A phase boundary supplies no evidence, including for low-hit release.
-        ema = torch.where(eligible, ema, state.ema)
-        high = torch.where(eligible, high, state.high)
-        low = torch.where(eligible, low, state.low)
-        held = torch.where(eligible, held, state.held)
-        initialized = eligible | state.initialized
+        # Finite out-of-phase rows pause without evidence; non-finite rows fail closed.
+        paused = (~phase_eligible) & finite
+        ema = torch.where(paused, state.ema, ema)
+        high = torch.where(paused, state.high, high)
+        low = torch.where(paused, state.low, low)
+        held = torch.where(paused, state.held, held)
+        initialized = active | (paused & state.initialized)
     if live is not None:
-        initialized = initialized & live
+        initialized = initialized & live.to(dtype=torch.bool)
     if policy.release_low_hits is not None:
-        released = eligible & (state.held > 0) & (low >= policy.release_low_hits)
+        released = active & (state.held > 0) & (low >= policy.release_low_hits)
         initialized = initialized & ~released
     return StreamingState(
         torch.where(initialized, ema, 0.0),

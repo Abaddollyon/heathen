@@ -111,21 +111,29 @@ class CompositionTests(unittest.TestCase):
     def test_condition_width_prefers_text_config_and_falls_back_to_root(self) -> None:
         model = _Decoder()
         stack = GateStack({"edit": _gate()})
-        config = SimpleNamespace(
-            hidden_size=4, text_config=SimpleNamespace(hidden_size=1)
-        )
-        with (
-            patch.object(model, "config", config, create=True),
-            stack.attach(model),
-            stack.request(),
+        for valid_config in (
+            SimpleNamespace(hidden_size=4, text_config=SimpleNamespace(hidden_size=1)),
+            SimpleNamespace(hidden_size=4, text_config={"hidden_size": 1}),
+            {"hidden_size": 4, "text_config": {"hidden_size": 1}},
         ):
-            self.assertEqual(model(torch.ones(1, 1, 1)).item(), 2)
+            with (
+                self.subTest(valid_config=valid_config),
+                patch.object(model, "config", valid_config, create=True),
+                stack.attach(model),
+                stack.request(),
+            ):
+                self.assertEqual(model(torch.ones(1, 1, 1)).item(), 2)
 
         for config in (
             SimpleNamespace(hidden_size=1, text_config=SimpleNamespace(hidden_size=4)),
             SimpleNamespace(text_config=SimpleNamespace(hidden_size=4)),
             SimpleNamespace(hidden_size=4, text_config=SimpleNamespace()),
             SimpleNamespace(hidden_size=4),
+            SimpleNamespace(hidden_size=1, text_config={"hidden_size": 4}),
+            SimpleNamespace(text_config={"hidden_size": 4}),
+            SimpleNamespace(hidden_size=4, text_config={}),
+            {"hidden_size": 1, "text_config": {"hidden_size": 4}},
+            {"hidden_size": 4, "text_config": {}},
         ):
             with (
                 self.subTest(config=config),
@@ -745,16 +753,131 @@ class StreamingTests(unittest.TestCase):
                 phase_mode="inside_think", metadata={"phase_whitespace_ids": ids}
             )
 
-        for invalid in ([-1], [True], [1.5], ["8"], 8, None):
+        for invalid in ([-1], [True], [1.5], ["8"], [1 << 63], [1 << 80], 8, None):
             with (
                 self.subTest(ids=invalid),
                 self.assertRaisesRegex(ValueError, "non-negative"),
             ):
                 GateStack({"late": gate(invalid)}).attach(model)
             self.assertEqual(_hooks(model), 0)
+        for bad_marker in ([1 << 63], [1 << 80], [1.5], ["2"], [True], 2):
+            with (
+                self.subTest(bad_marker=bad_marker),
+                self.assertRaisesRegex(ValueError, "non-negative"),
+            ):
+                GateStack(
+                    {
+                        "late": _stream(
+                            phase_mode="inside_think",
+                            metadata={
+                                "phase_open_ids": bad_marker,
+                                "phase_close_ids": [3],
+                            },
+                        )
+                    }
+                ).attach(model)
+            self.assertEqual(_hooks(model), 0)
         with self.assertRaisesRegex(ValueError, "Incompatible"):
             GateStack({"a": gate([8]), "b": gate([9])}).attach(model)
+        with self.assertRaisesRegex(ValueError, "Incompatible"):
+            GateStack({"a": gate([]), "b": gate([9])}).attach(model)
         self.assertEqual(_hooks(model), 0)
+
+    def test_request_tokenizer_whitespace_filters_prefix_and_empty_blocks_qwen(
+        self,
+    ) -> None:
+        model = _Decoder()
+        next_ids = torch.ones(2, 1, dtype=torch.long)
+
+        # 1) SentencePiece-like tokenizer: multi-token " " and bare prefix decode ""
+        # must NOT be accepted as whitespace, while single-token "\n" and "\t" are.
+        sp_map = {
+            "<think>": [2],
+            "</think>": [3],
+            " ": [29871, 259],
+            "\n": [13],
+            "\t": [12],
+            "\n\n": [13, 13],
+            "  ": [29871],
+            "\r\n": [14, 13],
+        }
+        sp_decode = {12: "\t", 13: "\n", 14: "\r", 259: " ", 29871: ""}
+        sp_tok = SimpleNamespace(
+            unk_token_id=0,
+            encode=lambda text, add_special_tokens=False: sp_map.get(text, []),
+            decode=lambda ids, **_kw: "".join(sp_decode.get(i, "") for i in ids),
+        )
+        legacy_gate = _stream(
+            phase_mode="inside_think",
+            trigger_hits=1,
+            metadata={"phase_open_ids": [2], "phase_close_ids": [3]},
+        )
+        with GateStack({"late": legacy_gate}).attach(model) as stack:
+            # Row 0 ends with [2, 13] (real newline) -> active; row 1 ends with
+            # [2, 29871] (SentencePiece prefix) -> inactive.
+            with stack.request(tokenizer=sp_tok):
+                model(torch.tensor([[2, 13], [2, 29871]]))
+                out = model(next_ids, cache_position=[2])
+                self.assertEqual(out.flatten().tolist(), [2, 1])
+
+            # 2) Tokenizer with merged "  " (258) and "\r\n" (259) tokens works.
+            merged_map = {
+                " ": [220],
+                "\n": [198],
+                "\t": [197],
+                "\n\n": [271],
+                "  ": [258],
+                "\r\n": [259],
+            }
+            merged_decode = {v[0]: k for k, v in merged_map.items()}
+            merged_tok = SimpleNamespace(
+                unk_token_id=0,
+                encode=lambda text, add_special_tokens=False: merged_map.get(text, []),
+                decode=lambda ids, **_kw: "".join(merged_decode[i] for i in ids),
+            )
+            with stack.request(tokenizer=merged_tok):
+                model(torch.tensor([[2, 258], [2, 259]]))
+                out = model(next_ids, cache_position=[2])
+                self.assertEqual(out.flatten().tolist(), [2, 2])
+
+            # 3) WordLevel tokenizer with empty whitespace resolution does NOT fall
+            # back to _QWEN_WHITESPACE (198).
+            empty_tok = SimpleNamespace(
+                unk_token_id=0,
+                encode=lambda _text, add_special_tokens=False: [],
+                decode=lambda _ids, **_kw: "",
+            )
+            with stack.request(tokenizer=empty_tok):
+                model(torch.tensor([[2, 198], [1, 2]]))
+                out = model(next_ids, cache_position=[2])
+                self.assertEqual(out.flatten().tolist(), [1, 2])
+
+        # 4) Explicit empty metadata phase_whitespace_ids=[] survives save/load and
+        # prevents _QWEN_WHITESPACE fallback even without a tokenizer.
+        empty_meta_gate = _stream(
+            phase_mode="inside_think",
+            trigger_hits=1,
+            metadata={
+                "phase_open_ids": [2],
+                "phase_close_ids": [3],
+                "phase_whitespace_ids": [],
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            reloaded = GateStack.load([empty_meta_gate.save(Path(tmp) / "empty_ws")])
+            with reloaded.attach(model), reloaded.request():
+                model(torch.tensor([[2, 198], [1, 2]]))
+                out = model(next_ids, cache_position=[2])
+                self.assertEqual(out.flatten().tolist(), [1, 2])
+
+        # 5) Int64 bounds rejected in request() too, max int64 accepted.
+        with GateStack({"late": legacy_gate}).attach(model) as stack:
+            with self.assertRaisesRegex(ValueError, "non-negative"):
+                stack.request(phase_whitespace_ids=[1 << 63])
+            with stack.request(phase_whitespace_ids=[(1 << 63) - 1]):
+                model(torch.tensor([[2, 198], [1, 2]]))
+                out = model(next_ids, cache_position=[2])
+                self.assertEqual(out.flatten().tolist(), [1, 2])
 
     def test_split_open_duplicate_opener_single_close_and_template_prefill(
         self,
@@ -876,6 +999,130 @@ class StreamingTests(unittest.TestCase):
             )
             self.assertTrue(torch.isfinite(state.ema).all())
             self.assertEqual(state.held.tolist(), expected)
+
+    def test_hold_nonfinite_scores_fail_closed_and_keyword_signature_works(
+        self,
+    ) -> None:
+        policy = StreamingPolicy(
+            ema_alpha=1.0,
+            trigger_hits=2,
+            release_low_hits=1,
+            phase_mode="inside_think",
+            hold_after_phase_close=True,
+        )
+        cfg = LayerGateConfig(threshold=0.5, temperature=0.001, deadzone=0.25)
+        all_true = torch.ones(4, dtype=torch.bool)
+        all_false = torch.zeros(4, dtype=torch.bool)
+        ones = torch.ones(4)
+
+        # Legacy keyword argument names score= and cfg= must remain supported.
+        s1 = advance_streaming(
+            score=ones, eligible=all_true, state=None, policy=policy, cfg=cfg
+        )
+        self.assertEqual(s1.high.tolist(), [1, 1, 1, 1])
+        self.assertEqual(s1.held.tolist(), [0, 0, 0, 0])
+
+        # Non-finite score during active streak must reset affected rows (not preserve high=1).
+        s2 = advance_streaming(
+            score=torch.tensor([float("nan"), float("inf"), -float("inf"), 1.0]),
+            eligible=all_true,
+            state=s1,
+            policy=policy,
+            cfg=cfg,
+            live=all_true,
+        )
+        self.assertEqual(s2.high.tolist(), [0, 0, 0, 2])
+        self.assertEqual(s2.low.tolist(), [0, 0, 0, 0])
+        self.assertEqual(s2.ema.tolist(), [0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(s2.held.tolist(), [0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(s2.initialized.tolist(), [False, False, False, True])
+
+        # Next finite high score starts row 0..2 at high=1 (no premature latch!).
+        s3 = advance_streaming(
+            score=ones,
+            eligible=all_true,
+            state=s2,
+            policy=policy,
+            cfg=cfg,
+            live=all_true,
+        )
+        self.assertEqual(s3.high.tolist(), [1, 1, 1, 3])
+        self.assertEqual(s3.held.tolist(), [0.0, 0.0, 0.0, 1.0])
+
+        # Latch all four rows, then close phase: finite scores pause & hold,
+        # while non-finite scores fail closed even when ~eligible & live!
+        latched = advance_streaming(
+            score=ones,
+            eligible=all_true,
+            state=s3,
+            policy=policy,
+            cfg=cfg,
+            live=all_true,
+        )
+        self.assertEqual(latched.held.tolist(), [1.0, 1.0, 1.0, 1.0])
+
+        after_close = advance_streaming(
+            score=torch.tensor([-1.0, 1.0, float("nan"), float("inf")]),
+            eligible=all_false,
+            state=latched,
+            policy=policy,
+            cfg=cfg,
+            live=all_true,
+        )
+        self.assertEqual(after_close.held.tolist(), [1.0, 1.0, 0.0, 0.0])
+        self.assertEqual(after_close.ema.tolist(), [1.0, 1.0, 0.0, 0.0])
+        self.assertEqual(after_close.high.tolist(), [2, 2, 0, 0])
+        self.assertEqual(after_close.low.tolist(), [0, 0, 0, 0])
+        self.assertEqual(after_close.initialized.tolist(), [True, True, False, False])
+
+        # Row 0 finishes (~live) -> clears; row 1 remains live & held until release.
+        eos_step = advance_streaming(
+            score=ones,
+            eligible=all_false,
+            state=after_close,
+            policy=policy,
+            cfg=cfg,
+            live=torch.tensor([False, True, True, True]),
+        )
+        self.assertEqual(eos_step.held.tolist(), [0.0, 1.0, 0.0, 0.0])
+        released = advance_streaming(
+            score=-ones,
+            eligible=all_true,
+            state=eos_step,
+            policy=policy,
+            cfg=cfg,
+            live=torch.tensor([False, True, True, True]),
+        )
+        self.assertEqual(released.held.tolist(), [0.0, 0.0, 0.0, 0.0])
+
+        # End-to-end decoder check: inf hidden state mid-streak prevents premature edit.
+        model = _Decoder()
+        gate = _stream(
+            phase_mode="always",
+            ema_alpha=1.0,
+            trigger_hits=2,
+        )
+        gate.streaming_policy = replace(
+            gate.streaming_policy, hold_after_phase_close=True
+        )
+        with GateStack({"late": gate}).attach(model) as stack, stack.request():
+            model(torch.tensor([[1]]))
+            self.assertEqual(model(torch.tensor([[1]]), cache_position=[1]).item(), 1.0)
+            # Inject an infinite score by patching probe.score for step 2 only.
+            assert stack._plan is not None
+            probe = stack._plan.layers[0][1][0]
+            with patch.object(
+                type(probe),
+                "score",
+                return_value=torch.tensor([float("inf")]),
+            ):
+                self.assertEqual(
+                    model(torch.tensor([[1]]), cache_position=[2]).item(), 1.0
+                )
+            # Step 3 finite positive must NOT trigger on first post-reset hit.
+            self.assertEqual(model(torch.tensor([[1]]), cache_position=[3]).item(), 1.0)
+            # Step 4 second consecutive finite positive DOES trigger.
+            self.assertEqual(model(torch.tensor([[1]]), cache_position=[4]).item(), 2.0)
 
     def test_ema_release_after_four_consecutive_lows_and_new_turn(self) -> None:
         model = _Decoder()
