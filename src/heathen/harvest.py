@@ -22,7 +22,10 @@ from .model import (
     Model,
     ModuleIO,
     _collapse_flattened_residual_streams,
+    _merge_module_io_batches,
+    build_completion_records,
     chat_template_supports_system_role,
+    collect_eos_token_ids,
     strftime_fixed_date,
 )
 from .system import empty_cache
@@ -665,35 +668,6 @@ def _extract_at_positions(
     )
 
 
-def _merge_module_io_chunks(
-    chunks: list[ModuleIO],
-    num_layers: int,
-) -> ModuleIO:
-    merged: ModuleIO = [{} for _ in range(num_layers)]
-    for layer_idx in range(num_layers):
-        component_indices: dict[str, set[int]] = {}
-        for chunk in chunks:
-            for component, io_map in chunk[layer_idx].items():
-                if component not in component_indices:
-                    component_indices[component] = set()
-                component_indices[component].update(io_map.keys())
-
-        for component, mod_indices in component_indices.items():
-            merged[layer_idx][component] = {}
-            for mod_idx in sorted(mod_indices):
-                pairs = [
-                    chunk[layer_idx][component][mod_idx]
-                    for chunk in chunks
-                    if component in chunk[layer_idx]
-                    and mod_idx in chunk[layer_idx][component]
-                ]
-                merged[layer_idx][component][mod_idx] = (
-                    torch.cat([pair[0] for pair in pairs], dim=0),
-                    torch.cat([pair[1] for pair in pairs], dim=0),
-                )
-    return merged
-
-
 def harvest_at_token_indices(
     model: Any,
     token_id_sequences: Sequence[Sequence[int]],
@@ -930,7 +904,7 @@ def harvest_at_token_indices(
     merged_io: ModuleIO | None = None
     if capture_module_io:
         io_chunks = [part[1] for part in chunk_outputs if part[1] is not None]
-        merged_io = _merge_module_io_chunks(io_chunks, num_layers)
+        merged_io = _merge_module_io_batches(num_layers, io_chunks)
 
     cot_detected_count = sum(
         1 for span in resolved_spans if span.in_cot or span.strategy == "cot_boundary"
@@ -944,22 +918,11 @@ def harvest_at_token_indices(
 
 
 def _eos_token_id_set(model: Any, hf_model: nn.Module) -> set[int]:
-    eos_ids: set[int] = set()
-    tokenizer = getattr(model, "tokenizer", None)
-    for raw_eos in (
-        getattr(tokenizer, "eos_token_id", None),
-        getattr(getattr(hf_model, "generation_config", None), "eos_token_id", None),
-        getattr(getattr(hf_model, "config", None), "eos_token_id", None),
-    ):
-        if isinstance(raw_eos, int) and not isinstance(raw_eos, bool):
-            eos_ids.add(raw_eos)
-        elif isinstance(raw_eos, (list, tuple)):
-            eos_ids.update(
-                int(tok)
-                for tok in raw_eos
-                if isinstance(tok, int) and not isinstance(tok, bool)
-            )
-    return eos_ids
+    return collect_eos_token_ids(
+        getattr(model, "tokenizer", None),
+        hf_model,
+        include_model_config=True,
+    )
 
 
 def _render_conversation_prompts(
@@ -1081,33 +1044,13 @@ def _generate_conversation_completion_ids(
                 do_sample=False,
             ),
         )
-        input_ids_cpu = cast(Tensor, inputs["input_ids"]).cpu()
-        attention_mask_cpu = cast(Tensor, inputs["attention_mask"]).cpu()
-        prompt_width = int(input_ids_cpu.shape[1])
-        gen_rows = outputs[:, prompt_width:].cpu().tolist()
-
-        chunk_records: list[CompletionRecord] = []
-        for local_idx, (prompt_idx, _) in enumerate(chunk):
-            prompt_tokens = input_ids_cpu[local_idx][
-                attention_mask_cpu[local_idx].bool()
-            ].tolist()
-            trimmed: list[int] = []
-            stop_reason: Literal["eos", "max_new_tokens"] = "max_new_tokens"
-            for tok in gen_rows[local_idx]:
-                tok_int = int(tok)
-                trimmed.append(tok_int)
-                if tok_int in eos_ids:
-                    stop_reason = "eos"
-                    break
-            chunk_records.append(
-                CompletionRecord(
-                    prompt_index=prompt_idx,
-                    prompt_ids=[int(tok) for tok in prompt_tokens],
-                    completion_ids=trimmed,
-                    stop_reason=stop_reason,
-                )
-            )
-        return chunk_records
+        return build_completion_records(
+            [prompt_idx for prompt_idx, _ in chunk],
+            cast(Tensor, inputs["input_ids"]),
+            cast(Tensor, inputs["attention_mask"]),
+            outputs,
+            eos_ids,
+        )
 
     try:
         with torch.no_grad():

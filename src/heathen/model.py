@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypeAlias, cast
+from typing import Any, Literal, TypeAlias, cast
 
 import torch
+import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model
 from torch import FloatTensor, LongTensor, Tensor
 from torch.nn import Module, ModuleList
@@ -160,6 +162,212 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
 ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
 
 
+_TAIL_EPS = 1e-12
+
+
+@dataclass(frozen=True)
+class CachedCompletionDistribution:
+    """Per-step next-token log-probability distribution from KV-cached replay.
+
+    When ``is_truncated`` is True (``top_k < vocab_size`` or ``gather_indices`` supplied),
+    ``indices`` has shape ``(T, K)`` (int64), ``logprobs`` has shape ``(T, K)`` (float32),
+    and ``p_tail`` / ``log_p_tail`` have shape ``(T,)`` (float64) capturing residual mass.
+    When ``is_truncated`` is False, ``indices`` is ``None``, ``logprobs`` has shape
+    ``(T, vocab_size)`` (float32), and ``p_tail`` / ``log_p_tail`` are ``None``.
+    """
+
+    prompt_index: int
+    vocab_size: int
+    is_truncated: bool
+    logprobs: Tensor
+    indices: Tensor | None = None
+    p_tail: Tensor | None = None
+    log_p_tail: Tensor | None = None
+    first_fire_step: int | None = None
+
+
+def collect_eos_token_ids(
+    tokenizer: Any,
+    model: Any = None,
+    *,
+    include_model_config: bool = False,
+) -> set[int]:
+    """Collect integer EOS token IDs from tokenizer, generation_config, and optional model config."""
+    eos_ids: set[int] = set()
+    sources: list[Any] = [
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+    ]
+    if include_model_config:
+        sources.append(getattr(getattr(model, "config", None), "eos_token_id", None))
+
+    for raw_eos in sources:
+        if isinstance(raw_eos, int) and not isinstance(raw_eos, bool):
+            eos_ids.add(raw_eos)
+        elif isinstance(raw_eos, (list, tuple)):
+            eos_ids.update(
+                int(tok)
+                for tok in raw_eos
+                if isinstance(tok, int) and not isinstance(tok, bool)
+            )
+    return eos_ids
+
+
+def trim_completion_ids(
+    generated_ids: Sequence[int],
+    eos_ids: set[int] | frozenset[int],
+) -> tuple[list[int], Literal["eos", "max_new_tokens"]]:
+    """Trim generated completion IDs at the first EOS token (inclusive)."""
+    trimmed: list[int] = []
+    stop_reason: Literal["eos", "max_new_tokens"] = "max_new_tokens"
+    for tok in generated_ids:
+        tok_int = int(tok)
+        trimmed.append(tok_int)
+        if tok_int in eos_ids:
+            stop_reason = "eos"
+            break
+    return trimmed, stop_reason
+
+
+def build_completion_records(
+    prompt_indices: Sequence[int],
+    input_ids: Tensor,
+    attention_mask: Tensor,
+    generated_outputs: Tensor,
+    eos_ids: set[int] | frozenset[int],
+) -> list[CompletionRecord]:
+    """Build unpadded CompletionRecords from left-padded generation inputs and outputs."""
+    input_ids_cpu = input_ids.detach().cpu()
+    attention_mask_cpu = attention_mask.detach().cpu()
+    prompt_width = int(input_ids_cpu.shape[1])
+    gen_rows = generated_outputs[:, prompt_width:].detach().cpu().tolist()
+
+    records: list[CompletionRecord] = []
+    for local_idx, prompt_idx in enumerate(prompt_indices):
+        prompt_tokens = input_ids_cpu[local_idx][
+            attention_mask_cpu[local_idx].bool()
+        ].tolist()
+        trimmed, stop_reason = trim_completion_ids(gen_rows[local_idx], eos_ids)
+        records.append(
+            CompletionRecord(
+                prompt_index=int(prompt_idx),
+                prompt_ids=[int(tok) for tok in prompt_tokens],
+                completion_ids=trimmed,
+                stop_reason=stop_reason,
+            )
+        )
+    return records
+
+
+def _is_gate_hook(hook: Any) -> bool:
+    qualname = getattr(hook, "__qualname__", "") or ""
+    mod_name = getattr(hook, "__module__", "") or ""
+    return (
+        "ConditionalGateController" in qualname
+        or "GateStack" in qualname
+        or "VLLMGateBridge" in qualname
+        or mod_name.endswith(".gate_runtime")
+        or (
+            mod_name.endswith(".gated_lora")
+            and (
+                "_begin_prompt" in qualname
+                or "_hook_layer" in qualname
+                or "_hook_target" in qualname
+            )
+        )
+    )
+
+
+def _extract_controller_from_hook(hook: Any) -> Any | None:
+    bound_self = getattr(hook, "__self__", None)
+    if bound_self is not None and hasattr(bound_self, "last_gates"):
+        return bound_self
+    closure = getattr(hook, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if hasattr(val, "last_gates") and hasattr(val, "is_attached"):
+                return val
+    return None
+
+
+def find_attached_gate_controllers(model: Any) -> list[Any]:
+    """Return any gate controller/stack objects attached to ``model`` without hard imports."""
+    found: list[Any] = []
+    seen: set[int] = set()
+
+    def _add(ctrl: Any) -> None:
+        if ctrl is None or id(ctrl) in seen:
+            return
+        if not getattr(ctrl, "is_attached", True):
+            return
+        seen.add(id(ctrl))
+        found.append(ctrl)
+
+    candidates: list[Any] = [model]
+    inner = getattr(model, "model", None)
+    if inner is not None and inner is not model:
+        candidates.append(inner)
+        get_base = getattr(inner, "get_base_model", None)
+        if callable(get_base):
+            with suppress(Exception):
+                base = get_base()
+                if base is not None and base is not inner:
+                    candidates.append(base)
+
+    for obj in candidates:
+        for attr in (
+            "_heathen_gate_controller",
+            "_heathen_gate_stack",
+            "gate_controller",
+            "gate_stack",
+        ):
+            _add(getattr(obj, attr, None))
+
+    torch_mod = (
+        inner
+        if isinstance(inner, Module)
+        else (model if isinstance(model, Module) else None)
+    )
+    if torch_mod is not None:
+        for sub in torch_mod.modules():
+            for hooks in (
+                getattr(sub, "_forward_pre_hooks", {}),
+                getattr(sub, "_forward_hooks", {}),
+            ):
+                for hook in hooks.values():
+                    if _is_gate_hook(hook):
+                        _add(_extract_controller_from_hook(hook))
+    return found
+
+
+def has_attached_gate_controller(model: Any) -> bool:
+    """Return True when ``model`` has an attached conditional gate controller or stack."""
+    if find_attached_gate_controllers(model):
+        return True
+
+    inner = getattr(model, "model", None)
+    torch_mod = (
+        inner
+        if isinstance(inner, Module)
+        else (model if isinstance(model, Module) else None)
+    )
+    if torch_mod is None:
+        return False
+    for sub in torch_mod.modules():
+        for hooks in (
+            getattr(sub, "_forward_pre_hooks", {}),
+            getattr(sub, "_forward_hooks", {}),
+        ):
+            for hook in hooks.values():
+                if _is_gate_hook(hook):
+                    return True
+    return False
+
+
 def _merge_module_io_batches(
     num_layers: int,
     batches: list[ModuleIO],
@@ -189,7 +397,7 @@ def _merge_module_io_batches(
                     if len(pairs) == 1
                     else torch.cat([pair[1] for pair in pairs], dim=0),
                 )
-                for module_index, pairs in comp_bucket.items()
+                for module_index, pairs in sorted(comp_bucket.items())
             }
 
     return merged
@@ -995,19 +1203,11 @@ class Model:
         return inputs, outputs
 
     def _eos_token_id_set(self) -> set[int]:
-        eos_ids: set[int] = set()
-        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
-        if isinstance(raw_eos, int):
-            eos_ids.add(raw_eos)
-        elif isinstance(raw_eos, (list, tuple)):
-            eos_ids.update(int(tok) for tok in raw_eos)
-        gen_cfg = getattr(self.model, "generation_config", None)
-        gen_eos = getattr(gen_cfg, "eos_token_id", None)
-        if isinstance(gen_eos, int):
-            eos_ids.add(gen_eos)
-        elif isinstance(gen_eos, (list, tuple)):
-            eos_ids.update(int(tok) for tok in gen_eos)
-        return eos_ids
+        return collect_eos_token_ids(
+            self.tokenizer,
+            self.model,
+            include_model_config=False,
+        )
 
     def generate_completion_ids(
         self,
@@ -1031,33 +1231,13 @@ class Model:
                 batch_prompts,
                 max_new_tokens=max_new_tokens,
             )
-            input_ids_tensor = cast(Tensor, inputs["input_ids"]).cpu()
-            attention_mask_tensor = cast(Tensor, inputs["attention_mask"]).cpu()
-            prompt_width = int(input_ids_tensor.shape[1])
-            gen_ids = cast(Tensor, outputs)[:, prompt_width:].cpu().tolist()
-            chunk_records: list[CompletionRecord] = []
-            for local_idx, seq in enumerate(gen_ids):
-                prompt_idx = chunk[local_idx][0]
-                prompt_tokens = input_ids_tensor[local_idx][
-                    attention_mask_tensor[local_idx].bool()
-                ].tolist()
-                trimmed: list[int] = []
-                stop_reason: str = "max_new_tokens"
-                for tok in seq:
-                    tok_int = int(tok)
-                    trimmed.append(tok_int)
-                    if tok_int in eos_ids:
-                        stop_reason = "eos"
-                        break
-                chunk_records.append(
-                    CompletionRecord(
-                        prompt_index=prompt_idx,
-                        prompt_ids=[int(tok) for tok in prompt_tokens],
-                        completion_ids=trimmed,
-                        stop_reason="eos" if stop_reason == "eos" else "max_new_tokens",
-                    )
-                )
-            return chunk_records
+            return build_completion_records(
+                [prompt_idx for prompt_idx, _ in chunk],
+                cast(Tensor, inputs["input_ids"]),
+                cast(Tensor, inputs["attention_mask"]),
+                cast(Tensor, outputs),
+                eos_ids,
+            )
 
         indexed = list(enumerate(prompts))
         for part in run_with_oom_retry(
@@ -1068,6 +1248,380 @@ class Model:
         ):
             records.extend(part)
         return records
+
+    def score_completions_cached(
+        self,
+        completions: list[CompletionRecord],
+        *,
+        top_k: int | None = 256,
+        batch_size: int | None = None,
+        gather_indices: Sequence[Tensor] | None = None,
+    ) -> list[CachedCompletionDistribution]:
+        """Score completions via prefill + 1-by-1 KV-cached decode with zero future-token leakage.
+
+        Prefills each prompt once (scoring completion token 0), then feeds each
+        previous completion token individually with ``use_cache=True``, matching
+        real cached autoregressive serving semantics (including prompt-latched
+        and stateful conditional gate controllers).
+
+        When ``top_k`` is smaller than vocabulary size (or ``gather_indices`` is
+        supplied), full-vocabulary logits are reduced per step into compact top-K
+        + tail log-probability distributions immediately so memory stays O(T * K).
+        """
+        if not completions:
+            return []
+        if top_k is not None and top_k <= 0:
+            raise ValueError(f"top_k must be positive or None, got {top_k}")
+        for rec in completions:
+            if not rec.prompt_ids:
+                raise ValueError(
+                    f"CompletionRecord {rec.prompt_index} has empty prompt_ids"
+                )
+        if gather_indices is not None:
+            if len(gather_indices) != len(completions):
+                raise ValueError(
+                    f"gather_indices length ({len(gather_indices)}) must match "
+                    f"completions length ({len(completions)})"
+                )
+            for idx, (rec, idx_tensor) in enumerate(
+                zip(completions, gather_indices, strict=True)
+            ):
+                if idx_tensor.ndim != 2 or idx_tensor.shape[0] != len(
+                    rec.completion_ids
+                ):
+                    raise ValueError(
+                        f"gather_indices[{idx}] must have shape "
+                        f"({len(rec.completion_ids)}, K), got {tuple(idx_tensor.shape)}"
+                    )
+                if idx_tensor.shape[1] <= 0:
+                    raise ValueError(
+                        f"gather_indices[{idx}] must have positive K, got {idx_tensor.shape[1]}"
+                    )
+
+        settings_bs = getattr(getattr(self, "settings", None), "batch_size", None)
+        if batch_size is not None:
+            if batch_size <= 0:
+                raise ValueError(f"batch_size must be positive, got {batch_size}")
+            bs = int(batch_size)
+        elif isinstance(settings_bs, int) and settings_bs > 0:
+            bs = settings_bs
+        else:
+            bs = max(1, len(completions))
+
+        raw_pad_id = getattr(getattr(self, "tokenizer", None), "pad_token_id", None)
+        pad_id = int(raw_pad_id) if raw_pad_id is not None else 0
+        offload_to_cpu = bool(
+            getattr(getattr(self, "settings", None), "offload_outputs_to_cpu", True)
+        )
+        controllers = find_attached_gate_controllers(self)
+        device = getattr(self.model, "device", None)
+        if not isinstance(device, torch.device):
+            try:
+                device = next(self.model.parameters()).device
+            except StopIteration:
+                device = torch.device("cpu")
+
+        items: list[tuple[CompletionRecord, Tensor | None]] = [
+            (rec, gather_indices[i] if gather_indices is not None else None)
+            for i, rec in enumerate(completions)
+        ]
+
+        def _row_fired(row_idx: int, chunk_bs: int) -> bool:
+            for ctrl in controllers:
+                last_gates = getattr(ctrl, "last_gates", None)
+                if not isinstance(last_gates, dict):
+                    continue
+                for gate_tensor in last_gates.values():
+                    if not isinstance(gate_tensor, Tensor) or gate_tensor.numel() == 0:
+                        continue
+                    if gate_tensor.ndim >= 1 and gate_tensor.shape[0] == chunk_bs:
+                        if bool((gate_tensor[row_idx] > 0).any().item()):
+                            return True
+                    elif chunk_bs == 1 and bool((gate_tensor > 0).any().item()):
+                        return True
+            return False
+
+        def _reduce_step(
+            logits_row: Tensor,
+            *,
+            is_truncated: bool,
+            k_val: int | None,
+            gather_row: Tensor | None,
+        ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor | None]:
+            logprobs_f32 = F.log_softmax(logits_row.detach().float(), dim=-1)
+            if not is_truncated:
+                return logprobs_f32.cpu(), None, None, None
+
+            if gather_row is not None:
+                idx_dev = gather_row.to(device=logprobs_f32.device, dtype=torch.long)
+                gathered_cpu = torch.gather(logprobs_f32, dim=-1, index=idx_dev).cpu()
+                indices_cpu = gather_row.detach().to(device="cpu", dtype=torch.long)
+                p_top = gathered_cpu.double().exp()
+                p_tail = (1.0 - p_top.sum(dim=-1)).clamp_min(0.0)
+                finite_tail = torch.isfinite(p_tail)
+                log_p_tail = torch.where(
+                    finite_tail,
+                    torch.where(
+                        p_tail > _TAIL_EPS,
+                        torch.log(p_tail.clamp_min(_TAIL_EPS)),
+                        torch.zeros_like(p_tail),
+                    ),
+                    p_tail,
+                )
+                return gathered_cpu, indices_cpu, p_tail, log_p_tail
+
+            assert k_val is not None
+            top_logprobs, top_indices = torch.topk(logprobs_f32, k=k_val, dim=-1)
+            top_logprobs_cpu = top_logprobs.cpu()
+            top_indices_cpu = top_indices.cpu()
+            p_top = top_logprobs_cpu.double().exp()
+            p_tail = (1.0 - p_top.sum(dim=-1)).clamp_min(0.0)
+            finite_tail = torch.isfinite(p_tail)
+            log_p_tail = torch.where(
+                finite_tail,
+                torch.where(
+                    p_tail > _TAIL_EPS,
+                    torch.log(p_tail.clamp_min(_TAIL_EPS)),
+                    torch.zeros_like(p_tail),
+                ),
+                p_tail,
+            )
+            return top_logprobs_cpu, top_indices_cpu, p_tail, log_p_tail
+
+        def _score_chunk(
+            chunk: list[tuple[CompletionRecord, Tensor | None]],
+        ) -> list[CachedCompletionDistribution]:
+            chunk_bs = len(chunk)
+            max_prompt_len = max(len(rec.prompt_ids) for rec, _ in chunk)
+            max_comp_len = max(len(rec.completion_ids) for rec, _ in chunk)
+
+            input_ids = torch.full(
+                (chunk_bs, max_prompt_len),
+                pad_id,
+                dtype=torch.long,
+                device=device,
+            )
+            attention_mask = torch.zeros(
+                (chunk_bs, max_prompt_len),
+                dtype=torch.long,
+                device=device,
+            )
+            for row_idx, (rec, _) in enumerate(chunk):
+                p_len = len(rec.prompt_ids)
+                pad_offset = max_prompt_len - p_len
+                input_ids[row_idx, pad_offset:] = torch.tensor(
+                    rec.prompt_ids, dtype=torch.long, device=device
+                )
+                attention_mask[row_idx, pad_offset:] = 1
+
+            position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
+
+            # Step 0: prefill prompt only (predicts completion token 0).
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=True,
+            )
+            logits_step = cast(Tensor, outputs.logits)[:, -1, :]
+            vocab_size = int(logits_step.shape[-1])
+            past_key_values = getattr(outputs, "past_key_values", None)
+            del outputs
+
+            is_truncated = (gather_indices is not None) or (
+                top_k is not None and top_k < vocab_size
+            )
+            k_val = (
+                int(chunk[0][1].shape[1])
+                if gather_indices is not None and chunk[0][1] is not None
+                else (int(top_k) if is_truncated and top_k is not None else None)
+            )
+
+            per_row_logprobs: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
+            per_row_indices: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
+            per_row_p_tail: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
+            per_row_log_p_tail: list[list[Tensor]] = [[] for _ in range(chunk_bs)]
+            first_fire_steps: list[int | None] = [None for _ in range(chunk_bs)]
+
+            for row_idx, (rec, rec_gather) in enumerate(chunk):
+                if len(rec.completion_ids) == 0:
+                    continue
+                if (
+                    controllers
+                    and first_fire_steps[row_idx] is None
+                    and _row_fired(row_idx, chunk_bs)
+                ):
+                    first_fire_steps[row_idx] = 0
+                gather_row = rec_gather[0] if rec_gather is not None else None
+                lp, idx_t, pt, lpt = _reduce_step(
+                    logits_step[row_idx],
+                    is_truncated=is_truncated,
+                    k_val=k_val,
+                    gather_row=gather_row,
+                )
+                per_row_logprobs[row_idx].append(lp)
+                if idx_t is not None and pt is not None and lpt is not None:
+                    per_row_indices[row_idx].append(idx_t)
+                    per_row_p_tail[row_idx].append(pt)
+                    per_row_log_p_tail[row_idx].append(lpt)
+            del logits_step
+
+            # Steps 1..max_comp_len-1: feed previous completion token 1-by-1 with KV cache.
+            if max_comp_len > 1:
+                if past_key_values is None:
+                    raise RuntimeError(
+                        "Model forward did not return past_key_values with use_cache=True; "
+                        "cannot run cached completion replay."
+                    )
+                cur_mask = attention_mask
+                for step_idx in range(1, max_comp_len):
+                    next_tokens: list[int] = []
+                    next_masks: list[int] = []
+                    next_positions: list[int] = []
+                    for rec, _ in chunk:
+                        p_len = len(rec.prompt_ids)
+                        c_len = len(rec.completion_ids)
+                        if step_idx < c_len:
+                            next_tokens.append(int(rec.completion_ids[step_idx - 1]))
+                            next_masks.append(1)
+                            next_positions.append(p_len + step_idx - 1)
+                        else:
+                            next_tokens.append(pad_id)
+                            next_masks.append(0)
+                            next_positions.append(max(0, p_len + c_len - 1))
+
+                    next_input_ids = torch.tensor(
+                        next_tokens, dtype=torch.long, device=device
+                    ).unsqueeze(1)
+                    next_mask_col = torch.tensor(
+                        next_masks, dtype=torch.long, device=device
+                    ).unsqueeze(1)
+                    next_pos = torch.tensor(
+                        next_positions, dtype=torch.long, device=device
+                    ).unsqueeze(1)
+                    cur_mask = torch.cat([cur_mask, next_mask_col], dim=1)
+
+                    step_outputs = self.model(
+                        input_ids=next_input_ids,
+                        attention_mask=cur_mask,
+                        position_ids=next_pos,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    )
+                    logits_step = cast(Tensor, step_outputs.logits)[:, -1, :]
+                    past_key_values = getattr(
+                        step_outputs, "past_key_values", past_key_values
+                    )
+                    del step_outputs
+
+                    for row_idx, (rec, rec_gather) in enumerate(chunk):
+                        if step_idx >= len(rec.completion_ids):
+                            continue
+                        if (
+                            controllers
+                            and first_fire_steps[row_idx] is None
+                            and _row_fired(row_idx, chunk_bs)
+                        ):
+                            first_fire_steps[row_idx] = step_idx
+                        gather_row = (
+                            rec_gather[step_idx] if rec_gather is not None else None
+                        )
+                        lp, idx_t, pt, lpt = _reduce_step(
+                            logits_step[row_idx],
+                            is_truncated=is_truncated,
+                            k_val=k_val,
+                            gather_row=gather_row,
+                        )
+                        per_row_logprobs[row_idx].append(lp)
+                        if idx_t is not None and pt is not None and lpt is not None:
+                            per_row_indices[row_idx].append(idx_t)
+                            per_row_p_tail[row_idx].append(pt)
+                            per_row_log_p_tail[row_idx].append(lpt)
+                    del logits_step
+
+            del past_key_values
+            if offload_to_cpu:
+                empty_cache()
+
+            chunk_results: list[CachedCompletionDistribution] = []
+            for row_idx, (rec, rec_gather) in enumerate(chunk):
+                t_len = len(rec.completion_ids)
+                if is_truncated:
+                    row_k = (
+                        int(rec_gather.shape[1])
+                        if rec_gather is not None
+                        else (int(k_val) if k_val is not None else 0)
+                    )
+                    if t_len == 0:
+                        chunk_results.append(
+                            CachedCompletionDistribution(
+                                prompt_index=rec.prompt_index,
+                                vocab_size=vocab_size,
+                                is_truncated=True,
+                                logprobs=torch.empty((0, row_k), dtype=torch.float32),
+                                indices=torch.empty((0, row_k), dtype=torch.long),
+                                p_tail=torch.empty((0,), dtype=torch.float64),
+                                log_p_tail=torch.empty((0,), dtype=torch.float64),
+                                first_fire_step=None,
+                            )
+                        )
+                    else:
+                        chunk_results.append(
+                            CachedCompletionDistribution(
+                                prompt_index=rec.prompt_index,
+                                vocab_size=vocab_size,
+                                is_truncated=True,
+                                logprobs=torch.stack(per_row_logprobs[row_idx], dim=0),
+                                indices=torch.stack(per_row_indices[row_idx], dim=0),
+                                p_tail=torch.stack(per_row_p_tail[row_idx], dim=0),
+                                log_p_tail=torch.stack(
+                                    per_row_log_p_tail[row_idx], dim=0
+                                ),
+                                first_fire_step=first_fire_steps[row_idx],
+                            )
+                        )
+                else:
+                    if t_len == 0:
+                        chunk_results.append(
+                            CachedCompletionDistribution(
+                                prompt_index=rec.prompt_index,
+                                vocab_size=vocab_size,
+                                is_truncated=False,
+                                logprobs=torch.empty(
+                                    (0, vocab_size), dtype=torch.float32
+                                ),
+                                first_fire_step=None,
+                            )
+                        )
+                    else:
+                        chunk_results.append(
+                            CachedCompletionDistribution(
+                                prompt_index=rec.prompt_index,
+                                vocab_size=vocab_size,
+                                is_truncated=False,
+                                logprobs=torch.stack(per_row_logprobs[row_idx], dim=0),
+                                first_fire_step=first_fire_steps[row_idx],
+                            )
+                        )
+            return chunk_results
+
+        was_training = self.model.training
+        self.model.eval()
+        all_results: list[CachedCompletionDistribution] = []
+        try:
+            with torch.inference_mode():
+                batched_chunks = run_with_oom_retry(
+                    _score_chunk,
+                    items,
+                    bs,
+                    on_oom=empty_cache,
+                )
+                for chunk_list in batched_chunks:
+                    all_results.extend(chunk_list)
+        finally:
+            if was_training:
+                self.model.train()
+        return all_results
 
     def score_completions_teacher_forced(
         self,

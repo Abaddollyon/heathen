@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
@@ -14,11 +15,50 @@ from torch import Tensor
 
 from heathen.config import DatasetSpecification, SingleDatasetSpecification
 from heathen.contracts import CompletionRecord
+from heathen.model import (
+    CachedCompletionDistribution,
+    has_attached_gate_controller,
+)
 from heathen.plugin import Context
 from heathen.scorer import Score, Scorer
 from heathen.utils import Prompt, format_dataset_specification, print
 
 _TAIL_EPS = 1e-12
+CachedReplayMode = Literal["auto", "always", "never"]
+
+
+def _settings_use_gated_modifier(heathen_settings: Any) -> bool:
+    """Return True when the active Heathen settings configure a gated modifier."""
+    modifiers = getattr(heathen_settings, "modifiers", None)
+    if isinstance(modifiers, list):
+        for entry in modifiers:
+            plugin = (
+                entry.get("plugin", "")
+                if isinstance(entry, dict)
+                else getattr(entry, "plugin", "")
+            )
+            low = str(plugin).lower()
+            if "gated_lora" in low or "gatedlora" in low:
+                return True
+    modifier_settings = getattr(heathen_settings, "modifier_settings", None)
+    if isinstance(modifier_settings, dict):
+        for key, value in modifier_settings.items():
+            low_key = str(key).lower()
+            if "gated_lora" in low_key or "gatedlora" in low_key:
+                return True
+            if isinstance(value, dict):
+                nested = value.get("modifiers")
+                if isinstance(nested, list):
+                    for sub in nested:
+                        plugin = (
+                            sub.get("plugin", "")
+                            if isinstance(sub, dict)
+                            else getattr(sub, "plugin", "")
+                        )
+                        low = str(plugin).lower()
+                        if "gated_lora" in low or "gatedlora" in low:
+                            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -58,15 +98,28 @@ class Settings(BaseModel):
         description="Optional batch size override for teacher-forced scoring forward passes.",
     )
 
+    cached_replay: CachedReplayMode = Field(
+        default="auto",
+        description=(
+            "Whether to score completions via step-by-step KV-cached replay instead of "
+            "single-pass teacher forcing. 'auto' automatically uses cached replay when "
+            "a conditional gate controller is attached (or configured via a gated "
+            "modifier), eliminating future-token leakage in prompt-latched gates."
+        ),
+    )
+
 
 class SequenceKLDivergence(Scorer):
     """
-    Token-weighted teacher-forced forward KL divergence across multi-token
-    baseline greedy continuations.
+    Token-weighted forward KL divergence across multi-token baseline greedy
+    continuations.
 
     Baseline continuations are generated once in `init()`. Every subsequent
-    `get_score()` evaluates only teacher-forced forward passes over those
-    exact baseline completion records without generating candidate text.
+    `get_score()` evaluates only scoring passes over those exact baseline
+    completion records without generating candidate text. When conditional gate
+    hooks are attached (or `cached_replay="always"`), scoring replays each
+    prompt prefill followed by 1-by-1 KV-cached decode steps so prompt-latched
+    or stateful gates match real serving semantics without future-token leakage.
     """
 
     settings: Settings
@@ -77,6 +130,9 @@ class SequenceKLDivergence(Scorer):
     _is_truncated: bool
     _baseline_full_logprobs: list[Tensor]
     _baseline_topk: list[_TopKBaseline]
+    _baseline_is_cached: bool
+    last_used_cached_replay: bool
+    last_first_fire_steps: list[int | None] | None
 
     @property
     def reproducible(self) -> bool:
@@ -124,6 +180,84 @@ class SequenceKLDivergence(Scorer):
             raise ValueError("Cannot determine vocabulary size from empty logits list.")
         return vocab_size
 
+    @staticmethod
+    def _validate_cached_distributions(
+        records: list[CompletionRecord],
+        distributions: list[CachedCompletionDistribution],
+    ) -> tuple[int, bool]:
+        if len(distributions) != len(records):
+            raise ValueError(
+                f"Expected {len(records)} cached distributions, got {len(distributions)}."
+            )
+        vocab_size: int | None = None
+        is_truncated: bool | None = None
+        for idx, (record, dist) in enumerate(zip(records, distributions, strict=True)):
+            if dist.logprobs.ndim != 2:
+                raise ValueError(
+                    f"Record {idx} cached logprobs must be 2D, got shape {tuple(dist.logprobs.shape)}."
+                )
+            if dist.logprobs.shape[0] != len(record.completion_ids):
+                raise ValueError(
+                    f"Record {idx} cached logprobs length {dist.logprobs.shape[0]} does not match "
+                    f"completion length {len(record.completion_ids)}."
+                )
+            if dist.vocab_size <= 0:
+                raise ValueError(
+                    f"Record {idx} must have positive vocab_size, got {dist.vocab_size}."
+                )
+            if vocab_size is None:
+                vocab_size = int(dist.vocab_size)
+            elif int(dist.vocab_size) != vocab_size:
+                raise ValueError(
+                    f"Record {idx} vocab size {dist.vocab_size} does not match {vocab_size}."
+                )
+            if is_truncated is None:
+                is_truncated = bool(dist.is_truncated)
+            elif bool(dist.is_truncated) != is_truncated:
+                raise ValueError(
+                    f"Record {idx} truncation mode {dist.is_truncated} does not match {is_truncated}."
+                )
+            if dist.is_truncated:
+                if (
+                    dist.indices is None
+                    or dist.p_tail is None
+                    or dist.log_p_tail is None
+                ):
+                    raise ValueError(
+                        f"Record {idx} truncated cached distribution is missing indices/tail fields."
+                    )
+            elif dist.logprobs.shape[1] != vocab_size:
+                raise ValueError(
+                    f"Record {idx} full cached logprobs width {dist.logprobs.shape[1]} "
+                    f"does not match vocab_size {vocab_size}."
+                )
+        if vocab_size is None or is_truncated is None:
+            raise ValueError(
+                "Cannot determine vocabulary size from empty cached distributions list."
+            )
+        return vocab_size, is_truncated
+
+    def _should_use_cached_replay(self, model: Any, *, for_init: bool) -> bool:
+        mode = self.settings.cached_replay
+        has_cached = callable(getattr(model, "score_completions_cached", None))
+        if mode == "never":
+            return False
+        if mode == "always":
+            if not has_cached:
+                raise TypeError(
+                    "SequenceKLDivergence cached_replay='always' requires "
+                    "model.score_completions_cached()."
+                )
+            return True
+        # mode == "auto"
+        if not has_cached:
+            return False
+        if has_attached_gate_controller(model):
+            return True
+        if for_init:
+            return _settings_use_gated_modifier(self.heathen_settings)
+        return bool(getattr(self, "_baseline_is_cached", False))
+
     def init(self, ctx: Context) -> None:
         print()
         print(
@@ -157,6 +291,45 @@ class SequenceKLDivergence(Scorer):
                 "Generated completion records contain zero tokens; cannot compute sequence KL."
             )
 
+        use_cached = self._should_use_cached_replay(model, for_init=True)
+        self._baseline_is_cached = use_cached
+        self.last_used_cached_replay = use_cached
+        self.last_first_fire_steps = None
+        self._records = records
+        self._total_tokens = total_tokens
+        self._baseline_full_logprobs = []
+        self._baseline_topk = []
+
+        if use_cached:
+            print("* Obtaining baseline KV-cached probability distributions...")
+            baseline_dists = model.score_completions_cached(
+                records,
+                top_k=self.settings.top_k,
+                batch_size=self.settings.batch_size,
+            )
+            vocab_size, is_truncated = self._validate_cached_distributions(
+                records, baseline_dists
+            )
+            self._vocab_size = vocab_size
+            self._is_truncated = is_truncated
+            if is_truncated:
+                for dist in baseline_dists:
+                    assert dist.indices is not None
+                    assert dist.p_tail is not None
+                    assert dist.log_p_tail is not None
+                    self._baseline_topk.append(
+                        _TopKBaseline(
+                            indices=dist.indices,
+                            logprobs=dist.logprobs,
+                            p_tail=dist.p_tail,
+                            log_p_tail=dist.log_p_tail,
+                        )
+                    )
+            else:
+                for dist in baseline_dists:
+                    self._baseline_full_logprobs.append(dist.logprobs)
+            return
+
         print("* Obtaining baseline teacher-forced probability distributions...")
         baseline_logits = model.score_completions_teacher_forced(
             records,
@@ -164,14 +337,10 @@ class SequenceKLDivergence(Scorer):
         )
         vocab_size = self._validate_logits_list(records, baseline_logits)
 
-        self._records = records
-        self._total_tokens = total_tokens
         self._vocab_size = vocab_size
         self._is_truncated = (
             self.settings.top_k is not None and self.settings.top_k < vocab_size
         )
-        self._baseline_full_logprobs = []
-        self._baseline_topk = []
 
         if self._is_truncated:
             assert self.settings.top_k is not None
@@ -217,66 +386,133 @@ class SequenceKLDivergence(Scorer):
                     F.log_softmax(logits.detach().float(), dim=-1).cpu()
                 )
 
+    @staticmethod
+    def _accumulate_topk_kl(
+        base_entry: _TopKBaseline,
+        cand_top_logprobs: Tensor,
+    ) -> float:
+        base_top_logprobs = base_entry.logprobs.double()
+        p_top = base_top_logprobs.exp()
+        q_top = cand_top_logprobs.exp()
+        kl_top = (p_top * (base_top_logprobs - cand_top_logprobs)).sum(dim=-1)
+
+        q_tail = (1.0 - q_top.sum(dim=-1)).clamp_min(_TAIL_EPS)
+        has_tail = base_entry.p_tail > _TAIL_EPS
+        kl_tail = torch.where(
+            has_tail,
+            base_entry.p_tail * (base_entry.log_p_tail - torch.log(q_tail)),
+            torch.zeros_like(base_entry.p_tail),
+        )
+        return float((kl_top + kl_tail).sum().item())
+
     def get_score(self, ctx: Context) -> Score:
         model = ctx.get_model()
-        candidate_logits = model.score_completions_teacher_forced(
-            self._records,
-            batch_size=self.settings.batch_size,
-        )
-        vocab_size = self._validate_logits_list(self._records, candidate_logits)
-        if vocab_size != self._vocab_size:
-            raise ValueError(
-                f"Candidate vocab size {vocab_size} does not match baseline vocab size {self._vocab_size}."
-            )
+        use_cached = self._should_use_cached_replay(model, for_init=False)
+        self.last_used_cached_replay = use_cached
 
         total_kl = 0.0
-        if self._is_truncated:
-            for base_entry, cand_logits in zip(
-                self._baseline_topk,
-                candidate_logits,
-                strict=True,
-            ):
-                if cand_logits.shape[0] == 0:
-                    continue
-                cand_logprobs = F.log_softmax(cand_logits.detach().float(), dim=-1)
-                indices = base_entry.indices.to(device=cand_logprobs.device)
-                cand_top_logprobs = (
-                    torch.gather(cand_logprobs, dim=-1, index=indices).cpu().double()
+        if use_cached:
+            if self._is_truncated:
+                cand_dists = model.score_completions_cached(
+                    self._records,
+                    top_k=self.settings.top_k,
+                    batch_size=self.settings.batch_size,
+                    gather_indices=[entry.indices for entry in self._baseline_topk],
                 )
-                base_top_logprobs = base_entry.logprobs.double()
-
-                p_top = base_top_logprobs.exp()
-                q_top = cand_top_logprobs.exp()
-                kl_top = (p_top * (base_top_logprobs - cand_top_logprobs)).sum(dim=-1)
-
-                q_tail = (1.0 - q_top.sum(dim=-1)).clamp_min(_TAIL_EPS)
-                has_tail = base_entry.p_tail > _TAIL_EPS
-                kl_tail = torch.where(
-                    has_tail,
-                    base_entry.p_tail * (base_entry.log_p_tail - torch.log(q_tail)),
-                    torch.zeros_like(base_entry.p_tail),
+            else:
+                cand_dists = model.score_completions_cached(
+                    self._records,
+                    top_k=None,
+                    batch_size=self.settings.batch_size,
                 )
-                total_kl += float((kl_top + kl_tail).sum().item())
+            vocab_size, _ = self._validate_cached_distributions(
+                self._records, cand_dists
+            )
+            if vocab_size != self._vocab_size:
+                raise ValueError(
+                    f"Candidate vocab size {vocab_size} does not match baseline vocab size {self._vocab_size}."
+                )
+            self.last_first_fire_steps = [dist.first_fire_step for dist in cand_dists]
+
+            if self._is_truncated:
+                for base_entry, cand_dist in zip(
+                    self._baseline_topk,
+                    cand_dists,
+                    strict=True,
+                ):
+                    if cand_dist.logprobs.shape[0] == 0:
+                        continue
+                    total_kl += self._accumulate_topk_kl(
+                        base_entry, cand_dist.logprobs.detach().cpu().double()
+                    )
+            else:
+                for base_logprobs, cand_dist in zip(
+                    self._baseline_full_logprobs,
+                    cand_dists,
+                    strict=True,
+                ):
+                    if cand_dist.logprobs.shape[0] == 0:
+                        continue
+                    cand_lp = cand_dist.logprobs.detach().float()
+                    base_on_dev = base_logprobs.to(
+                        device=cand_lp.device,
+                        dtype=torch.float32,
+                    )
+                    per_token_kl = F.kl_div(
+                        cand_lp,
+                        base_on_dev,
+                        reduction="none",
+                        log_target=True,
+                    ).sum(dim=-1)
+                    total_kl += float(per_token_kl.cpu().double().sum().item())
         else:
-            for base_logprobs, cand_logits in zip(
-                self._baseline_full_logprobs,
-                candidate_logits,
-                strict=True,
-            ):
-                if cand_logits.shape[0] == 0:
-                    continue
-                cand_logprobs = F.log_softmax(cand_logits.detach().float(), dim=-1)
-                base_on_dev = base_logprobs.to(
-                    device=cand_logprobs.device,
-                    dtype=torch.float32,
+            self.last_first_fire_steps = None
+            candidate_logits = model.score_completions_teacher_forced(
+                self._records,
+                batch_size=self.settings.batch_size,
+            )
+            vocab_size = self._validate_logits_list(self._records, candidate_logits)
+            if vocab_size != self._vocab_size:
+                raise ValueError(
+                    f"Candidate vocab size {vocab_size} does not match baseline vocab size {self._vocab_size}."
                 )
-                per_token_kl = F.kl_div(
-                    cand_logprobs,
-                    base_on_dev,
-                    reduction="none",
-                    log_target=True,
-                ).sum(dim=-1)
-                total_kl += float(per_token_kl.cpu().double().sum().item())
+
+            if self._is_truncated:
+                for base_entry, cand_logits in zip(
+                    self._baseline_topk,
+                    candidate_logits,
+                    strict=True,
+                ):
+                    if cand_logits.shape[0] == 0:
+                        continue
+                    cand_logprobs = F.log_softmax(cand_logits.detach().float(), dim=-1)
+                    indices = base_entry.indices.to(device=cand_logprobs.device)
+                    cand_top_logprobs = (
+                        torch.gather(cand_logprobs, dim=-1, index=indices)
+                        .cpu()
+                        .double()
+                    )
+                    total_kl += self._accumulate_topk_kl(base_entry, cand_top_logprobs)
+            else:
+                for base_logprobs, cand_logits in zip(
+                    self._baseline_full_logprobs,
+                    candidate_logits,
+                    strict=True,
+                ):
+                    if cand_logits.shape[0] == 0:
+                        continue
+                    cand_logprobs = F.log_softmax(cand_logits.detach().float(), dim=-1)
+                    base_on_dev = base_logprobs.to(
+                        device=cand_logprobs.device,
+                        dtype=torch.float32,
+                    )
+                    per_token_kl = F.kl_div(
+                        cand_logprobs,
+                        base_on_dev,
+                        reduction="none",
+                        log_target=True,
+                    ).sum(dim=-1)
+                    total_kl += float(per_token_kl.cpu().double().sum().item())
 
         raw_kl = total_kl / self._total_tokens
         kl_value = 0.0 if (math.isfinite(raw_kl) and raw_kl < 0.0) else raw_kl

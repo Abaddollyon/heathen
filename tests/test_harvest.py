@@ -28,7 +28,12 @@ from heathen.harvest import (
     harvest_at_token_indices,
     harvest_onset_activations,
 )
-from heathen.model import Model
+from heathen.model import (
+    Model,
+    build_completion_records,
+    collect_eos_token_ids,
+    trim_completion_ids,
+)
 from heathen.utils import Prompt
 
 SYSTEM_TEMPLATE = (
@@ -1091,6 +1096,78 @@ class HarvestOnsetActivationsTests(unittest.TestCase):
                 [Prompt(system="system", user="Hello")],
                 max_new_tokens=0,
             )
+
+
+class CompletionRecordHelperTests(unittest.TestCase):
+    def test_collect_eos_token_ids_preserves_source_policy_and_ignores_bools(
+        self,
+    ) -> None:
+        class _Tok:
+            eos_token_id = (1, True, 2)
+
+        class _GenCfg:
+            eos_token_id = 3
+
+        class _Cfg:
+            eos_token_id = (4, False)
+
+        class _Mod:
+            generation_config = _GenCfg()
+            config = _Cfg()
+
+        # Model.generate_completion_ids policy excludes model.config.eos_token_id.
+        self.assertEqual(
+            collect_eos_token_ids(_Tok(), _Mod(), include_model_config=False),
+            {1, 2, 3},
+        )
+        # Harvest policy includes model.config.eos_token_id as well.
+        self.assertEqual(
+            collect_eos_token_ids(_Tok(), _Mod(), include_model_config=True),
+            {1, 2, 3, 4},
+        )
+
+    def test_trim_and_build_completion_records_preserve_eos_inclusion_and_unpadding(
+        self,
+    ) -> None:
+        trimmed_eos, reason_eos = trim_completion_ids([5, 6, 1, 9, 10], {1, 2})
+        self.assertEqual(trimmed_eos, [5, 6, 1])
+        self.assertEqual(reason_eos, "eos")
+
+        trimmed_max, reason_max = trim_completion_ids([5, 6, 7], {1, 2})
+        self.assertEqual(trimmed_max, [5, 6, 7])
+        self.assertEqual(reason_max, "max_new_tokens")
+
+        # Left-padded prompts (row 0 padded with 2 pads; row 1 unpadded).
+        input_ids = torch.tensor([[0, 0, 10, 11], [12, 13, 14, 15]], dtype=torch.long)
+        attention_mask = torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1]], dtype=torch.long)
+        generated_outputs = torch.tensor(
+            [[0, 0, 10, 11, 20, 1, 99], [12, 13, 14, 15, 21, 22, 23]],
+            dtype=torch.long,
+        )
+        records = build_completion_records(
+            [7, 9],
+            input_ids,
+            attention_mask,
+            generated_outputs,
+            {1},
+        )
+        self.assertEqual(
+            records,
+            [
+                CompletionRecord(
+                    prompt_index=7,
+                    prompt_ids=[10, 11],
+                    completion_ids=[20, 1],
+                    stop_reason="eos",
+                ),
+                CompletionRecord(
+                    prompt_index=9,
+                    prompt_ids=[12, 13, 14, 15],
+                    completion_ids=[21, 22, 23],
+                    stop_reason="max_new_tokens",
+                ),
+            ],
+        )
 
 
 if __name__ == "__main__":
