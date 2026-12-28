@@ -63,9 +63,17 @@ def _is_decode(kwargs: Mapping[str, Any]) -> bool | None:
     if position is not None:
         positions = torch.as_tensor(position).flatten()
         return bool(positions.numel()) and int(positions[0]) > 0
-    if "past_key_values" not in kwargs and "past_key_value" not in kwargs:
+    if (
+        "cache" not in kwargs
+        and "past_key_values" not in kwargs
+        and "past_key_value" not in kwargs
+    ):
         return None
-    past = kwargs.get("past_key_values", kwargs.get("past_key_value"))
+    past = (
+        kwargs["cache"]
+        if "cache" in kwargs
+        else kwargs.get("past_key_values", kwargs.get("past_key_value"))
+    )
     if past is None:
         return False
     if hasattr(past, "get_seq_length"):

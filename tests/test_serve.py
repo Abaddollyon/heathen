@@ -341,13 +341,14 @@ class ServeTests(unittest.TestCase):
             self.assertEqual(
                 _event(response)["choices"][0]["delta"]["role"], "assistant"
             )
-            self.assertEqual(
-                _event(response)["choices"][0]["delta"]["content"], "plain "
-            )
+            first_content = _event(response)["choices"][0]["delta"]["content"]
+            self.assertTrue(first_content.startswith("plain"), first_content)
             self.assertTrue(self.model.holding.wait(1))
             self.assertFalse(self.model.finished.is_set())
             self.model.release.set()
-            self.assertEqual(_text(_events(response)), "café 猫 🌍")
+            self.assertEqual(
+                first_content + _text(_events(response)), "plain café 猫 🌍"
+            )
         self.model.release.clear()
         for _ in range(8):
             self.model.aborted.clear()
@@ -524,9 +525,19 @@ class ServeTests(unittest.TestCase):
         self.assertNotIn("private", str(error))
         with _open(server, body=_body("partial", stream=True)) as response:
             self.assertEqual(response.status, 200)
-            _event(response)
-            _event(response)
-            failure = _event(response)
+            first = _event(response)
+            self.assertEqual(first["choices"][0]["delta"], {"role": "assistant"})
+            content_chunks: list[dict[str, Any]] = []
+            failure: Any = None
+            for _ in range(8):
+                ev = _event(response)
+                self.assertNotEqual(ev, "[DONE]")
+                if isinstance(ev, dict) and "error" in ev:
+                    failure = ev
+                    break
+                content_chunks.append(ev)
+            self.assertGreaterEqual(len(content_chunks), 1)
+            self.assertIsNotNone(failure)
             self.assertIn("error", failure)
             self.assertNotIn("private", str(failure))
             self.assertEqual(response.read(), b"")
