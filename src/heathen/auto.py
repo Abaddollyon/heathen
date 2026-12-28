@@ -1862,7 +1862,14 @@ def _rollout(
 
     def observe(_module: Any, _args: Any, kwargs: Any, output: Any) -> None:
         nonlocal first, steps
-        if steps and kwargs.get("past_key_values") is None:
+        cache = (
+            kwargs.get("cache")
+            if kwargs.get("cache") is not None
+            else kwargs.get("past_key_values")
+            if kwargs.get("past_key_values") is not None
+            else kwargs.get("cache_params")
+        )
+        if steps and cache is None:
             raise _EvidenceError("CACHED_DRIFT", "Generation did not use a KV cache")
         logits = output.logits[:, -1].detach().float().cpu()
         if not torch.isfinite(logits).all():
