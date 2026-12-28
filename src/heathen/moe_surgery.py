@@ -611,7 +611,13 @@ def _route(
     return hidden, routes
 
 
-def _align_token_gate(gate: Tensor, num_tokens: int, width: int) -> Tensor | None:
+def _align_token_gate(
+    gate: Tensor,
+    num_tokens: int,
+    width: int,
+    *,
+    batch_size: int | None = None,
+) -> Tensor | None:
     """Align a token- or sequence-shaped gate to ``(num_tokens, 1)`` or ``(num_tokens, width)``."""
     if gate.ndim == 1:
         if gate.shape[0] == num_tokens:
@@ -620,18 +626,99 @@ def _align_token_gate(gate: Tensor, num_tokens: int, width: int) -> Tensor | Non
     if gate.ndim == 2:
         if gate.shape[0] == num_tokens and gate.shape[1] in (1, width):
             return gate
-        if gate.shape[0] * gate.shape[1] == num_tokens:
+        if gate.shape[0] * gate.shape[1] == num_tokens and (
+            batch_size is None or gate.shape[0] == batch_size
+        ):
             return gate.reshape(num_tokens, 1)
+        if (
+            gate.shape[1] == 1
+            and gate.shape[0] > 0
+            and num_tokens % gate.shape[0] == 0
+            and (batch_size is None or gate.shape[0] == batch_size)
+        ):
+            seq_len = num_tokens // gate.shape[0]
+            return gate.expand(gate.shape[0], seq_len).reshape(num_tokens, 1)
         return None
     if gate.ndim == 3 and gate.shape[2] in (1, width):
-        if gate.shape[0] * gate.shape[1] == num_tokens:
+        if gate.shape[0] * gate.shape[1] == num_tokens and (
+            batch_size is None or gate.shape[0] == batch_size
+        ):
             return gate.reshape(num_tokens, gate.shape[2])
-        if gate.shape[1] == 1 and gate.shape[0] > 0 and num_tokens % gate.shape[0] == 0:
+        if (
+            gate.shape[1] == 1
+            and gate.shape[0] > 0
+            and num_tokens % gate.shape[0] == 0
+            and (batch_size is None or gate.shape[0] == batch_size)
+        ):
             seq_len = num_tokens // gate.shape[0]
             return gate.expand(gate.shape[0], seq_len, gate.shape[2]).reshape(
                 num_tokens, gate.shape[2]
             )
     return None
+
+
+def _align_moe_gate(
+    gate: Tensor,
+    output_shape: tuple[int, ...],
+    *,
+    num_experts: int,
+    expanded_experts: bool,
+) -> Tensor:
+    """Validate and align a gate tensor's shape to match ``output_shape`` without copying."""
+    if len(output_shape) < 2:
+        raise ValueError(
+            f"Gate shape {tuple(gate.shape)} incompatible with output {output_shape}"
+        )
+    output_numel = math.prod(output_shape)
+    if gate.numel() == 0 and output_numel > 0:
+        raise ValueError(
+            f"Gate shape {tuple(gate.shape)} incompatible with output {output_shape}"
+        )
+    if gate.numel() == 1:
+        return gate.reshape((1,) * len(output_shape))
+
+    width = output_shape[-1]
+    if width <= 0:
+        raise ValueError(
+            f"Gate shape {tuple(gate.shape)} incompatible with output {output_shape}"
+        )
+    flat_rows = output_numel // width
+
+    if expanded_experts:
+        if num_experts > 0 and flat_rows % num_experts == 0:
+            tokens_per_expert = flat_rows // num_experts
+            aligned = _align_token_gate(gate, tokens_per_expert, width)
+            if aligned is not None:
+                last_dim = aligned.shape[-1]
+                return (
+                    aligned.unsqueeze(0)
+                    .expand(num_experts, tokens_per_expert, last_dim)
+                    .reshape(*output_shape[:-1], last_dim)
+                )
+        raise ValueError(
+            f"Gate shape {tuple(gate.shape)} incompatible with output {output_shape}"
+        )
+
+    batch_size = output_shape[0] if len(output_shape) == 3 else None
+    aligned = _align_token_gate(gate, flat_rows, width, batch_size=batch_size)
+    if aligned is not None:
+        return aligned.reshape(*output_shape[:-1], aligned.shape[-1])
+
+    if tuple(gate.shape) == output_shape[:-1]:
+        return gate.unsqueeze(-1)
+    if (
+        gate.ndim == len(output_shape)
+        and gate.shape[-1] == 1
+        and all(
+            g_dim in (1, out_dim)
+            for g_dim, out_dim in zip(gate.shape[:-1], output_shape[:-1], strict=True)
+        )
+    ):
+        return gate
+
+    raise ValueError(
+        f"Gate shape {tuple(gate.shape)} incompatible with output {output_shape}"
+    )
 
 
 def _broadcast_moe_gate(
@@ -642,41 +729,21 @@ def _broadcast_moe_gate(
     expanded_experts: bool,
 ) -> Tensor:
     """Broadcast a scalar, sequence, or per-token gate to match an MoE module output."""
-    g = gate.to(device=output.device)
-    if g.numel() == 1:
-        return g.reshape((1,) * output.ndim)
-    if g.shape == output.shape[:-1]:
-        return g.unsqueeze(-1)
-    if (
-        g.ndim == output.ndim
-        and g.shape[-1] in (1, output.shape[-1])
-        and all(
-            g_dim in (1, out_dim)
-            for g_dim, out_dim in zip(g.shape[:-1], output.shape[:-1], strict=True)
-        )
-    ):
-        return g
+    return _align_moe_gate(
+        gate,
+        tuple(output.shape),
+        num_experts=num_experts,
+        expanded_experts=expanded_experts,
+    ).to(device=output.device)
 
-    width = output.shape[-1]
-    flat_rows = output.numel() // width
-    if expanded_experts and flat_rows % num_experts == 0:
-        tokens_per_expert = flat_rows // num_experts
-        aligned = _align_token_gate(g, tokens_per_expert, width)
-        if aligned is not None:
-            last_dim = aligned.shape[-1]
-            return (
-                aligned.unsqueeze(0)
-                .expand(num_experts, tokens_per_expert, last_dim)
-                .reshape(*output.shape[:-1], last_dim)
-            )
-    elif not expanded_experts and output.ndim == 2:
-        aligned = _align_token_gate(g, flat_rows, width)
-        if aligned is not None:
-            return aligned
 
-    raise ValueError(
-        f"Gate shape {tuple(gate.shape)} incompatible with output {tuple(output.shape)}"
-    )
+def _cast_to_output_dtype(values: Tensor, dtype: torch.dtype) -> Tensor:
+    """Cast accumulated FP32/FP64 outputs back to ``dtype``, clamping finite FP16 overflow."""
+    if dtype == torch.float16:
+        finfo = torch.finfo(dtype)
+        clamped = values.clamp(min=finfo.min, max=finfo.max)
+        values = torch.where(torch.isfinite(values), clamped, values)
+    return values.to(dtype)
 
 
 def _projection_inputs(
@@ -1078,6 +1145,8 @@ class FusedMoEHookManager:
         """Activate all adapters, or none of them if one fails."""
         if self.modes:
             raise RuntimeError("The adapters are already applied")
+        if self.gate_provider is not None and not callable(self.gate_provider):
+            raise TypeError("gate_provider must be callable or None")
         _validate_snapshot_device(self.snapshot_device)
 
         resolved: list[
@@ -1219,20 +1288,25 @@ class FusedMoEHookManager:
                         "gate_provider must return a Tensor or None, "
                         f"got {type(gate).__name__}"
                     )
-                if gate.device.type == "cpu" and not gate.any():
-                    return output
 
             hidden, routes, expanded_experts = _route_with_layout(
                 container, target, args, kwargs
             )
             g: Tensor | None = None
             if gate is not None:
-                g = _broadcast_moe_gate(
+                aligned_gate = _align_moe_gate(
                     gate,
-                    output,
+                    tuple(output.shape),
                     num_experts=target.num_experts,
                     expanded_experts=expanded_experts,
                 )
+                if (
+                    gate.device.type == "cpu"
+                    and not (torch.is_grad_enabled() and gate.requires_grad)
+                    and not gate.any()
+                ):
+                    return output
+                g = aligned_gate.to(device=output.device)
 
             acc_dtype = torch.promote_types(output.dtype, torch.float32)
             flat_rows = output.numel() // output.shape[-1]
@@ -1266,11 +1340,16 @@ class FusedMoEHookManager:
 
             delta_out = flat_delta.reshape(output.shape)
             if g is None:
-                return (output.to(acc_dtype) + delta_out).to(output.dtype)
-            edited = (output.to(acc_dtype) + delta_out * g.to(acc_dtype)).to(
-                output.dtype
+                return _cast_to_output_dtype(
+                    output.to(acc_dtype) + delta_out, output.dtype
+                )
+            g_zero = g == 0
+            safe_delta = torch.where(g_zero, torch.zeros_like(delta_out), delta_out)
+            edited = _cast_to_output_dtype(
+                output.to(acc_dtype) + safe_delta * g.to(acc_dtype),
+                output.dtype,
             )
-            return torch.where(g == 0, output, edited)
+            return torch.where(g_zero, output, edited)
 
         self._handles.append(container.register_forward_hook(hook, with_kwargs=True))
 

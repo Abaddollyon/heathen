@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import torch
 from accelerate.utils import check_device_map
+from bitsandbytes.nn import Linear4bit
 from torch import nn
 from transformers import (
     Gemma4Config,
@@ -134,6 +135,103 @@ class Gemma4PLEOffloadTests(unittest.TestCase):
             est_nested.total_params - est_plain.total_params, expected_ple_params
         )
         self.assertEqual(est_zero.total_params, est_plain.total_params)
+
+    def test_gemma4_ple_defaults_omitted_vocab_to_vocab_size_and_respects_explicit_none_or_zero(
+        self,
+    ) -> None:
+        # 1) Omitting vocab_size_per_layer_input when hidden_size_per_layer_input > 0
+        # defaults ple_vocab to vocab_size (matching HF Gemma4TextConfig / Gemma3nTextConfig).
+        cfg_explicit = _gemma4_e4b_config(hidden_size_per_layer_input=256)
+        cfg_omitted = _gemma4_e4b_config(hidden_size_per_layer_input=256)
+        del cfg_omitted["text_config"]["vocab_size_per_layer_input"]
+        cfg_none_vocab = _gemma4_e4b_config(hidden_size_per_layer_input=256)
+        cfg_none_vocab["text_config"]["vocab_size_per_layer_input"] = None
+        cfg_zero_vocab = _gemma4_e4b_config(hidden_size_per_layer_input=256)
+        cfg_zero_vocab["text_config"]["vocab_size_per_layer_input"] = 0
+        cfg_no_ple = _gemma4_e4b_config(hidden_size_per_layer_input=0)
+
+        est_explicit = estimate_model_memory(
+            cfg_explicit, available_vram_bytes=12 * 1024**3
+        )
+        est_omitted = estimate_model_memory(
+            cfg_omitted, available_vram_bytes=12 * 1024**3
+        )
+        est_none_vocab = estimate_model_memory(
+            cfg_none_vocab, available_vram_bytes=12 * 1024**3
+        )
+        est_zero_vocab = estimate_model_memory(
+            cfg_zero_vocab, available_vram_bytes=12 * 1024**3
+        )
+        est_no_ple = estimate_model_memory(
+            cfg_no_ple, available_vram_bytes=12 * 1024**3
+        )
+
+        self.assertEqual(est_omitted.total_params, est_explicit.total_params)
+        self.assertEqual(est_omitted.total_bytes_fp16, est_explicit.total_bytes_fp16)
+        self.assertEqual(est_omitted.total_bytes_nf4, est_explicit.total_bytes_nf4)
+        self.assertEqual(est_omitted.recommended_quantization, "bnb_4bit")
+        self.assertEqual(est_none_vocab.total_params, est_explicit.total_params)
+        # Explicit vocab_size_per_layer_input=0 disables PLE cleanly.
+        self.assertEqual(est_zero_vocab.total_params, est_no_ple.total_params)
+        self.assertEqual(est_zero_vocab.recommended_quantization, "none")
+
+        # 2) Explicit None or 0 in text_config must NOT fall back to root PLE keys.
+        base_fields = {
+            "vocab_size": 1024,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "tie_word_embeddings": True,
+        }
+        plain_est = estimate_model_memory({"model_type": "gemma4_text", **base_fields})
+        text_none_dim_cfg = {
+            "model_type": "gemma4",
+            "hidden_size_per_layer_input": 32,
+            "vocab_size_per_layer_input": 2048,
+            "text_config": {**base_fields, "hidden_size_per_layer_input": None},
+        }
+        text_zero_vocab_cfg = {
+            "model_type": "gemma4",
+            "hidden_size_per_layer_input": 32,
+            "vocab_size_per_layer_input": 2048,
+            "text_config": {**base_fields, "vocab_size_per_layer_input": 0},
+        }
+        text_none_vocab_cfg = {
+            "model_type": "gemma4",
+            "hidden_size_per_layer_input": 32,
+            "vocab_size_per_layer_input": 2048,
+            "text_config": {
+                **base_fields,
+                "hidden_size_per_layer_input": 32,
+                "vocab_size_per_layer_input": None,
+            },
+        }
+
+        self.assertEqual(
+            estimate_model_memory(text_none_dim_cfg).total_params,
+            plain_est.total_params,
+        )
+        self.assertEqual(
+            estimate_model_memory(text_zero_vocab_cfg).total_params,
+            plain_est.total_params,
+        )
+        # Explicit text_config vocab_size_per_layer_input=None uses text vocab_size (1024),
+        # not root vocab_size_per_layer_input (2048).
+        self.assertEqual(
+            estimate_model_memory(text_none_vocab_cfg).total_params
+            - plain_est.total_params,
+            1024 * 32 * 4,
+        )
+
+    def test_already_quantized_linear4bit_counts_as_quantizable_under_cold_path(
+        self,
+    ) -> None:
+        layer = Linear4bit(8, 8, bias=False)
+        self.assertTrue(_is_quantizable_param("model.engram_proj", layer, "weight"))
+        self.assertFalse(_is_quantizable_param("model.engram_proj", layer, "bias"))
 
     def test_embed_tokens_per_layer_offload_and_non_quantizable_recognition(
         self,

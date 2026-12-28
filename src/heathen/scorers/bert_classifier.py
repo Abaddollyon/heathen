@@ -57,22 +57,41 @@ _THINK_TAG_RE = re.compile(
             reverse=True,
         )
     ),
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
+
+
+def _has_matching_close(
+    text: str,
+    start_pos: int,
+    active_open: str,
+    active_close: str,
+    depth: int,
+) -> bool:
+    for lookahead in _THINK_TAG_RE.finditer(text, start_pos):
+        tag = lookahead.group(0).lower()
+        if tag == active_open:
+            depth += 1
+        elif tag == active_close:
+            depth -= 1
+            if depth == 0:
+                return True
+    return False
 
 
 def _strip_think_blocks(text: str) -> str:
     """Strip CoT reasoning blocks (``<think>``, ``[THINK]``, ``<|thought|>``, ``<thought>``), prefilled leading reasoning, and unclosed trailing blocks."""
-    matches = list(_THINK_TAG_RE.finditer(text))
-    if not matches:
-        return text
-
     parts: list[str] = []
     active_open: str | None = None
     active_close: str | None = None
+    block_has_nonws_prefix = False
+    block_has_close: bool | None = None
+    seen_closed_block = False
+    matched = False
     depth = 0
     cursor = 0
-    for match in matches:
+    for match in _THINK_TAG_RE.finditer(text):
+        matched = True
         tag = match.group(0).lower()
         if depth == 0:
             parts.append(text[cursor : match.start()])
@@ -80,22 +99,55 @@ def _strip_think_blocks(text: str) -> str:
             if close_tag is not None:
                 active_open = tag
                 active_close = close_tag
+                block_has_nonws_prefix = any(part.strip() for part in parts)
+                block_has_close = None
                 depth = 1
-            else:
-                # Stray closing tag at depth 0: treat preceding text as
-                # chat-template-prefilled reasoning (e.g., Qwen3.5 / DeepSeek-R1 /
-                # Ministral-3-Reasoning / LFM2.5).
-                parts.clear()
+            elif tag in _COT_CLOSE_TAGS:
+                if not seen_closed_block:
+                    # Stray closing tag at depth 0 before any closed block: treat
+                    # preceding text as chat-template-prefilled reasoning (e.g.,
+                    # Qwen3.5 / DeepSeek-R1 / Ministral-3-Reasoning / LFM2.5).
+                    parts.clear()
+                    seen_closed_block = True
             cursor = match.end()
         elif tag == active_open:
             depth += 1
         elif tag == active_close:
             depth -= 1
             if depth == 0:
+                if not block_has_nonws_prefix:
+                    seen_closed_block = True
                 active_open = None
                 active_close = None
+                block_has_nonws_prefix = False
+                block_has_close = None
+                cursor = match.end()
+        elif (
+            tag in _COT_CLOSE_TAGS
+            and not seen_closed_block
+            and block_has_nonws_prefix
+            and active_open is not None
+            and active_close is not None
+        ):
+            if block_has_close is None:
+                block_has_close = _has_matching_close(
+                    text, match.end(), active_open, active_close, depth
+                )
+            if not block_has_close:
+                # Prefilled reasoning quoted an unclosed foreign opener (e.g.,
+                # [THINK] inside a <think>-prefilled response) and now closed the
+                # outer prefilled reasoning block.
+                parts.clear()
+                seen_closed_block = True
+                active_open = None
+                active_close = None
+                block_has_nonws_prefix = False
+                block_has_close = None
+                depth = 0
                 cursor = match.end()
 
+    if not matched:
+        return text
     if depth == 0:
         parts.append(text[cursor:])
     return "".join(parts).strip()

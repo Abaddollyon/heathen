@@ -110,7 +110,12 @@ class Settings(BaseModel):
 
     track_exact_match: bool = Field(
         default=False,
-        description="Track fraction of completions with exact 0.0 logprob difference vs baseline.",
+        description=(
+            "Track fraction of completions with exact 0.0 logprob difference vs baseline. "
+            "Under top_k truncation this compares the tracked top-K logprobs and residual "
+            "tail mass (p_tail); set top_k=None (or >= vocab size) for full-vocabulary "
+            "exact-match checks."
+        ),
     )
 
 
@@ -324,17 +329,23 @@ class SequenceKLDivergence(Scorer):
                     assert dist.indices is not None
                     assert dist.p_tail is not None
                     assert dist.log_p_tail is not None
+                    base_lp = dist.logprobs.detach().cpu()
+                    if base_lp.dtype != torch.float64:
+                        base_lp = base_lp.float()
                     self._baseline_topk.append(
                         _TopKBaseline(
-                            indices=dist.indices,
-                            logprobs=dist.logprobs,
-                            p_tail=dist.p_tail,
-                            log_p_tail=dist.log_p_tail,
+                            indices=dist.indices.detach().cpu(),
+                            logprobs=base_lp,
+                            p_tail=dist.p_tail.detach().cpu().double(),
+                            log_p_tail=dist.log_p_tail.detach().cpu().double(),
                         )
                     )
             else:
                 for dist in baseline_dists:
-                    self._baseline_full_logprobs.append(dist.logprobs)
+                    base_lp = dist.logprobs.detach().cpu()
+                    if base_lp.dtype != torch.float64:
+                        base_lp = base_lp.float()
+                    self._baseline_full_logprobs.append(base_lp)
             return
 
         print("* Obtaining baseline teacher-forced probability distributions...")
@@ -394,32 +405,65 @@ class SequenceKLDivergence(Scorer):
                 )
 
     @staticmethod
+    def _topk_exact_match(
+        base_entry: _TopKBaseline,
+        cand_top_lp: Tensor,
+        cand_p_tail: Tensor | None = None,
+    ) -> bool:
+        base_lp = base_entry.logprobs.detach().cpu()
+        cand_lp = cand_top_lp.detach().cpu()
+        cmp_dtype = torch.promote_types(
+            torch.promote_types(base_lp.dtype, cand_lp.dtype),
+            torch.float32,
+        )
+        if not torch.equal(cand_lp.to(cmp_dtype), base_lp.to(cmp_dtype)):
+            return False
+        base_tail = base_entry.p_tail.detach().cpu().double()
+        if cand_p_tail is None:
+            cand_tail = (1.0 - cand_lp.double().exp().sum(dim=-1)).clamp_min(0.0)
+        else:
+            cand_tail = cand_p_tail.detach().cpu().double()
+        return torch.equal(cand_tail, base_tail)
+
+    @staticmethod
     def _accumulate_topk_kl(
         base_entry: _TopKBaseline,
         cand_top_logprobs: Tensor,
     ) -> float:
-        base_top_logprobs = base_entry.logprobs.double()
+        base_top_logprobs = base_entry.logprobs.detach().cpu().double()
+        base_p_tail = base_entry.p_tail.detach().cpu().double()
+        base_log_p_tail = base_entry.log_p_tail.detach().cpu().double()
         p_top = base_top_logprobs.exp()
         q_top = cand_top_logprobs.exp()
         kl_top = (p_top * (base_top_logprobs - cand_top_logprobs)).sum(dim=-1)
 
         q_tail = (1.0 - q_top.sum(dim=-1)).clamp_min(_TAIL_EPS)
-        has_tail = base_entry.p_tail > _TAIL_EPS
+        has_tail = base_p_tail > _TAIL_EPS
         kl_tail = torch.where(
             has_tail,
-            base_entry.p_tail * (base_entry.log_p_tail - torch.log(q_tail)),
-            torch.zeros_like(base_entry.p_tail),
+            base_p_tail * (base_log_p_tail - torch.log(q_tail)),
+            torch.zeros_like(base_p_tail),
         )
         return float((kl_top + kl_tail).sum().item())
 
     def get_score(self, ctx: Context) -> Score:
+        self.last_exact_match_rate = None
+        self.last_first_fire_steps = None
         model = ctx.get_model()
         use_cached = self._should_use_cached_replay(model, for_init=False)
-        if self.settings.cached_replay == "always" and not getattr(
-            self, "_baseline_is_cached", False
-        ):
+        baseline_is_cached = bool(getattr(self, "_baseline_is_cached", False))
+        if use_cached != baseline_is_cached:
+            if use_cached:
+                raise RuntimeError(
+                    "SequenceKLDivergence cannot run KV-cached replay against an "
+                    "uncached teacher-forced baseline (cached replay requires a "
+                    "cached baseline from init(); set cached_replay='always' or "
+                    "attach/configure the gate before init())."
+                )
             raise RuntimeError(
-                "SequenceKLDivergence cached_replay='always' requires a cached baseline from init()."
+                "SequenceKLDivergence cannot run teacher-forced replay against a "
+                "KV-cached baseline from init(); keep cached_replay compatible with "
+                "init()."
             )
         self.last_used_cached_replay = use_cached
 
@@ -461,9 +505,8 @@ class SequenceKLDivergence(Scorer):
                     cand_top_lp = cand_dist.logprobs.detach().cpu()
                     if track_exact:
                         evaluated_completions += 1
-                        if torch.equal(
-                            cand_top_lp.to(dtype=base_entry.logprobs.dtype),
-                            base_entry.logprobs,
+                        if self._topk_exact_match(
+                            base_entry, cand_top_lp, cand_dist.p_tail
                         ):
                             exact_matches += 1
                     total_kl += self._accumulate_topk_kl(
@@ -477,10 +520,16 @@ class SequenceKLDivergence(Scorer):
                 ):
                     if cand_dist.logprobs.shape[0] == 0:
                         continue
-                    cand_lp = cand_dist.logprobs.detach().float()
-                    base_on_dev = base_logprobs.to(
+                    cmp_dtype = torch.promote_types(
+                        torch.promote_types(
+                            base_logprobs.dtype, cand_dist.logprobs.dtype
+                        ),
+                        torch.float32,
+                    )
+                    cand_lp = cand_dist.logprobs.detach().to(dtype=cmp_dtype)
+                    base_on_dev = base_logprobs.detach().to(
                         device=cand_lp.device,
-                        dtype=torch.float32,
+                        dtype=cmp_dtype,
                     )
                     if track_exact:
                         evaluated_completions += 1
@@ -494,7 +543,6 @@ class SequenceKLDivergence(Scorer):
                     ).sum(dim=-1)
                     total_kl += float(per_token_kl.cpu().double().sum().item())
         else:
-            self.last_first_fire_steps = None
             candidate_logits = model.score_completions_teacher_forced(
                 self._records,
                 batch_size=self.settings.batch_size,
@@ -520,10 +568,7 @@ class SequenceKLDivergence(Scorer):
                     ).cpu()
                     if track_exact:
                         evaluated_completions += 1
-                        if torch.equal(
-                            cand_top_lp.to(dtype=base_entry.logprobs.dtype),
-                            base_entry.logprobs,
-                        ):
+                        if self._topk_exact_match(base_entry, cand_top_lp):
                             exact_matches += 1
                     total_kl += self._accumulate_topk_kl(
                         base_entry, cand_top_lp.double()
@@ -537,7 +582,7 @@ class SequenceKLDivergence(Scorer):
                     if cand_logits.shape[0] == 0:
                         continue
                     cand_logprobs = F.log_softmax(cand_logits.detach().float(), dim=-1)
-                    base_on_dev = base_logprobs.to(
+                    base_on_dev = base_logprobs.detach().to(
                         device=cand_logprobs.device,
                         dtype=torch.float32,
                     )
