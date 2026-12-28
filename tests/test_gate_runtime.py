@@ -517,6 +517,55 @@ class CachedQwenTests(unittest.TestCase):
                 self.assertFalse(torch.equal(stock.logits[0][1], result.logits[0][1]))
             self.assertEqual(run.summary().active_steps["edit"], count)
 
+    @torch.inference_mode()
+    def test_multi_chunk_non_streaming_request_resets_finished_across_prefills(
+        self,
+    ) -> None:
+        model = cast(Any, self.model)
+        chunk1 = torch.tensor([[0, 1, 7], [1, 8, 9]])
+        chunk2 = torch.tensor([[1, 8, 9]])
+
+        def _gen_kwargs(ids: Tensor) -> dict[str, Any]:
+            return {
+                "input_ids": ids,
+                "attention_mask": ids.ne(0).long(),
+                "max_new_tokens": 2,
+                "use_cache": True,
+                "do_sample": False,
+                "return_dict_in_generate": True,
+                "output_logits": True,
+            }
+
+        for mode in ("last_prompt_token", "per_token"):
+            with self.subTest(mode=mode):
+                stack = self._stack(mode)
+                with stack.attach(model):
+                    # Single-chunk reference for chunk2.
+                    with stack.request("solo"):
+                        solo = model.generate(**_gen_kwargs(chunk2))
+                    # Multi-chunk inside ONE request: chunk1 marks every row finished,
+                    # then chunk2 runs with a different batch size (2 -> 1).
+                    with stack.request("multi") as run:
+                        stop1 = stack.make_stopping_criteria(run, [])
+                        model.generate(
+                            **_gen_kwargs(chunk1),
+                            stopping_criteria=StoppingCriteriaList([stop1]),
+                        )
+                        # Simulate chunk 1 having finished every row before chunk 2 begins.
+                        run._record_finished(
+                            torch.ones(
+                                len(chunk1), dtype=torch.bool, device=chunk1.device
+                            )
+                        )
+                        stop2 = stack.make_stopping_criteria(run, [])
+                        multi = model.generate(
+                            **_gen_kwargs(chunk2),
+                            stopping_criteria=StoppingCriteriaList([stop2]),
+                        )
+                    for ref, got in zip(solo.logits, multi.logits, strict=True):
+                        _assert_bytes(ref, got)
+                    self.assertIn("edit", run.summary().fired_gates)
+
 
 class StreamingTests(unittest.TestCase):
     def test_split_open_duplicate_opener_single_close_and_template_prefill(

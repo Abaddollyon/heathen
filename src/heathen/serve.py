@@ -24,7 +24,6 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Self, cast
@@ -392,15 +391,10 @@ class _Inference:
                 conversation, supports_system_role=self.supports_system_role
             )
             if getattr(self.tokenizer, "chat_template", None) is not None:
-
-                def _strftime_now_utc(fmt: str) -> str:
-                    return datetime.now(UTC).strftime(fmt)
-
                 text = self.tokenizer.apply_chat_template(
                     messages,
                     add_generation_prompt=True,
                     tokenize=False,
-                    strftime_now=_strftime_now_utc,
                 )
             else:
                 text = "\n".join(f"{m['role']}: {m['content']}" for m in messages)

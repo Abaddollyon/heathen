@@ -846,8 +846,7 @@ class GateStack:
         state.end_forward()
         arguments = _forward_arguments(module, args, kwargs)
         state.mask = arguments.get("attention_mask")
-        if plan.prompt or plan.streaming:
-            state.decode = _is_decode(arguments)
+        state.decode = _is_decode(arguments)
         if plan.streaming:
             run = self._bound.get()
             assert run is not None
@@ -857,6 +856,8 @@ class GateStack:
             run._begin_stream(ids, arguments, plan.inside_think)
         if not state.decode:
             state.latched.clear()
+            if not plan.streaming:
+                state.finished = None
             state.decode = False
 
     def _end(self, module: nn.Module, args: tuple[Any, ...], output: Any) -> None:
@@ -992,7 +993,7 @@ class GateStack:
                 if self._bound.get() is not None:
                     mask = (
                         state.mask
-                        if probe.tokens == "per_token" and not state.step
+                        if probe.tokens == "per_token" and not state.decode
                         else None
                     )
                     peak = gate_row_peaks(

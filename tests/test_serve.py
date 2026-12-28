@@ -682,6 +682,10 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(_json(server, _body())[0], 200)
 
     def test_calibration_template_system_fallback_and_context_limit(self) -> None:
+        today = datetime.now(UTC).astimezone().strftime("%Y-%m-%d")
+        self.tokenizer.add_tokens([today])
+        today_id = self.tokenizer.convert_tokens_to_ids(today)
+        assert isinstance(today_id, int)
         self.tokenizer.chat_template = (
             "{{ strftime_now('%Y-%m-%d') }} {% for m in messages if m.role != 'system' %}{{ m.role }} {{ m.content }} {% endfor %}"
             "{% if add_generation_prompt %}assistant{% endif %}"
@@ -693,31 +697,30 @@ class ServeTests(unittest.TestCase):
                 {"role": "user", "content": "target"},
             ]
         )
-        with patch.object(serve, "datetime") as clock:
-            for day in (19, 20):
-                clock.now.return_value = datetime(2031, 3, day, tzinfo=UTC)
-                self.assertEqual(_json(server, body)[0], 200)
-                self.assertEqual(
-                    self.model.calls[-1],
-                    [
-                        _VOCAB[t]
-                        for t in (
-                            f"2031-03-{day}",
-                            "user",
-                            "plain",
-                            "target",
-                            "assistant",
-                            "prefix",
-                        )
-                    ],
-                )
-                clock.now.assert_called_with(UTC)
+        self.assertEqual(_json(server, body)[0], 200)
+        self.assertNotEqual(today, "2026-01-01")
+        self.assertEqual(
+            self.model.calls[-1],
+            [
+                today_id,
+                *(
+                    _VOCAB[t]
+                    for t in (
+                        "user",
+                        "plain",
+                        "target",
+                        "assistant",
+                        "prefix",
+                    )
+                ),
+            ],
+        )
         for payload in (
             _body("plain " * 9, stream=True),
             _body(max_tokens=510, stream=True),
         ):
             self.assertEqual(_json(server, payload)[0], 413)
-        self.assertEqual(len(self.model.calls), 3)
+        self.assertEqual(len(self.model.calls), 2)
 
     def test_strict_chat_schema_before_stream_headers(self) -> None:
         server = self._start()
