@@ -24,10 +24,10 @@ from .model import (
     ModuleIO,
     _collapse_flattened_residual_streams,
     _merge_module_io_batches,
+    apply_chat_template_fixed_date,
     build_completion_records,
     chat_template_supports_system_role,
     collect_eos_token_ids,
-    strftime_fixed_date,
 )
 from .system import empty_cache
 from .utils import Prompt
@@ -1184,11 +1184,11 @@ def _render_conversation_prompts(
         try:
             rendered = cast(
                 list[str],
-                tokenizer.apply_chat_template(
+                apply_chat_template_fixed_date(
+                    tokenizer,
                     chats,
                     add_generation_prompt=True,
                     tokenize=False,
-                    strftime_now=strftime_fixed_date,
                 ),
             )
         except TypeError:

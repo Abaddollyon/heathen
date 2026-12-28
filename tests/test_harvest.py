@@ -1979,5 +1979,40 @@ class MidCotProbeHarvestTests(unittest.TestCase):
         torch.testing.assert_close(bad_res[0], ref_res[0], atol=1e-5, rtol=1e-5)
 
 
+class ChatTemplateFixedDateTests(unittest.TestCase):
+    def test_apply_chat_template_fixed_date_handles_plain_template_data(self) -> None:
+        from transformers.utils import chat_template_utils
+
+        from heathen.model import apply_chat_template_fixed_date
+
+        seen_kwargs: list[dict[str, Any]] = []
+        seen_dates: list[str] = []
+
+        class _FakeTokenizer:
+            def apply_chat_template(self, chats: Any, **kwargs: Any) -> list[str]:
+                seen_kwargs.append(dict(kwargs))
+                if "strftime_now" in kwargs:
+                    seen_dates.append(kwargs["strftime_now"]("%Y-%m-%d"))
+                else:
+                    seen_dates.append(
+                        chat_template_utils.datetime.now().strftime("%Y-%m-%d")
+                    )
+                return [seen_dates[-1]]
+
+        # Simulate transformers >=5.27 where _plain_template_data rejects callables.
+        with patch.object(
+            chat_template_utils, "_plain_template_data", lambda x: x, create=True
+        ):
+            out = apply_chat_template_fixed_date(
+                _FakeTokenizer(),
+                [[{"role": "user", "content": "hi"}]],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+        self.assertEqual(out, ["2026-01-01"])
+        self.assertNotIn("strftime_now", seen_kwargs[-1])
+        self.assertEqual(seen_dates[-1], "2026-01-01")
+
+
 if __name__ == "__main__":
     unittest.main()

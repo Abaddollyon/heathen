@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, Self, TypeAlias, cast
 
 import torch
 import torch.nn.functional as F
@@ -127,11 +128,54 @@ def _collapse_flattened_residual_streams(
     )
 
 
-# Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
-# which makes the residuals, and therefore the modified model, depend on the day
-# Heathen is run. Rendering templates with a fixed date keeps results reproducible.
+# Some chat templates (e.g. gpt-oss, Ministral-3, Llama-3.x) insert the current
+# date into the prompt via ``strftime_now(...)``, which makes residuals depend on
+# the day Heathen is run. Rendering templates with a fixed date keeps runs reproducible.
+_FIXED_TEMPLATE_DATE = datetime(2026, 1, 1, tzinfo=UTC)
+_CHAT_TEMPLATE_DATE_LOCK = threading.Lock()
+
+
+class _FixedTemplateDateTime(datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> Self:
+        return cls.fromtimestamp(_FIXED_TEMPLATE_DATE.timestamp(), tz=tz or UTC)
+
+
 def strftime_fixed_date(format: str) -> str:
-    return datetime(2026, 1, 1, tzinfo=UTC).strftime(format)
+    return _FIXED_TEMPLATE_DATE.strftime(format)
+
+
+def apply_chat_template_fixed_date(
+    tokenizer: Any,
+    chats: Any,
+    **kwargs: Any,
+) -> Any:
+    """Apply ``tokenizer.apply_chat_template`` with a deterministic ``strftime_now``.
+
+    Transformers ``>=5.27`` sanitizes ``template_kwargs`` via
+    ``_plain_template_data``, converting callable kwargs such as
+    ``strftime_now=strftime_fixed_date`` into ``"<function>"`` and raising
+    ``TypeError: 'str' object is not callable`` on date-aware templates.
+    When ``_plain_template_data`` is present, pin ``chat_template_utils.datetime``
+    under a lock instead of forwarding a callable kwarg.
+    """
+    from transformers.utils import chat_template_utils
+
+    if hasattr(chat_template_utils, "_plain_template_data") and hasattr(
+        chat_template_utils, "datetime"
+    ):
+        with _CHAT_TEMPLATE_DATE_LOCK:
+            orig_dt = chat_template_utils.datetime
+            cast(Any, chat_template_utils).datetime = _FixedTemplateDateTime
+            try:
+                return tokenizer.apply_chat_template(chats, **kwargs)
+            finally:
+                cast(Any, chat_template_utils).datetime = orig_dt
+    return tokenizer.apply_chat_template(
+        chats,
+        strftime_now=strftime_fixed_date,
+        **kwargs,
+    )
 
 
 def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bool:
@@ -1190,12 +1234,11 @@ class Model:
         ]
         chat_prompts = cast(
             list[str],
-            self.tokenizer.apply_chat_template(
+            apply_chat_template_fixed_date(
+                self.tokenizer,
                 chats,
                 add_generation_prompt=True,
                 tokenize=False,
-                # Overrides the function that templates call to get the current date.
-                strftime_now=strftime_fixed_date,
             ),
         )
         if self.settings.response_prefix:
