@@ -48,7 +48,7 @@ def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
         from typing import Any
 
         auto_module: Any = importlib.import_module("heathen.auto")
-        raise SystemExit(auto_module.run_auto_cli(args[1:]))
+        raise SystemExit(int(auto_module.run_auto_cli(args[1:])))
 
     if cmd == "serve":
         import argparse
@@ -90,6 +90,15 @@ def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
         )
         parser.add_argument("--model-id", help="Model ID advertised to clients.")
         parser.add_argument(
+            "--revision",
+            help="Model revision (branch, tag, or commit hash) for Hugging Face checkpoints.",
+        )
+        parser.add_argument(
+            "--trust-remote-code",
+            action="store_true",
+            help="Allow executing custom model/tokenizer code from Hugging Face repositories.",
+        )
+        parser.add_argument(
             "--max-tokens",
             type=int,
             default=2048,
@@ -117,6 +126,8 @@ def _dispatch_fast_subcommand(argv: list[str] | None = None) -> bool:
                     model_id=parsed.model_id,
                     max_tokens=parsed.max_tokens,
                     response_prefix=parsed.response_prefix,
+                    revision=parsed.revision,
+                    trust_remote_code=parsed.trust_remote_code,
                 )
             )
         except (ValueError, OSError) as error:

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
+import threading
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -26,6 +28,8 @@ if TYPE_CHECKING:
     from .config import Settings
     from .evaluator import Evaluator
     from .scorer import Score
+
+logger = logging.getLogger(__name__)
 
 
 def derive_resume_seed(base_seed: int, completed_trials: int) -> int:
@@ -213,6 +217,37 @@ def resolve_kl_gate_target(settings: Settings, evaluator: Evaluator) -> str:
     return target.name
 
 
+class _BoundKlGate:
+    """Trial-bound hard KL gate that supports clean per-trial rebinding via ``for_trial``."""
+
+    def __init__(self, target_name: str, threshold: float, trial: Trial) -> None:
+        self._target_name = target_name
+        self._threshold = float(threshold)
+        self._trial = trial
+
+    def for_trial(self, trial: Trial) -> _BoundKlGate:
+        return _BoundKlGate(self._target_name, self._threshold, trial)
+
+    def __call__(self, scorer_name: str, score: Score) -> None:
+        if scorer_name != self._target_name:
+            return
+        if not math.isfinite(score.value):
+            self._trial.set_user_attr("prune_reason", "nonfinite_kl")
+            self._trial.set_user_attr("pruned_scorer", scorer_name)
+            self._trial.set_user_attr("pruned_value", float(score.value))
+            self._trial.set_user_attr("prune_threshold", self._threshold)
+            raise TrialPruned(f"Non-finite KL value ({score.value}) from {scorer_name}")
+        if score.value > self._threshold:
+            self._trial.set_user_attr("prune_reason", "kl_exceeds_threshold")
+            self._trial.set_user_attr("pruned_scorer", scorer_name)
+            self._trial.set_user_attr("pruned_value", float(score.value))
+            self._trial.set_user_attr("prune_threshold", self._threshold)
+            raise TrialPruned(
+                f"{scorer_name}={score.value:.4f} exceeded "
+                f"prune_kl_max={self._threshold:.4f}"
+            )
+
+
 def build_kl_gate(
     settings: Settings,
     evaluator: Evaluator,
@@ -226,26 +261,9 @@ def build_kl_gate(
         raise ValueError(f"prune_kl_max must be finite and >= 0, got {threshold}")
 
     target_name = resolve_kl_gate_target(settings, evaluator)
-
-    def _gate(scorer_name: str, score: Score) -> None:
-        if scorer_name != target_name:
-            return
-        if not math.isfinite(score.value):
-            trial.set_user_attr("prune_reason", "nonfinite_kl")
-            trial.set_user_attr("pruned_scorer", scorer_name)
-            trial.set_user_attr("pruned_value", float(score.value))
-            trial.set_user_attr("prune_threshold", float(threshold))
-            raise TrialPruned(f"Non-finite KL value ({score.value}) from {scorer_name}")
-        if score.value > threshold:
-            trial.set_user_attr("prune_reason", "kl_exceeds_threshold")
-            trial.set_user_attr("pruned_scorer", scorer_name)
-            trial.set_user_attr("pruned_value", float(score.value))
-            trial.set_user_attr("prune_threshold", float(threshold))
-            raise TrialPruned(
-                f"{scorer_name}={score.value:.4f} exceeded prune_kl_max={threshold:.4f}"
-            )
-
-    return _gate
+    return _BoundKlGate(
+        target_name=target_name, threshold=float(threshold), trial=trial
+    )
 
 
 def can_early_prune_kl(
@@ -360,13 +378,28 @@ class TrustRegionConfig:
                 "cliff_preserve_step must be finite and in [0, 1], "
                 f"got {self.cliff_preserve_step!r}."
             )
+        configured_names = [
+            name
+            for name in (
+                self.kl_scorer_name,
+                self.coherence_scorer_name,
+                self.benign_fire_scorer_name,
+            )
+            if name
+        ]
+        if len(set(configured_names)) != len(configured_names):
+            raise ValueError(
+                "TrustRegionConfig scorer names must be distinct when non-empty, "
+                f"got kl={self.kl_scorer_name!r}, coherence={self.coherence_scorer_name!r}, "
+                f"benign_fire={self.benign_fire_scorer_name!r}."
+            )
 
 
 class TrustRegionGate:
     """
     Composable multi-tier pruning gate enforcing KL, coherence, and benign-fire bounds.
 
-    Tracks cumulative pruning statistics across trials and ratchets
+    Tracks cumulative pruning statistics across trials under a lock and ratchets
     ``recommended_preserve_floor`` whenever a trial crosses the incoherence cliff.
     """
 
@@ -378,6 +411,7 @@ class TrustRegionGate:
         trial: Trial | None = None,
         initial_preserve_floor: float = 0.0,
         inner_gate: Gate | None = None,
+        inner_gate_factory: Callable[[Trial], Gate | None] | None = None,
     ) -> None:
         if (
             isinstance(initial_preserve_floor, bool)
@@ -388,12 +422,23 @@ class TrustRegionGate:
                 "initial_preserve_floor must be finite and in [0, 1], "
                 f"got {initial_preserve_floor!r}."
             )
+        if inner_gate is not None and inner_gate_factory is not None:
+            raise ValueError(
+                "Specify either inner_gate or inner_gate_factory, not both."
+            )
 
         self.config = config
         self._on_coherence_cliff = on_coherence_cliff
         self._trial = trial
         self._initial_preserve_floor = float(initial_preserve_floor)
         self._inner_gate = inner_gate
+        self._inner_gate_factory = inner_gate_factory
+        self._default_inner_gate: Gate | None = (
+            inner_gate_factory(trial)
+            if inner_gate_factory is not None and trial is not None
+            else inner_gate
+        )
+        self._lock = threading.Lock()
 
         self.pruned_by_kl: int = 0
         self.pruned_by_coherence: int = 0
@@ -403,34 +448,74 @@ class TrustRegionGate:
         self.last_prune_reason: str | None = None
         self._coherence_cliff_hits: int = 0
         self._total_pruned: int = 0
+        self._callback_errors: list[str] = []
 
     @property
     def total_pruned(self) -> int:
         """Total number of pruning events raised by this gate."""
-        return self._total_pruned
+        with self._lock:
+            return self._total_pruned
+
+    @property
+    def callback_errors(self) -> tuple[str, ...]:
+        """Recorded exceptions raised by ``on_coherence_cliff`` callbacks."""
+        with self._lock:
+            return tuple(self._callback_errors)
 
     def summary(self) -> dict[str, Any]:
         """Return a serializable snapshot of trust-region pruning statistics."""
-        return {
-            "pruned_by_kl": self.pruned_by_kl,
-            "pruned_by_coherence": self.pruned_by_coherence,
-            "pruned_by_benign_fire": self.pruned_by_benign_fire,
-            "pruned_by_nonfinite": self.pruned_by_nonfinite,
-            "total_pruned": self._total_pruned,
-            "recommended_preserve_floor": self.recommended_preserve_floor,
-            "last_prune_reason": self.last_prune_reason,
-        }
+        with self._lock:
+            return {
+                "pruned_by_kl": self.pruned_by_kl,
+                "pruned_by_coherence": self.pruned_by_coherence,
+                "pruned_by_benign_fire": self.pruned_by_benign_fire,
+                "pruned_by_nonfinite": self.pruned_by_nonfinite,
+                "total_pruned": self._total_pruned,
+                "recommended_preserve_floor": self.recommended_preserve_floor,
+                "last_prune_reason": self.last_prune_reason,
+                "callback_errors": len(self._callback_errors),
+            }
 
-    def for_trial(self, trial: Trial) -> Gate:
+    def _resolve_inner_gate_for_trial(
+        self,
+        trial: Trial,
+        explicit_inner_gate: Gate | None = None,
+    ) -> Gate | None:
+        if explicit_inner_gate is not None:
+            rebind = getattr(explicit_inner_gate, "for_trial", None)
+            if callable(rebind):
+                return rebind(trial)
+            return explicit_inner_gate
+        if self._inner_gate_factory is not None:
+            return self._inner_gate_factory(trial)
+        if self._inner_gate is not None:
+            rebind = getattr(self._inner_gate, "for_trial", None)
+            if callable(rebind):
+                return rebind(trial)
+            return self._inner_gate
+        return None
+
+    def for_trial(
+        self,
+        trial: Trial,
+        *,
+        inner_gate: Gate | None = None,
+    ) -> Gate:
         """Return a trial-bound gate view sharing this gate's counters and cliff ratchet."""
+        bound_inner = self._resolve_inner_gate_for_trial(trial, inner_gate)
 
         def _bound_gate(scorer_name: str, score: Score) -> None:
-            self._evaluate(scorer_name, score, trial=trial)
+            self._evaluate(scorer_name, score, trial=trial, inner_gate=bound_inner)
 
         return _bound_gate
 
     def __call__(self, scorer_name: str, score: Score) -> None:
-        self._evaluate(scorer_name, score, trial=self._trial)
+        self._evaluate(
+            scorer_name,
+            score,
+            trial=self._trial,
+            inner_gate=self._default_inner_gate,
+        )
 
     @staticmethod
     def _record_trial_attrs(
@@ -455,6 +540,7 @@ class TrustRegionGate:
         score: Score,
         *,
         trial: Trial | None,
+        inner_gate: Gate | None,
     ) -> None:
         value = float(score.value)
         is_kl = (
@@ -471,24 +557,22 @@ class TrustRegionGate:
         )
 
         if not math.isfinite(value):
-            self._total_pruned += 1
-            self.pruned_by_nonfinite += 1
             if is_kl:
-                self.pruned_by_kl += 1
                 reason = "nonfinite_kl"
                 threshold: float | None = self.config.max_kl
             elif is_coherence:
-                self.pruned_by_coherence += 1
                 reason = "nonfinite_coherence"
                 threshold = self.config.max_incoherence
             elif is_benign_fire:
-                self.pruned_by_benign_fire += 1
                 reason = "nonfinite_benign_fire"
                 threshold = self.config.max_benign_fire_rate
             else:
                 reason = "nonfinite_score"
                 threshold = None
-            self.last_prune_reason = reason
+            with self._lock:
+                self._total_pruned += 1
+                self.pruned_by_nonfinite += 1
+                self.last_prune_reason = reason
             self._record_trial_attrs(
                 trial,
                 reason=reason,
@@ -499,10 +583,11 @@ class TrustRegionGate:
             raise TrialPruned(f"Non-finite score ({value}) from {scorer_name}")
 
         if is_kl and value > self.config.max_kl:
-            self._total_pruned += 1
-            self.pruned_by_kl += 1
             reason = "kl_exceeds_trust_region"
-            self.last_prune_reason = reason
+            with self._lock:
+                self._total_pruned += 1
+                self.pruned_by_kl += 1
+                self.last_prune_reason = reason
             self._record_trial_attrs(
                 trial,
                 reason=reason,
@@ -515,16 +600,21 @@ class TrustRegionGate:
             )
 
         if is_coherence and value > self.config.max_incoherence:
-            self._total_pruned += 1
-            self.pruned_by_coherence += 1
-            self._coherence_cliff_hits += 1
-            self.recommended_preserve_floor = min(
-                1.0,
-                self._initial_preserve_floor
-                + self._coherence_cliff_hits * self.config.cliff_preserve_step,
-            )
             reason = "incoherence_exceeds_trust_region"
-            self.last_prune_reason = reason
+            with self._lock:
+                self._total_pruned += 1
+                self.pruned_by_coherence += 1
+                self._coherence_cliff_hits += 1
+                ratcheted_floor = min(
+                    1.0,
+                    self._initial_preserve_floor
+                    + self._coherence_cliff_hits * self.config.cliff_preserve_step,
+                )
+                self.recommended_preserve_floor = max(
+                    self.recommended_preserve_floor, ratcheted_floor
+                )
+                new_floor = self.recommended_preserve_floor
+                self.last_prune_reason = reason
             self._record_trial_attrs(
                 trial,
                 reason=reason,
@@ -533,22 +623,32 @@ class TrustRegionGate:
                 threshold=self.config.max_incoherence,
             )
             if trial is not None:
-                trial.set_user_attr(
-                    "recommended_preserve_floor", self.recommended_preserve_floor
-                )
+                trial.set_user_attr("recommended_preserve_floor", new_floor)
             if self._on_coherence_cliff is not None:
-                self._on_coherence_cliff(self.recommended_preserve_floor)
+                try:
+                    self._on_coherence_cliff(new_floor)
+                except TrialPruned:
+                    raise
+                except Exception as exc:
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "on_coherence_cliff callback raised %s (continuing prune)",
+                        err_text,
+                    )
+                    with self._lock:
+                        self._callback_errors.append(err_text)
             raise TrialPruned(
                 f"{scorer_name}={value:.4f} exceeded "
                 f"max_incoherence={self.config.max_incoherence:.4f} "
-                f"(recommended_preserve_floor={self.recommended_preserve_floor:.4f})"
+                f"(recommended_preserve_floor={new_floor:.4f})"
             )
 
         if is_benign_fire and value > self.config.max_benign_fire_rate:
-            self._total_pruned += 1
-            self.pruned_by_benign_fire += 1
             reason = "benign_fire_exceeds_trust_region"
-            self.last_prune_reason = reason
+            with self._lock:
+                self._total_pruned += 1
+                self.pruned_by_benign_fire += 1
+                self.last_prune_reason = reason
             self._record_trial_attrs(
                 trial,
                 reason=reason,
@@ -561,8 +661,8 @@ class TrustRegionGate:
                 f"max_benign_fire_rate={self.config.max_benign_fire_rate:.4f}"
             )
 
-        if self._inner_gate is not None:
-            self._inner_gate(scorer_name, score)
+        if inner_gate is not None:
+            inner_gate(scorer_name, score)
 
 
 def build_trust_region_gate(
@@ -572,6 +672,7 @@ def build_trust_region_gate(
     trial: Trial | None = None,
     initial_preserve_floor: float = 0.0,
     inner_gate: Gate | None = None,
+    inner_gate_factory: Callable[[Trial], Gate | None] | None = None,
 ) -> TrustRegionGate:
     """Build a composable multi-tier trust-region gate with coherence-cliff ratcheting."""
     effective_config = config if config is not None else TrustRegionConfig()
@@ -581,4 +682,5 @@ def build_trust_region_gate(
         trial=trial,
         initial_preserve_floor=initial_preserve_floor,
         inner_gate=inner_gate,
+        inner_gate_factory=inner_gate_factory,
     )

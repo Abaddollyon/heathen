@@ -93,10 +93,21 @@ class ServeConfig:
                 raise ValueError("Queue and token limits must be positive integers")
         if not math.isfinite(self.request_timeout) or self.request_timeout <= 0:
             raise ValueError("request_timeout must be positive and finite")
-        if self.revision is not None and (
-            not isinstance(self.revision, str) or not self.revision.strip()
-        ):
-            raise ValueError("revision must be nonempty")
+        if self.revision is not None:
+            if not isinstance(self.revision, str):
+                raise TypeError("revision must be a string")
+            if (
+                not self.revision
+                or self.revision != self.revision.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.revision)
+                or ".." in self.revision
+                or "/" in self.revision
+                or "\\" in self.revision
+            ):
+                raise ValueError(
+                    "revision must be a non-empty identifier without leading/trailing "
+                    "whitespace, control characters, '..', or path separators"
+                )
         if not isinstance(self.trust_remote_code, bool):
             raise TypeError("trust_remote_code must be boolean")
 
@@ -281,10 +292,13 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
 
     from .model import get_model_class
 
+    expanded = Path(config.model).expanduser()
+    model_ref = str(expanded.resolve()) if expanded.exists() else config.model
+
     adapter_options: dict[str, Any] = {}
     if config.revision is not None:
         adapter_options["revision"] = config.revision
-    if find_adapter_config_file(config.model, **adapter_options) is not None:
+    if find_adapter_config_file(model_ref, **adapter_options) is not None:
         raise ValueError(
             "Serve a plain base model and pass gate directories with --gate"
         )
@@ -292,9 +306,7 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
     if quant == "auto" and torch.cuda.is_available():
         from .studio_ui import inspect_model
 
-        path = Path(config.model).expanduser()
-        target = str(path.resolve()) if path.exists() else config.model
-        quant = inspect_model(target)["recommended_quantization"]
+        quant = inspect_model(model_ref)["recommended_quantization"]
     options: dict[str, Any] = {"dtype": "auto", "device_map": "auto"}
     if config.revision is not None:
         options["revision"] = config.revision
@@ -308,14 +320,14 @@ def _load_model(config: ServeConfig) -> tuple[Any, Any]:
     tokenizer_options: dict[str, Any] = {"trust_remote_code": config.trust_remote_code}
     if config.revision is not None:
         tokenizer_options["revision"] = config.revision
-    tokenizer = AutoTokenizer.from_pretrained(config.model, **tokenizer_options)
+    tokenizer = AutoTokenizer.from_pretrained(model_ref, **tokenizer_options)
     model_cls = get_model_class(
-        config.model,
+        model_ref,
         revision=config.revision,
         trust_remote_code=config.trust_remote_code,
     )
     model = model_cls.from_pretrained(
-        config.model, trust_remote_code=config.trust_remote_code, **options
+        model_ref, trust_remote_code=config.trust_remote_code, **options
     )
     if getattr(model, "_hf_peft_config_loaded", False):
         raise ValueError("Cannot serve an active PEFT adapter")
@@ -561,10 +573,9 @@ class HeathenServer(BoundedHTTPServer):
         self._authorities = frozenset(
             _allowed_authority(h) for h in config.allowed_hosts
         )
+        expanded_model = Path(config.model).expanduser()
         self.model_id = config.model_id or (
-            Path(config.model).resolve().name
-            if Path(config.model).is_dir()
-            else config.model
+            expanded_model.resolve().name if expanded_model.is_dir() else config.model
         )
         self.created = int(time.time())
         self.fingerprint = "none"

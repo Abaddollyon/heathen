@@ -1050,6 +1050,24 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(config.allowed_hosts, ("one.lan", "two.lan:443"))
         self.assertEqual(config.max_tokens, 37)
         self.assertEqual(config.response_prefix, " </think>\n")
+        self.assertIsNone(config.revision)
+        self.assertFalse(config.trust_remote_code)
+
+        with patch.object(serve, "launch_server") as launch_rev, patch("sys.stdout"):
+            self.assertTrue(
+                _dispatch_fast_subcommand(
+                    [
+                        "serve",
+                        "org/model",
+                        "--revision",
+                        "abc1234",
+                        "--trust-remote-code",
+                    ]
+                )
+            )
+        rev_cfg = launch_rev.call_args.args[0]
+        self.assertEqual(rev_cfg.revision, "abc1234")
+        self.assertTrue(rev_cfg.trust_remote_code)
 
     def test_cli_help_before_ml_imports(self) -> None:
         console = Path(sys.executable).with_name("heathen")
@@ -1072,6 +1090,8 @@ class ServeTests(unittest.TestCase):
             "--response-prefix",
             "--api-key-env",
             "--model-id",
+            "--revision",
+            "--trust-remote-code",
             "--quantization",
         ):
             self.assertIn(flag, result.stdout)
@@ -1094,9 +1114,28 @@ class ServeTests(unittest.TestCase):
         self.assertEqual((status, result["usage"]["completion_tokens"]), (200, 3))
         self.assertEqual(self.model.options["max_new_tokens"], 3)
 
-        for bad_rev in ("", "   "):
+        for bad_rev in (
+            "",
+            "   ",
+            " main",
+            "main ",
+            "main\n",
+            "main\r",
+            "a\x00b",
+            "a\x7fb",
+            "../escape",
+            "a..b",
+            "refs/heads/main",
+            "a\\b",
+        ):
             with self.subTest(revision=bad_rev), self.assertRaises(ValueError):
                 ServeConfig("base", revision=bad_rev)
+        with self.assertRaises(TypeError):
+            ServeConfig("base", revision=cast(Any, 123))
+        for valid_rev in ("main", "v1.2.3", "0123456789abcdef", "release_2026-01"):
+            self.assertEqual(
+                ServeConfig("base", revision=valid_rev).revision, valid_rev
+            )
         with self.assertRaises(TypeError):
             ServeConfig("base", trust_remote_code=cast(Any, "yes"))
 
@@ -1126,6 +1165,40 @@ class RealModelTests(unittest.TestCase):
             inspect.assert_called_once_with(str(Path("tests").resolve()))
             serve._load_model(ServeConfig("org/remote-model"))
             inspect.assert_called_with("org/remote-model")
+
+    def test_load_model_expands_tilde_consistently_for_local_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            model_dir = home / "local_model"
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text('{"model_type": "llama"}')
+            resolved = str(model_dir.resolve())
+            with (
+                patch.dict(os.environ, {"HOME": str(home)}),
+                patch(
+                    "transformers.utils.find_adapter_config_file", return_value=None
+                ) as find_adapter,
+                patch(
+                    "heathen.model.get_model_class", return_value=AutoModelForCausalLM
+                ) as resolver,
+                patch("transformers.AutoTokenizer.from_pretrained") as tok_loader,
+                patch(
+                    "transformers.AutoModelForCausalLM.from_pretrained",
+                    return_value=object(),
+                ) as model_loader,
+            ):
+                serve._load_model(ServeConfig("~/local_model", quantization="none"))
+            find_adapter.assert_called_once_with(resolved)
+            resolver.assert_called_once_with(
+                resolved, revision=None, trust_remote_code=False
+            )
+            tok_loader.assert_called_once_with(resolved, trust_remote_code=False)
+            model_loader.assert_called_once_with(
+                resolved,
+                trust_remote_code=False,
+                dtype="auto",
+                device_map="auto",
+            )
 
     def test_load_model_resolves_multimodal_classes_and_forwards_options(self) -> None:
         for model_cls in (

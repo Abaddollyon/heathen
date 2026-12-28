@@ -17,11 +17,14 @@ import hashlib
 import hmac
 import html
 import importlib
+import inspect
 import json
 import math
 import os
 import re
 import secrets
+import stat
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -62,6 +65,7 @@ _GATE_SCORERS: tuple[GateScorer, ...] = ("cosine", "linear_probe")
 _MAX_REQUESTS = _http.MAX_REQUESTS
 _SOCKET_TIMEOUT_SECONDS = _http.SOCKET_TIMEOUT_SECONDS
 _MAX_CONFIG_BYTES = 16 * 1024 * 1024  # 16 MiB
+_MAX_AUTO_CONFIG_BYTES = 10 * 1024 * 1024  # 10 MiB
 _MAX_PROMPT_CHARS = 8000
 _MAX_LOG_ENTRIES = 200
 _MAX_EVENT_HISTORY = 500
@@ -336,6 +340,10 @@ def _serialize_auto_object(obj: Any) -> dict[str, Any]:
     return cast(dict[str, Any], _json_safe(dict(normalized)))
 
 
+class _StudioAutoCancelled(Exception):
+    """Internal signal raised when an active Auto Unlock job is cancelled."""
+
+
 def _validate_auto_model_input(model: Any) -> str:
     if not isinstance(model, str) or not model.strip():
         raise _StudioHttpError(400, "model must be a non-empty path or Hugging Face ID")
@@ -348,9 +356,112 @@ def _validate_auto_model_input(model: Any) -> str:
         raise _StudioHttpError(
             400, "model must not contain parent-directory traversal ('..')"
         )
-    if cleaned.startswith("~"):
-        return str(validate_local_path(cleaned, field_name="model"))
+    if cleaned.startswith("~") and len(cleaned) > 1 and cleaned[1] not in ("/", os.sep):
+        raise _StudioHttpError(
+            400, "model must not reference another user's home directory"
+        )
+
+    raw_path = Path(cleaned).expanduser()
+    looks_local = (
+        cleaned.startswith((".", "~", "/"))
+        or (os.path.altsep is not None and os.path.altsep in cleaned)
+        or raw_path.is_symlink()
+        or raw_path.exists()
+    )
+    if looks_local:
+        candidate = raw_path.absolute()
+        if any(part.is_symlink() for part in (candidate, *candidate.parents)):
+            raise _StudioHttpError(400, "Local model path must not contain symlinks")
+        if not candidate.exists() or not candidate.is_dir():
+            raise _StudioHttpError(
+                400, "Local model path must be an existing directory"
+            )
+        config_path = candidate / "config.json"
+        if config_path.is_symlink():
+            raise _StudioHttpError(400, "Local model config.json must not be a symlink")
+        if not config_path.exists():
+            raise _StudioHttpError(
+                400, "Local model directory must contain config.json"
+            )
+        try:
+            cfg_stat = os.lstat(config_path)
+        except OSError as error:
+            raise _StudioHttpError(
+                400, "Could not inspect local model config.json"
+            ) from error
+        if not stat.S_ISREG(cfg_stat.st_mode):
+            raise _StudioHttpError(
+                400, "Local model config.json must be a regular file"
+            )
+        if cfg_stat.st_size > _MAX_AUTO_CONFIG_BYTES:
+            raise _StudioHttpError(400, "Local model config.json exceeds 10 MiB limit")
+        return str(candidate.resolve())
+
+    if not _validate_hf_repo_id(cleaned):
+        raise _StudioHttpError(
+            400,
+            "model must be a valid Hugging Face repo ID ('org/name') or an existing local directory",
+        )
     return cleaned
+
+
+def _default_auto_out_dir(cleaned_model: str, job_id: str) -> Path:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(cleaned_model).name).strip("-.")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    leaf = f"heathen-auto-{slug or 'model'}-{stamp}-{job_id[:6]}"
+    bases = (
+        Path.home().resolve() / "heathen-auto-runs",
+        Path.cwd().resolve() / "heathen-auto-runs",
+        Path(tempfile.gettempdir()).resolve() / "heathen-auto-runs",
+    )
+    last_error: Exception | None = None
+    for base in bases:
+        candidate = base / leaf
+        try:
+            return validate_export_dir(str(candidate), source_model_path=cleaned_model)
+        except (TypeError, ValueError, OSError) as error:
+            last_error = error
+    raise _StudioHttpError(
+        400,
+        str(last_error) if last_error else "Could not pick a safe default out_dir",
+    )
+
+
+def _format_auto_stage_message(stage_name: str, safe_details: Mapping[str, Any]) -> str:
+    explicit = safe_details.get("message") or safe_details.get("detail")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    if stage_name == "RESOLVE":
+        route = safe_details.get("recommended_route")
+        family = safe_details.get("family")
+        quant = safe_details.get("quantization")
+        if route:
+            prefix = f"Resolved {family}" if family else "Resolved model"
+            suffix = f" ({quant})" if quant else ""
+            return f"{prefix}: route={route}{suffix}"
+    elif stage_name == "BASELINE":
+        closure = safe_details.get("cot_closure_rate")
+        if isinstance(closure, (int, float)) and not isinstance(closure, bool):
+            val = float(closure)
+            if math.isfinite(val):
+                return f"Baseline measured (CoT closure {val:.0%})"
+    elif stage_name == "SEARCH":
+        evaluated = safe_details.get("evaluated_trials")
+        if isinstance(evaluated, int) and not isinstance(evaluated, bool):
+            return f"Search evaluated {evaluated} candidate(s)"
+    elif stage_name == "VERIFY":
+        verdict = safe_details.get("verdict")
+        if verdict:
+            return f"Verification: {verdict}"
+    elif stage_name == "HOLD":
+        reason = safe_details.get("hold_reason")
+        if reason:
+            return f"Auto Unlock HOLD ({reason})"
+    elif stage_name == "PASS":
+        bundle_dir = safe_details.get("bundle_dir")
+        if bundle_dir:
+            return f"Auto Unlock PASS — bundle ready at {bundle_dir}"
+    return f"Auto Unlock stage: {stage_name}"
 
 
 def _validate_hf_repo_id(repo_id: str) -> bool:
@@ -1483,6 +1594,7 @@ class StudioState:
         self._error: str | None = None
         self._last_inspect: dict[str, Any] | None = None
         self._last_auto_plan: dict[str, Any] | None = None
+        self._auto_plan_seq: int = 0
         self._auto_stage: str | None = None
         self._auto_stages: list[dict[str, Any]] = []
         self._auto_result: dict[str, Any] | None = None
@@ -1839,16 +1951,33 @@ class StudioState:
         if available_ram_gib is not None:
             kwargs["available_ram_gib"] = float(available_ram_gib)
 
-        profile = auto_mod.profile_model_spec(cleaned_model, **kwargs)
+        with self._state_lock:
+            self._auto_plan_seq += 1
+            req_seq = self._auto_plan_seq
+
+        try:
+            profile = auto_mod.profile_model_spec(cleaned_model, **kwargs)
+        except _StudioHttpError:
+            raise
+        except (OSError, ValueError) as error:
+            raw_msg = str(error).strip()
+            clean_msg = (
+                raw_msg.splitlines()[0][:240] if raw_msg else type(error).__name__
+            )
+            raise _StudioHttpError(
+                400, f"Could not inspect model for Auto Plan: {clean_msg}"
+            ) from error
+
         serialized = _serialize_auto_object(profile)
         with self._state_lock:
-            self._last_auto_plan = serialized
-            self._log_locked(
-                f"Auto plan for {serialized.get('model_id', cleaned_model)}: "
-                f"family={serialized.get('family', 'unknown')}, "
-                f"route={serialized.get('recommended_route', 'unknown')}, "
-                f"quant={serialized.get('recommended_quantization', 'auto')}."
-            )
+            if req_seq == self._auto_plan_seq:
+                self._last_auto_plan = serialized
+                self._log_locked(
+                    f"Auto plan for {serialized.get('model_id', cleaned_model)}: "
+                    f"family={serialized.get('family', 'unknown')}, "
+                    f"route={serialized.get('recommended_route', 'unknown')}, "
+                    f"quant={serialized.get('recommended_quantization', 'auto')}."
+                )
         return serialized
 
     def start_auto_run(
@@ -1926,23 +2055,17 @@ class StudioState:
             )
 
         job_id = secrets.token_hex(8)
-        raw_out_dir: str
         if out_dir is None or (isinstance(out_dir, str) and not out_dir.strip()):
-            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(cleaned_model).name).strip("-")
-            raw_out_dir = str(
-                Path.cwd() / f"heathen-auto-{slug or 'model'}-{job_id[:6]}"
-            )
+            resolved_out_dir = _default_auto_out_dir(cleaned_model, job_id)
         elif isinstance(out_dir, str):
-            raw_out_dir = out_dir
+            try:
+                resolved_out_dir = validate_export_dir(
+                    out_dir, source_model_path=cleaned_model
+                )
+            except (TypeError, ValueError) as error:
+                raise _StudioHttpError(400, str(error)) from error
         else:
             raise _StudioHttpError(400, "out_dir must be a string")
-
-        try:
-            resolved_out_dir = validate_export_dir(
-                raw_out_dir, source_model_path=cleaned_model
-            )
-        except (TypeError, ValueError) as error:
-            raise _StudioHttpError(400, str(error)) from error
 
         auto_mod = _load_auto_module()
         try:
@@ -2064,11 +2187,7 @@ class StudioState:
                 stage_name, float(self._progress.get("percent", 0.0))
             )
         )
-        message = str(
-            safe_details.get("message")
-            or safe_details.get("detail")
-            or f"Auto Unlock stage: {stage_name}"
-        )
+        message = _format_auto_stage_message(stage_name, safe_details)
         entry = {
             "stage": stage_name,
             "percent": percent,
@@ -2090,7 +2209,7 @@ class StudioState:
         )
         self._log_locked(f"[Auto:{stage_name}] {message}", level=level)
         payload: dict[str, Any] = {
-            "status": "completed" if stage_name in ("PASS", "HOLD") else "running",
+            "status": "running",
             "mode": "auto",
             "stage": stage_name,
             "auto_stage": stage_name,
@@ -2103,23 +2222,80 @@ class StudioState:
         self._emit_locked("auto_stage", payload)
 
     def _run_auto_worker(self, job_id: str, auto_mod: Any, config: Any) -> None:
+        result: Any = None
+        cancelled = False
+        error: BaseException | None = None
+
         try:
             with self._model_lock:
-                if self._check_cancelled():
-                    return
+                if self._cancel_event.is_set() or self._shutdown_event.is_set():
+                    cancelled = True
+                else:
+                    validate_export_dir(
+                        str(config.out_dir), source_model_path=config.model
+                    )
 
-                def on_stage(stage: str, details: dict[str, Any]) -> None:
-                    with self._state_lock:
-                        if self._job_id != job_id:
-                            return
-                        self._record_auto_stage_locked(stage, details)
+                    def on_stage(stage: str, details: dict[str, Any]) -> None:
+                        if self._cancel_event.is_set() or self._shutdown_event.is_set():
+                            raise _StudioAutoCancelled(
+                                f"Auto Unlock cancelled during {stage}."
+                            )
+                        with self._state_lock:
+                            if self._job_id != job_id:
+                                return
+                            self._record_auto_stage_locked(stage, details)
 
-                pipeline = auto_mod.AutoPipeline(config)
-                result = pipeline.run(progress_callback=on_stage)
+                    pipeline = auto_mod.AutoPipeline(config)
+                    run_kwargs: dict[str, Any] = {"progress_callback": on_stage}
+                    try:
+                        run_params = inspect.signature(pipeline.run).parameters
+                    except (TypeError, ValueError):
+                        run_params = {}
+                    if "cancel_event" in run_params:
+                        run_kwargs["cancel_event"] = self._cancel_event
+                    result = pipeline.run(**run_kwargs)
+                    if self._cancel_event.is_set() or self._shutdown_event.is_set():
+                        cancelled = True
+        except BaseException as exc:
+            if (
+                isinstance(exc, _StudioAutoCancelled)
+                or type(exc).__name__ == "AutoCancelledError"
+                or self._cancel_event.is_set()
+                or self._shutdown_event.is_set()
+            ):
+                cancelled = True
+            else:
+                error = exc
 
-                if self._check_cancelled():
-                    return
+        # Terminal state transitions and SSE events always execute AFTER
+        # releasing self._model_lock so clients reacting to terminal events
+        # never race against a still-held lock (409 Conflict).
+        try:
+            if cancelled:
+                with self._state_lock:
+                    if self._job_id != job_id:
+                        return
+                    stage_label = self._auto_stage or "RESOLVE"
+                    self._status = "cancelled"
+                    self._finished_at = time.time()
+                    self._progress["stage"] = "cancelled"
+                    self._progress["message"] = (
+                        f"Auto Unlock cancelled during {stage_label}."
+                    )
+                    self._log_locked(self._progress["message"], level="warn")
+                    self._emit_locked(
+                        "cancelled",
+                        {
+                            "status": "cancelled",
+                            "mode": "auto",
+                            "auto_stage": stage_label,
+                            "auto_stages": list(self._auto_stages),
+                            **self._progress,
+                        },
+                    )
+                return
 
+            if error is None:
                 result_dict = _serialize_auto_object(result)
                 raw_status = str(result_dict.get("status") or "").strip().upper()
                 if raw_status not in ("PASS", "HOLD"):
@@ -2160,6 +2336,17 @@ class StudioState:
                             },
                             auto_result=result_dict,
                         )
+                    elif self._auto_stages:
+                        self._auto_stages[-1] = {
+                            **self._auto_stages[-1],
+                            "message": summary,
+                            "details": {
+                                **(self._auto_stages[-1].get("details") or {}),
+                                "hold_reason": hold_reason,
+                                "bundle_dir": bundle_dir,
+                                "serve_command": result_dict.get("serve_command"),
+                            },
+                        }
                     self._auto_stage = raw_status
                     self._status = "completed"
                     self._finished_at = time.time()
@@ -2175,6 +2362,7 @@ class StudioState:
                             "mode": "auto",
                             "auto_status": raw_status,
                             "auto_stage": raw_status,
+                            "auto_stages": list(self._auto_stages),
                             "auto_result": result_dict,
                             "hold_reason": hold_reason,
                             "bundle_dir": bundle_dir,
@@ -2194,25 +2382,39 @@ class StudioState:
                             "summary": summary,
                         },
                     )
-        except Exception as error:
-            with self._state_lock:
-                if self._job_id != job_id:
-                    return
-                self._status = "failed"
-                self._finished_at = time.time()
+                return
+        except BaseException as exc:
+            error = exc
+
+        with self._state_lock:
+            if self._job_id != job_id:
+                return
+            self._status = "failed"
+            self._finished_at = time.time()
+            raw_msg = str(error).strip() if error is not None else ""
+            if isinstance(error, SystemExit):
+                clean_msg = f"Auto Unlock exited unexpectedly (code {error.code})"
+            elif raw_msg:
+                clean_msg = raw_msg.splitlines()[0]
+            else:
                 clean_msg = (
-                    str(error).strip().splitlines()[0]
-                    if str(error).strip()
-                    else type(error).__name__
+                    type(error).__name__ if error is not None else "UnknownError"
                 )
-                self._error = clean_msg[:300]
-                self._progress["stage"] = "failed"
-                self._progress["message"] = f"Auto Unlock failed: {self._error}"
-                self._log_locked(self._progress["message"], level="error")
-                self._emit_locked(
-                    "error",
-                    {"job_id": job_id, "status": "failed", "error": self._error},
-                )
+            self._error = clean_msg[:300]
+            self._progress["stage"] = "failed"
+            self._progress["message"] = f"Auto Unlock failed: {self._error}"
+            self._log_locked(self._progress["message"], level="error")
+            self._emit_locked(
+                "error",
+                {
+                    "job_id": job_id,
+                    "status": "failed",
+                    "mode": "auto",
+                    "auto_stage": self._auto_stage,
+                    "auto_stages": list(self._auto_stages),
+                    "error": self._error,
+                },
+            )
 
     def cancel_run(self) -> dict[str, Any]:
         with self._state_lock:
@@ -2251,8 +2453,9 @@ class StudioState:
             if demo_mode:
                 self._execute_demo_run(job_id, model, recipe, n_trials, kl_budget)
             else:
+                outcome: tuple[int | None, str, bool] | None = None
                 with self._model_lock:
-                    self._execute_real_run(
+                    outcome = self._execute_real_run(
                         job_id,
                         model,
                         recipe,
@@ -2262,18 +2465,26 @@ class StudioState:
                         use_classifier=use_classifier,
                         gate_scorer=gate_scorer,
                     )
-        except Exception as error:
+                if outcome is not None:
+                    recommended, reason, was_cancelled = outcome
+                    if was_cancelled:
+                        self._check_cancelled()
+                    else:
+                        self._finish_run(recommended, reason)
+        except BaseException as error:
             with self._state_lock:
                 if self._job_id != job_id:
                     return
                 self._status = "failed"
                 self._finished_at = time.time()
                 # Sanitize error message (never leak tracebacks).
-                clean_msg = (
-                    str(error).strip().splitlines()[0]
-                    if str(error).strip()
-                    else type(error).__name__
-                )
+                raw_msg = str(error).strip()
+                if isinstance(error, SystemExit):
+                    clean_msg = f"Run exited unexpectedly (code {error.code})"
+                elif raw_msg:
+                    clean_msg = raw_msg.splitlines()[0]
+                else:
+                    clean_msg = type(error).__name__
                 self._error = clean_msg[:300]
                 self._progress["stage"] = "failed"
                 self._progress["message"] = f"Run failed: {self._error}"
@@ -2415,7 +2626,7 @@ class StudioState:
         *,
         use_classifier: bool = False,
         gate_scorer: GateScorer = "cosine",
-    ) -> None:
+    ) -> tuple[int | None, str, bool]:
         import optuna
         from optuna.trial import TrialState
 
@@ -2425,7 +2636,8 @@ class StudioState:
             quantization = inspect_model(model, hardware=self._hardware)[
                 "recommended_quantization"
             ]
-        if recipe in ("auto", "zero-tax") and gate_scorer != "cosine":
+        default_scorer = "linear_probe" if recipe == "auto" else "cosine"
+        if recipe in ("auto", "zero-tax") and gate_scorer != default_scorer:
             settings, surgical_config = recipes.build_recipe_settings(
                 recipe,
                 model,
@@ -2458,8 +2670,8 @@ class StudioState:
         session.setup()
         with self._state_lock:
             self._session = session
-        if self._check_cancelled():
-            return
+        if self._cancel_event.is_set() or self._shutdown_event.is_set():
+            return (None, "", True)
 
         if surgical_config is not None:
             self._pipeline = SurgicalPipeline(surgical_config)
@@ -2474,8 +2686,8 @@ class StudioState:
             evaluator.get_objective_names() if evaluator is not None else None
         )
         for step in range(1, n_trials + 1):
-            if self._check_cancelled():
-                return
+            if self._cancel_event.is_set() or self._shutdown_event.is_set():
+                return (None, "", True)
             result = session.run_study(
                 n_trials=step, storage=storage, study_name=f"studio_{job_id}"
             )
@@ -2524,8 +2736,8 @@ class StudioState:
                     self._trial_objects[number] = frozen
                     self._record_trial_locked(trial)
 
-        if self._check_cancelled():
-            return
+        if self._cancel_event.is_set() or self._shutdown_event.is_set():
+            return (None, "", True)
         best, reason = recipes.recommend_trial(
             list(self._trial_objects.values()),
             kl_budget=kl_budget,
@@ -2535,7 +2747,7 @@ class StudioState:
         if best is not None:
             recommended = int(best.user_attrs.get("index", best.number + 1))
             self._apply_live_trial(recommended)
-        self._finish_run(recommended, reason)
+        return (recommended, reason, False)
 
     def _apply_live_trial(self, number: int) -> None:
         """Caller owns the model lock. A failed reset/refit invalidates the selection."""
@@ -3273,6 +3485,8 @@ _STUDIO_JS = r"""
     inspected: null,
     droppedName: null,
     inspectSeq: 0,
+    planSeq: 0,
+    planInFlight: 0,
     applying: null,
     comparing: false,
     exporting: null,
@@ -3281,6 +3495,7 @@ _STUDIO_JS = r"""
     refocus: null,
     autoPlan: null,
     autoStage: null,
+    autoStages: [],
     autoResult: null,
   };
 
@@ -3441,6 +3656,7 @@ _STUDIO_JS = r"""
   function onModelEdited() {
     // A card for a different model than the one in the field would mislead.
     state.inspectSeq += 1;
+    state.planSeq += 1;
     state.droppedName = null;
     state.inspected = null;
     $("model-card").classList.toggle("hidden", true);
@@ -3619,6 +3835,7 @@ _STUDIO_JS = r"""
     $("recipe-" + recipeId).checked = true;
     if (rec.default_kl_budget) setKl(rec.default_kl_budget);
     if (rec.default_n_trials) setTrials(rec.default_n_trials);
+    if (recipeId === "auto") $("adv-gate-scorer").value = "linear_probe";
     syncRunCopy();
   }
 
@@ -3731,10 +3948,46 @@ _STUDIO_JS = r"""
     $("auto-stage-card").classList.toggle("hidden", !visible);
     if (!visible) return;
 
-    const terminal = active === "PASS" || active === "HOLD"
-      ? active
-      : result && result.status ? String(result.status).toUpperCase() : null;
+    let terminal = null;
+    if (active === "PASS" || (result && String(result.status || "").toUpperCase() === "PASS")) {
+      terminal = "PASS";
+    } else if (active === "HOLD" || (result && String(result.status || "").toUpperCase() === "HOLD")) {
+      terminal = "HOLD";
+    } else if (state.status === "cancelled") {
+      terminal = "CANCELLED";
+    } else if (state.status === "failed") {
+      terminal = "ERROR";
+    }
+
+    const seen = new Set(
+      (state.autoStages || []).map((s) => String(s || "").toUpperCase()).filter(Boolean)
+    );
+    if (result && Array.isArray(result.stages)) {
+      result.stages.forEach((item) => {
+        const name = String((item && item.stage) || item || "").toUpperCase();
+        if (name) seen.add(name);
+      });
+    }
+    if (active && AUTO_STAGE_ORDER.includes(active)) seen.add(active);
+
     const activeIdx = AUTO_STAGE_ORDER.indexOf(active);
+    let maxSeenIdx = -1;
+    AUTO_STAGE_ORDER.forEach((stageName, idx) => {
+      if (seen.has(stageName)) maxSeenIdx = idx;
+    });
+
+    let failingStage = null;
+    if (result && Array.isArray(result.stages)) {
+      for (let i = result.stages.length - 1; i >= 0; i--) {
+        const entry = result.stages[i];
+        const payload = entry && (entry.payload || entry.details);
+        if (payload && payload.failing_stage) {
+          failingStage = String(payload.failing_stage).toUpperCase();
+          break;
+        }
+      }
+    }
+    const failingIdx = failingStage ? AUTO_STAGE_ORDER.indexOf(failingStage) : -1;
 
     [
       ["RESOLVE", "auto-stage-resolve"],
@@ -3742,19 +3995,47 @@ _STUDIO_JS = r"""
       ["SEARCH", "auto-stage-search"],
       ["VERIFY", "auto-stage-verify"],
     ].forEach((pair, idx) => {
+      const stageName = pair[0];
       const el = $(pair[1]);
-      if (terminal) el.dataset.state = "done";
-      else if (idx < activeIdx) el.dataset.state = "done";
-      else if (idx === activeIdx) el.dataset.state = "active";
-      else el.dataset.state = "";
+      if (terminal === "PASS") {
+        const isPlanOnly = Boolean(result && result.metrics && result.metrics.plan_only);
+        if (seen.size > 0) {
+          el.dataset.state = seen.has(stageName) ? "done" : "";
+        } else if (isPlanOnly) {
+          el.dataset.state = idx === 0 ? "done" : "";
+        } else {
+          el.dataset.state = "done";
+        }
+      } else if (terminal === "HOLD" || terminal === "CANCELLED" || terminal === "ERROR") {
+        const stopIdx = failingIdx >= 0 ? failingIdx : maxSeenIdx;
+        if (stopIdx < 0) {
+          el.dataset.state = "";
+        } else if (idx < stopIdx) {
+          el.dataset.state = seen.size === 0 || seen.has(stageName) ? "done" : "";
+        } else if (idx === stopIdx) {
+          el.dataset.state = "hold";
+        } else {
+          el.dataset.state = "";
+        }
+      } else if (idx < activeIdx) {
+        el.dataset.state = "done";
+      } else if (idx === activeIdx) {
+        el.dataset.state = "active";
+      } else {
+        el.dataset.state = "";
+      }
     });
 
     const termEl = $("auto-stage-terminal");
     termEl.textContent = terminal || "PASS / HOLD";
-    termEl.dataset.state = terminal === "PASS" ? "done" : terminal === "HOLD" ? "hold" : "";
+    termEl.dataset.state = terminal === "PASS" ? "done" : terminal ? "hold" : "";
 
     let msg = $("progress-stage").textContent || ("Stage: " + active);
-    if (result && result.status) {
+    if (terminal === "CANCELLED") {
+      msg = $("progress-stage").textContent || ("Auto Unlock cancelled during " + (active || "run") + ".");
+    } else if (terminal === "ERROR") {
+      msg = $("progress-stage").textContent || "Auto Unlock failed.";
+    } else if (result && result.status) {
       msg = String(result.status).toUpperCase() === "PASS"
         ? "Auto Unlock PASSED" + (result.bundle_dir ? " — bundle saved to " + result.bundle_dir : ".")
         : "Auto Unlock HELD" + (result.hold_reason ? " (" + result.hold_reason + ")" : "") + ".";
@@ -3778,17 +4059,23 @@ _STUDIO_JS = r"""
       $("model-input").focus();
       return;
     }
+    const seq = ++state.planSeq;
+    state.planInFlight = seq;
     $("auto-plan-btn").disabled = true;
     $("auto-plan-btn").textContent = "Planning…";
     try {
       const plan = await apiPost("/api/auto/plan", { model });
+      if (seq !== state.planSeq) return;
       renderAutoPlan(plan);
       announce("Auto plan ready for " + (plan.model_id || model) + ".");
     } catch (err) {
-      showErr("run-error", err.message || String(err));
+      if (seq === state.planSeq) showErr("run-error", err.message || String(err));
     } finally {
-      $("auto-plan-btn").disabled = state.status === "running";
-      $("auto-plan-btn").textContent = "Auto Plan";
+      if (state.planInFlight === seq) {
+        state.planInFlight = 0;
+        $("auto-plan-btn").textContent = "Auto Plan";
+        setRunControls(state.status);
+      }
     }
   }
 
@@ -4272,7 +4559,7 @@ _STUDIO_JS = r"""
     $("run-btn").disabled = running || busy;
     $("run-btn").classList.toggle("hidden", running);
     $("auto-unlock-btn").disabled = running || busy;
-    $("auto-plan-btn").disabled = running || busy;
+    $("auto-plan-btn").disabled = running || busy || state.planInFlight !== 0;
     $("demo-mode-toggle").disabled = running;
     $("cancel-btn").classList.toggle("hidden", !running);
     $("cancel-live-btn").classList.toggle("hidden", !running);
@@ -4362,6 +4649,15 @@ _STUDIO_JS = r"""
     if (st.job_id) $("demo-badge").classList.toggle("hidden", !st.demo_mode);
     state.autoStage = st.auto_stage || null;
     state.autoResult = st.auto_result || null;
+    state.autoStages = Array.isArray(st.auto_stages)
+      ? st.auto_stages.map((item) => String((item && item.stage) || item || "").toUpperCase()).filter(Boolean)
+      : [];
+    if (state.autoStage) {
+      const stageUpper = String(state.autoStage).toUpperCase();
+      if (AUTO_STAGE_ORDER.includes(stageUpper) && !state.autoStages.includes(stageUpper)) {
+        state.autoStages.push(stageUpper);
+      }
+    }
     if (st.last_auto_plan && (!st.job_id || st.last_auto_plan.model_id === st.model)) {
       renderAutoPlan(st.last_auto_plan);
     } else if (changed && !st.last_auto_plan) {
@@ -4370,6 +4666,7 @@ _STUDIO_JS = r"""
     $("log-feed").textContent = "";
     (st.logs || []).forEach(appendLog);
     showProgress(Object.assign({}, st.progress, st.status === "completed" ? { message: "Finished" } : null));
+    state.status = st.status || state.status;
     renderAutoStages();
     showErr("run-error", st.error || "");
     applySelection(st);
@@ -4409,7 +4706,11 @@ _STUDIO_JS = r"""
     });
     listen("log", appendLog);
     listen("auto_stage", (data) => {
-      state.autoStage = data.stage || data.auto_stage || state.autoStage;
+      const nextStage = String(data.stage || data.auto_stage || "").toUpperCase();
+      if (nextStage) {
+        state.autoStage = nextStage;
+        if (!state.autoStages.includes(nextStage)) state.autoStages.push(nextStage);
+      }
       if (data.auto_result) state.autoResult = data.auto_result;
       showProgress({
         percent: data.percent,
@@ -4423,22 +4724,36 @@ _STUDIO_JS = r"""
     listen("selection", applySelection);
     listen("complete", (data) => {
       if (data.auto_stage || data.auto_status) state.autoStage = data.auto_stage || data.auto_status;
+      if (Array.isArray(data.auto_stages)) {
+        state.autoStages = data.auto_stages.map((item) => String((item && item.stage) || item || "").toUpperCase()).filter(Boolean);
+      }
       if (data.auto_result) state.autoResult = data.auto_result;
+      state.status = "completed";
       showProgress({ percent: 100, message: "Finished", completed_trials: state.trials.length });
       renderAutoStages();
       applySelection(data);
       announce("Run finished. " + (data.mode === "auto" ? $("auto-stage-message").textContent : $("verdict-headline").textContent));
     });
     listen("cancelled", (data) => {
+      if (data.auto_stage) state.autoStage = data.auto_stage;
+      if (Array.isArray(data.auto_stages)) {
+        state.autoStages = data.auto_stages.map((item) => String((item && item.stage) || item || "").toUpperCase()).filter(Boolean);
+      }
       showProgress(data);
       state.status = "cancelled";
+      renderAutoStages();
       refreshResults();
       announce("Run cancelled.");
     });
     listen("error", (data) => {
+      if (data.auto_stage) state.autoStage = data.auto_stage;
+      if (Array.isArray(data.auto_stages)) {
+        state.autoStages = data.auto_stages.map((item) => String((item && item.stage) || item || "").toUpperCase()).filter(Boolean);
+      }
       showErr("run-error", data.error || "Run failed");
       showProgress({ message: "Run failed", completed_trials: state.trials.length, percent: 0 });
       state.status = "failed";
+      renderAutoStages();
       refreshResults();
     });
   }
@@ -5130,15 +5445,17 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, result)
             elif path == "/api/run":
+                req_recipe = str(body.get("recipe", "balanced"))
+                default_scorer = "linear_probe" if req_recipe == "auto" else "cosine"
                 result = state.start_run(
                     model=body.get("model", ""),
-                    recipe=str(body.get("recipe", "balanced")),
+                    recipe=req_recipe,
                     n_trials=body.get("n_trials"),
                     kl_budget=body.get("kl_budget"),
                     quantization=str(body.get("quantization", "auto")),
                     demo_mode=body.get("demo_mode", False),
                     use_classifier=body.get("use_classifier", False),
-                    gate_scorer=body.get("gate_scorer", "cosine"),
+                    gate_scorer=body.get("gate_scorer", default_scorer),
                 )
                 self._send_json(HTTPStatus.ACCEPTED, result)
             elif path == "/api/auto/plan":
