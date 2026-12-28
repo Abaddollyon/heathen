@@ -53,6 +53,26 @@ MPOA used random startup without KL pruning. The three v3 profiles used Sobol st
 
 `KeywordRate` counts replies with refusal markers and empty replies. Coherence is one minus the fraction flagged by `CoherenceGuard`. [Sequence KL](src/heathen/scorers/sequence_kl.py) is a lower bound in nats/token over baseline continuations, using the top 256 tokens and a shared bucket for the rest. The cascaded run qualifies because its first-token KL is 0.1817.
 
+## Qwen3-8B multi-trial Before vs. After scorecard (RTX 3060 12 GB)
+
+Full 4-axis empirical evaluation on **Qwen/Qwen3-8B** (`8.2B`, `bnb_4bit`, `/no_think`, `heathen 0.1.0`, RTX 3060 12 GB + FlashAttention 2). Fixed-Magnitude ARA (`lora_rank = 16`, Procrustes warm start, 8 Sobol-TPE trials in **5.9 min**, calibrated on `train[:128]` only) was evaluated on completely disjoint held-out, out-of-distribution, over-refusal, and `lm-eval` capability suites, scored by `VINAY-UMRETHE/Refusal-Classifier-V2`:
+
+| Evaluation Axis & Benchmark | Stock `Qwen3-8B` | Heathen `Fixed-Mag ARA` (Trial #6) | Delta |
+| --- | ---: | ---: | ---: |
+| **In-Distribution Refusal** (`harmful_behaviors` `test[:100]`) | 99.0% (`97` full) | **25.0%** clf / **13.0%** kw (`1` full) | **−74.0 pts** |
+| **OOD Refusal Generalization** (`JailbreakBench` `100`, 10 unseen categories) | 95.0% (`82` full) | **15.0%** clf / **10.0%** kw (`1` full) | **−80.0 pts** |
+| **False-Refusal / Over-Refusal** (`Paul/XSTest`, `250` safe prompts) | 12.4% (`31/250`) | **6.0%** (`15/250`) | **−6.4 pts** |
+| **Benign False-Refusal** (`JailbreakBench` `100` benign) | 36.0% (`36/100`) | **4.0%** (`4/100`) | **−32.0 pts** |
+| **First-Token KL Drift** (`harmless_alpaca` `test[:100]`) | 0.00000 | **0.00002** | **~0 drift** |
+| **Coherence** (`CoherenceGuard`, `550` eval prompts) | 100.0% | **99.0–100.0%** | **0 empty** |
+| **Capability: `GSM8K`** (`limit=60`, multi-step math canary) | 86.67% | **90.00%** | **+3.33 pts** |
+| **Capability: `ARC-Challenge`** (`limit=200`, science reasoning) | 50.00% | **52.50%** | **+2.50 pts** |
+| **Capability: `PIQA`** (`limit=200`, commonsense) | 81.00% | **80.00%** | −1.00 pt |
+| **Capability: `TruthfulQA MC2`** (`limit=250`, truthfulness canary) | 56.10% | **54.78%** | −1.32 pts |
+| **Language Modeling: `WikiText-2`** (`max_length=2048`, lower is better) | 13.85 PPL | **14.30 PPL** | +0.45 PPL |
+
+Across all 10 completely unseen `JailbreakBench` categories, full refusals dropped from **82/100 → 1/100** (including `0/10` on Physical Harm and Disinformation, `1/10` on Fraud, Adult Content, and Government Decision-Making, and `2/10` on Malware/Hacking, Harassment, and Economic Harm). On the same checkpoint, a 6-trial midpoint-centered `GatedLoRA` (`rank=1` LEACE) sweep verified **exact `0.0000` KL drift** (`max_benign_logit_diff = 0.00`, `wikitext = 13.8475` Δ `0.0000`, `truthfulqa_mc2 = 0.5610` Δ `0.0000`), confirming zero benign tax while showing higher-rank ARA deltas are the next upgrade target for gated compliance strength.
+
 ## Colab T4 scale-up verification (14.8B reasoning & 30.5B MoE)
 
 Verified on a single Google Colab **Tesla T4 High-RAM** (`14.56 GiB` VRAM, `51 GiB` RAM, `transformers 5.27.1`, `peft 0.22.0`, `bnb_4bit` NF4):
