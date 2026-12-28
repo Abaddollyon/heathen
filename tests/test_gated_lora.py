@@ -3484,7 +3484,7 @@ class OOFCalibrationAndPhaseMetadataTests(unittest.TestCase):
                     ),
                 )
                 assert mod.controller is not None
-                self.assertEqual(mod.controller.metadata["phase_whitespace_ids"], [])
+                self.assertNotIn("phase_whitespace_ids", mod.controller.metadata)
                 deployed = model.model(input_ids=ids).logits
                 self.assertEqual(set(mod.controller.last_gates), {1, 2})
                 for layer, gate in mod.controller.last_gates.items():

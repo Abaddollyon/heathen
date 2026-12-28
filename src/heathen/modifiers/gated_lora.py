@@ -1910,7 +1910,9 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             else None
         )
         self._phase_whitespace_ids = (
-            _saved_whitespace_ids(tokenizer) if tokenizer is not None else None
+            _saved_whitespace_ids(tokenizer)
+            if tokenizer is not None and self.settings.token_mode == "streaming"
+            else None
         )
         harvest_stats: Mapping[str, object] = {}
         probe_good = good

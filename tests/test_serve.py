@@ -129,10 +129,13 @@ def _json(
 
 
 def _event(response: http.client.HTTPResponse) -> Any:
-    line = response.readline()
-    if not line.startswith(b"data: ") or response.readline() != b"\n":
-        raise AssertionError(f"Invalid event {line!r}")
-    return "[DONE]" if line == b"data: [DONE]\n" else json.loads(line[6:])
+    while True:
+        line = response.readline()
+        if line == b":\n" and response.readline() == b"\n":
+            continue
+        if not line.startswith(b"data: ") or response.readline() != b"\n":
+            raise AssertionError(f"Invalid event {line!r}")
+        return "[DONE]" if line == b"data: [DONE]\n" else json.loads(line[6:])
 
 
 def _events(response: http.client.HTTPResponse) -> list[dict[str, Any]]:
