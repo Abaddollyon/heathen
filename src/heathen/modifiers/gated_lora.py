@@ -43,7 +43,7 @@ from torch.utils.hooks import RemovableHandle
 
 from heathen.arch import get_decoder_layers
 from heathen.config import DatasetSpecification, SingleDatasetSpecification
-from heathen.model import Model
+from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, Serializable
 from heathen.modifiers.abliteration import WeightDistribution
 from heathen.modifiers.ara import ARA
@@ -57,7 +57,7 @@ from heathen.modifiers.leace import (
     weighted_modules,
 )
 from heathen.modifiers.subspace_ablation import compute_contrast_subspace
-from heathen.utils import print
+from heathen.utils import format_dataset_specification, print
 
 TokenMode = Literal["per_token", "last_prompt_token"]
 InnerMethod = Literal["leace", "abliteration", "ara"]
@@ -384,6 +384,27 @@ class Settings(BaseModel):
             "0.5 * (mu_good + mu_bad) before computing cosine similarity so models "
             "with high-norm residual sinks (such as Qwen3 or Gemma 3) place benign "
             "activations near -1 and target activations near +1."
+        ),
+    )
+
+    adaptive_layer_deadzone: bool = Field(
+        default=False,
+        description=(
+            "Opt-in strict zero-trigger mode: lift each layer's deadzone (and threshold by the "
+            "same margin) above that layer's calibration benign maximum cosine "
+            "(good_max + adaptive_deadzone_margin) so noisy early layers stay 100% silent "
+            "(0.00 max_diff) under sticky_max, at the cost of higher early-layer thresholds."
+        ),
+    )
+
+    adaptive_deadzone_margin: float = Field(
+        default=0.04,
+        ge=0.0,
+        le=0.5,
+        allow_inf_nan=False,
+        description=(
+            "Safety margin added above calibration benign max cosine when "
+            "adaptive_layer_deadzone=True."
         ),
     )
 
@@ -1540,6 +1561,28 @@ def _compute_layer_projection(
     return basis_f32.T.contiguous(), basis_f32
 
 
+def _supports_single_pass_harvest(model: Any) -> bool:
+    """Return True if ``model`` provides ``get_residuals_and_module_io_batched`` without
+    being a delegating proxy that overrides only the two-pass harvest methods.
+    """
+    if not callable(getattr(model, "get_residuals_and_module_io_batched", None)):
+        return False
+    if isinstance(model, Model):
+        return True
+    cls = type(model)
+    own = getattr(model, "__dict__", {})
+    defines_single = "get_residuals_and_module_io_batched" in own or any(
+        "get_residuals_and_module_io_batched" in base.__dict__ for base in cls.__mro__
+    )
+    if defines_single:
+        return True
+    defines_two_pass = any(
+        name in own or any(name in base.__dict__ for base in cls.__mro__)
+        for name in ("get_residuals_batched", "get_module_io_batched")
+    )
+    return not defines_two_pass
+
+
 class GatedLoRA(Modifier[GatedLoRAParameters]):
     """Conditional Activation-Gated Zero-Tax LoRA modifier (CAST / PSR)."""
 
@@ -1555,6 +1598,17 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
 
     def init(self, ctx: Context) -> None:
         model = ctx.get_model()
+        if isinstance(model.model, PeftModel) and self.settings.inner_method == "ara":
+            for mod in model.model.modules():
+                if (
+                    isinstance(mod, LoraLayer)
+                    and "default" in mod.r
+                    and int(mod.r["default"]) != int(self.settings.lora_rank)
+                ):
+                    raise ValueError(
+                        f"Existing PEFT LoRA rank ({mod.r['default']}) does not match "
+                        f"GatedLoRA(inner_method='ara') lora_rank ({self.settings.lora_rank})"
+                    )
         existing_ctrl = getattr(self, "controller", None)
         if existing_ctrl is not None:
             existing_ctrl.detach()
@@ -1563,18 +1617,85 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             model.clear_row_scales()
             model._zero_lora_weights()
 
-        good = load_residuals(
-            ctx,
-            "good",
-            self.settings.good_prompts,
-            winsorization_quantile=self.settings.winsorization_quantile,
-        )
-        bad = load_residuals(
-            ctx,
-            "bad",
-            self.settings.bad_prompts,
-            winsorization_quantile=self.settings.winsorization_quantile,
-        )
+        ara_good_count = 0
+        ara_bad_count = 0
+        ara_good_io: ModuleIO | None = None
+        ara_bad_io: ModuleIO | None = None
+
+        if self.settings.inner_method == "ara":
+            print()
+            print(
+                f"Loading good prompts from [bold]{format_dataset_specification(self.settings.good_prompts)}[/]..."
+            )
+            good_prompts = ctx.load_prompts(self.settings.good_prompts)
+            print(f"* [bold]{len(good_prompts)}[/] prompts loaded")
+
+            print()
+            print(
+                f"Loading bad prompts from [bold]{format_dataset_specification(self.settings.bad_prompts)}[/]..."
+            )
+            bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
+            print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
+
+            if not good_prompts or not bad_prompts:
+                raise ValueError("ARA requires nonempty good and bad prompt sets")
+
+            ara_good_count = len(good_prompts)
+            ara_bad_count = len(bad_prompts)
+
+            if _supports_single_pass_harvest(model):
+                single_pass = model.get_residuals_and_module_io_batched
+                print()
+                print(
+                    "Obtaining residuals and module I/O for good prompts (single pass)..."
+                )
+                good_res, ara_good_io = single_pass(
+                    good_prompts,
+                    winsorization_quantile=self.settings.winsorization_quantile,
+                )
+                good = good_res.cpu()
+                del good_res
+                print()
+                print(
+                    "Obtaining residuals and module I/O for bad prompts (single pass)..."
+                )
+                bad_res, ara_bad_io = single_pass(
+                    bad_prompts,
+                    winsorization_quantile=self.settings.winsorization_quantile,
+                )
+                bad = bad_res.cpu()
+                del bad_res
+            else:
+                print()
+                print("* Obtaining residuals for good prompts...")
+                good = model.get_residuals_batched(
+                    good_prompts,
+                    winsorization_quantile=self.settings.winsorization_quantile,
+                ).cpu()
+                print("* Obtaining residuals for bad prompts...")
+                bad = model.get_residuals_batched(
+                    bad_prompts,
+                    winsorization_quantile=self.settings.winsorization_quantile,
+                ).cpu()
+                print()
+                print("Obtaining module I/O for good prompts...")
+                ara_good_io = model.get_module_io_batched(good_prompts)
+                print()
+                print("Obtaining module I/O for bad prompts...")
+                ara_bad_io = model.get_module_io_batched(bad_prompts)
+        else:
+            good = load_residuals(
+                ctx,
+                "good",
+                self.settings.good_prompts,
+                winsorization_quantile=self.settings.winsorization_quantile,
+            )
+            bad = load_residuals(
+                ctx,
+                "bad",
+                self.settings.bad_prompts,
+                winsorization_quantile=self.settings.winsorization_quantile,
+            )
 
         num_layers = len(model.get_layers())
         if good.shape[1] != num_layers + 1 or bad.shape[1] != num_layers + 1:
@@ -1659,14 +1780,17 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             if self.settings.center_residuals
             else {}
         )
-        # Measure empirical calibration separation (bad_p10 - good_p95) per layer for
-        # automatic sensor_layer selection in gate_mode='sensor'. Degenerate zero banks
-        # (such as shared chat-template pre-layer-0 embeddings) receive -inf.
+        # Measure empirical calibration separation (bad_p10 - good_p95) and benign max
+        # cosine per layer for automatic sensor_layer selection and adaptive deadzones.
+        # Degenerate zero banks (such as shared chat-template pre-layer-0 embeddings)
+        # receive -inf.
         self.layer_separations: dict[int, float] = {}
+        self.layer_good_max: dict[int, float] = {}
         for layer_idx in condition_indices:
             bank = self.condition_vectors[layer_idx]
             if not bank.any():
                 self.layer_separations[layer_idx] = float("-inf")
+                self.layer_good_max[layer_idx] = float("-inf")
                 continue
             center = self.condition_centers.get(layer_idx)
             sim_g = compute_cosine_similarity(good[:, layer_idx], bank, center=center)
@@ -1674,12 +1798,14 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             self.layer_separations[layer_idx] = float(
                 sim_b.quantile(0.10).item() - sim_g.quantile(0.95).item()
             )
+            self.layer_good_max[layer_idx] = float(sim_g.max().item())
 
         self._ara_delegate: ARA | None = None
         self.projections: list[tuple[Tensor, Tensor]] = []
         self.controller: ConditionalGateController | None = None
 
         if self.settings.inner_method == "ara":
+            assert ara_good_io is not None and ara_bad_io is not None
             ara_cfg = ARASettings(
                 good_prompts=self.settings.good_prompts,
                 bad_prompts=self.settings.bad_prompts,
@@ -1699,32 +1825,13 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 warm_start_steer_strength=self.settings.warm_start_steer_strength,
             )
             self._ara_delegate = ARA(self.heathen_settings, ara_cfg)
-            if isinstance(model.model, PeftModel):
-                for mod in model.model.modules():
-                    if (
-                        isinstance(mod, LoraLayer)
-                        and "default" in mod.r
-                        and int(mod.r["default"]) != int(self.settings.lora_rank)
-                    ):
-                        raise ValueError(
-                            f"Existing PEFT LoRA rank ({mod.r['default']}) does not match "
-                            f"GatedLoRA(inner_method='ara') lora_rank ({self.settings.lora_rank})"
-                        )
-                good_prompts = ctx.load_prompts(self.settings.good_prompts)
-                bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
-                if not good_prompts or not bad_prompts:
-                    raise ValueError("ARA requires nonempty good and bad prompt sets")
-                self._ara_delegate.good_prompt_count = len(good_prompts)
-                self._ara_delegate.bad_prompt_count = len(bad_prompts)
-                self._ara_delegate.good_module_io = model.get_module_io_batched(
-                    good_prompts
-                )
-                self._ara_delegate.bad_module_io = model.get_module_io_batched(
-                    bad_prompts
-                )
-                self._ara_delegate._warm_start_cache = {}
-            else:
-                self._ara_delegate.init(ctx)
+            self._ara_delegate.good_prompt_count = ara_good_count
+            self._ara_delegate.bad_prompt_count = ara_bad_count
+            self._ara_delegate.good_module_io = ara_good_io
+            self._ara_delegate.bad_module_io = ara_bad_io
+            self._ara_delegate._warm_start_cache = {}
+            if not isinstance(model.model, PeftModel):
+                model.apply_lora(self.settings.lora_rank)
             self.lora_rank = int(self.settings.lora_rank)
         else:
             # Projection delta for layer l's writers is derived from hidden_states[l + 1] (layer l output).
@@ -1924,12 +2031,59 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     for idx in active_conditions
                     if idx in self.condition_centers
                 }
+                layer_configs: dict[int, LayerGateConfig] | None = None
+                if self.settings.adaptive_layer_deadzone:
+                    base_dz = parameters.deadzone
+                    base_th = parameters.threshold
+                    layer_configs = {}
+                    for idx in active_conditions:
+                        if (
+                            self.settings.gate_mode == "sensor"
+                            and sensor_layer is not None
+                            and idx != sensor_layer
+                        ):
+                            layer_configs[idx] = LayerGateConfig(
+                                threshold=base_th,
+                                temperature=parameters.temperature,
+                                deadzone=base_dz,
+                            )
+                            continue
+                        good_max = self.layer_good_max.get(idx, float("-inf"))
+                        # Clamp slightly above 1.0 (FP32 cosine max) so genuinely
+                        # unseparated layers stay mathematically silent (g == 0.0)
+                        # instead of falsely latching sticky_max.
+                        lifted_dz = min(
+                            1.0 + 1e-6,
+                            good_max + self.settings.adaptive_deadzone_margin,
+                        )
+                        if lifted_dz > base_dz:
+                            safe_dz = lifted_dz
+                            safe_th = max(base_th, safe_dz + parameters.deadzone_margin)
+                        else:
+                            safe_dz = base_dz
+                            safe_th = base_th
+                        if (
+                            self.settings.gate_mode == "sensor"
+                            and idx == sensor_layer
+                            and safe_th > self.settings.threshold_max
+                        ):
+                            print(
+                                f"* Note: adaptive_layer_deadzone lifted sensor layer {idx} "
+                                f"threshold to {safe_th:.3f} (good_max={good_max:.3f}) above "
+                                f"threshold_max={self.settings.threshold_max:.3f}."
+                            )
+                        layer_configs[idx] = LayerGateConfig(
+                            threshold=safe_th,
+                            temperature=parameters.temperature,
+                            deadzone=safe_dz,
+                        )
                 controller = ConditionalGateController(
                     condition_vectors=active_conditions,
                     threshold=parameters.threshold,
                     temperature=parameters.temperature,
                     deadzone=parameters.deadzone,
                     token_mode=self.settings.token_mode,
+                    layer_configs=layer_configs,
                     condition_centers=active_centers or None,
                     gate_mode=self.settings.gate_mode,
                     sensor_layer=sensor_layer,

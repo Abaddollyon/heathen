@@ -1,54 +1,62 @@
 # Heathen Public Roadmap
 
-This roadmap tracks what has shipped in Heathen (`heathen-llm`, derived from archived upstream [p-e-w/heretic](https://github.com/p-e-w/heretic) under `AGPL-3.0-or-later`), what is scheduled next, and longer-horizon research directions.
+This roadmap tracks what has shipped in Heathen (`heathen-llm`, derived from archived upstream [p-e-w/heretic](https://github.com/p-e-w/heretic) under `AGPL-3.0-or-later`), what is scheduled next, and longer-horizon research directions. See [CHANGELOG.md](../CHANGELOG.md) for release notes and [README.md](../README.md) for verified benchmark scorecards.
 
 Have a proposal, architecture request, or benchmark contribution? Open an issue or start a thread in [GitHub Discussions](https://github.com/Abaddollyon/heathen/discussions) and review [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ---
 
-## Shipped in `v3.0.0-dev` (Sprints 1–5 Complete & Cross-Reviewed)
+## Shipped (`v0.1.0` & `v0.2.0`)
 
-The `0.1.0` release delivers Sprints 1–5 — independently cross-reviewed and hardened across multiple model families, verified across Python 3.11–3.13:
+`v0.1.0` delivered Sprints 1–5 across Python 3.11–3.13, and `v0.2.0` added Zero-Tax `GatedLoRA(ARA)` with cross-layer gating and verified multi-axis GPU scorecards.
 
-### Deployment-Parity Modifiers, Curvature & Exports
-- **Fixed-magnitude ARA parity** (`heathen.modifiers.ara`, `heathen.modifiers.ara_math`): Exact algebraic low-rank row-norm calculation with FP64 cancellation fallback, live forward row-scale hooks, and matching weight behavior across live evaluation, in-memory `get_merged_model()`, streaming merges, and fixed-magnitude DoRA exports.
-- **Portable & bounded-RAM exports** (`heathen.export`):
-  - Tile-by-tile, shard-by-shard safetensors merger (`merge_safetensors_streaming`) with atomic staging and private/secret asset filtering.
-  - Fixed-magnitude PEFT DoRA (`export_dora_adapter`) and diagnostic SVD-refit plain LoRA (`export_svd_refit_lora`) exporters.
-  - Pure-Python `llama.cpp` / Ollama GGUF v3 LoRA adapter writer/reader (`write_gguf_lora`, `export_peft_to_gguf_lora`, `read_gguf_lora`) with RoPE Q/K permutation, 3D expert stacking, embedding transpose, and streaming single-layer fixed-magnitude SVD refit.
-  - Pure-Python GGUF v3 control vector writer/reader (`write_gguf_cvector`, `read_gguf_cvector`).
-- **11 Built-In Modifiers + Live Fused 3D MoE Surgery**:
-  - Core & feedback-aware: `ARA`, `CascadedARA` (`layer_stream` + `full_reforward`), `LEACE` (Woodbury/Cholesky), `SubspaceAblation`, `Abliteration`, and multi-stage `CompositeModifier`.
-  - Zero-tax & reasoning: `GatedLoRA` (CAST/PSR conditional activation gating with `0.0000` benign KL tax and `gate_controller` sidecar export), `CoTBudget` (`<think>` overthinking control with reasoning-subspace protection).
-  - Frontier capability & unlearning: `LASER` (spectral SVD denoising), `RouterSurgery` (surgical MoE `gate` optimization), `TaskVector` (streaming SVD-filtered checkpoint arithmetic), and `RMU` (closed-form representation misdirection with null-space protection).
-  - Live per-expert **Fused 3D MoE Surgery** (`heathen.moe_surgery`) supporting standard (`Qwen3MoE`, `Mixtral`, `Llama 4`) and transposed (`GPT-OSS`) fused expert parameters.
+### Zero-Tax Conditional Gating & Verified Benchmarks (`v0.2.0`)
+- **Zero-Tax `GatedLoRA(ARA)`** (`heathen.modifiers.gated_lora`): Pairs rank-16 Procrustes-warm-started Fixed-Magnitude ARA deltas with cross-layer `sticky_max` and `sensor` gate modes plus gated fixed-magnitude row scaling (`s(g) = 1 + g * (s - 1)`), keeping `g == 0.0` bit-for-bit unmodified across both PEFT-attached and standalone `gate_controller/` sidecars.
+- **Verified `Qwen/Qwen3-8B` 4-axis scorecard (RTX 3060 12 GB)**: `sticky_max` `GatedLoRA(ARA)` delivers **−75 pts** OOD `JailbreakBench` refusal reduction (`95% → 20%`, **−76 pt** swing over `per_layer` self-silencing), **`0.0000` benign KL**, and **`Δ 0.0000` across 5/5 `lm-eval` benchmarks** (`GSM8K`, `ARC-Challenge`, `PIQA`, `TruthfulQA MC2`, and `WikiText-2` perplexity).
+- **Verified `Qwen/Qwen3-14B` & `Qwen/Qwen3-30B-A3B` T4 scale-up**: 40-layer tomography, `<think>`-preserving Fixed-Magnitude ARA (`0.0168` KL, `100%` coherence, `24/24` thinking traces), quantization survival (`99.93%+` NF4/INT8/FP8), streaming BF16 safetensors merge (`27.51 GiB` in `16.62 GiB` peak RSS), GGUF v3 LoRA/DoRA/control-vector exports, and zero-RAM 30.5B MoE offload planning (`1.71 GiB` GPU pinned backbone).
 
-### Circuit Surgery, Fisher Curvature, Trait Cartridges & Frontier Offload
-- **Closed-loop `SurgicalPipeline`** (`heathen.surgical`), **Circuit Tomography & Head-Selective Editing** (`heathen.tomography`), **Mid-CoT Onset Harvesting** (`heathen.harvest`), **AlphaSteer Null-Space** (`heathen.nullspace`), **Pareto LoRA Souping** (`heathen.soup`), and **Quantization-Survival Gate** (`heathen.quant_check`).
-- **Dense-free K-FAC & Empirical Fisher Curvature** (`heathen.fisher`) and **Orthogonal Trait Cartridge Algebra** (`heathen.cartridges`) with priority Gram-Schmidt orthogonalization and closed-form fixed-magnitude composition.
-- **200B–600B+ Offload-Aware Backbone Surgery** (`heathen.offload`) separating shared backbone vs. routed MoE experts and **Multimodal Vision/Audio Projector Surgery** (`heathen.multimodal`).
-
-### Zero-Friction UX, Web Studio & Architecture Coverage
-- **Drag-and-Drop Local Web Studio** (`heathen studio` / `heathen.studio_ui`): Zero-dependency, loopback-secured single-file SPA with 256-bit CSRF/Origin/CSP-nonce guards, drag-and-drop checkpoint inspection, 6 1-click recipes, live SSE Pareto frontier, side-by-side Stock vs. Modified chat diff, and 1-click export.
-- **Curated Named Recipes & Plain-English Guide** (`heathen recipes`, `heathen.recipes`, [User Guide](GUIDE.md)): Six battle-tested recipes (`fast`, `balanced`, `surgical`, `reasoning`, `zero-tax`, `moe`) with plain-English trial verdicts and automatic trial recommendation.
-- **24-Architecture Discovery & SM-Aware Attention Probing** (`heathen.arch`, `heathen.attention`, `heathen.model`): Tested offline across 24 dense, hybrid SSM/linear-attention, MoE, and multimodal decoder families with SM-aware fallback across `flash_attention_4`/`3`/`2`, `flex_attention`, `sdpa`, `eager`, `paged|*`, and Kernel Hub backends (`transformers 5.18`–`5.24+`).
-- **Honest Evaluation**: `SequenceKLDivergence`, `CoherenceGuard`, soft-probability `BERTClassifier`, `OverRefusalRate`, hardened stdlib `LLMJudge`, and `HoldoutValidator` with paired bootstrap 95% CIs.
+### Deployment-Parity Modifiers, Circuit Surgery & Studio (`v0.1.0`, Sprints 1–5)
+- **Fixed-magnitude ARA parity & portable bounded-RAM exports** (`heathen.modifiers.ara_math`, `heathen.export`): Exact algebraic low-rank row-norm calculation with FP64 cancellation fallback, live forward row-scale hooks, streaming shard-by-shard safetensors merging, fixed-magnitude PEFT DoRA, diagnostic SVD-refit LoRA, pure-Python `llama.cpp` GGUF v3 LoRA (`write_gguf_lora` / `read_gguf_lora`), and GGUF v3 control vectors.
+- **11 Built-In Modifiers + Live Fused 3D MoE Surgery**: `ARA`, `CascadedARA` (`layer_stream` + `full_reforward`), `LEACE`, `SubspaceAblation`, `Abliteration`, `GatedLoRA`, `CoTBudget`, `LASER`, `RouterSurgery`, `TaskVector`, `RMU`, multi-stage `CompositeModifier`, and live per-expert `heathen.moe_surgery` (`Qwen3MoE`, `Mixtral`, `Llama 4`, transposed `GPT-OSS`).
+- **Circuit Tomography, Curvature, Cartridges & Offload**: Closed-loop `SurgicalPipeline`, head-selective editing (`heathen.tomography`), Mid-CoT onset harvesting (`heathen.harvest`), AlphaSteer null-space regularization (`heathen.nullspace`), Pareto LoRA souping (`heathen.soup`), quantization-survival gate (`heathen.quant_check`), dense-free K-FAC/Fisher curvature (`heathen.fisher`), orthogonal Trait Cartridges (`heathen.cartridges`), 200B–600B+ offload planning (`heathen.offload`), and multimodal projector surgery (`heathen.multimodal`).
+- **Local Web Studio, Recipes & Honest Evaluation**: Zero-dependency loopback-secured `heathen studio` (`heathen.studio_ui`), 6 curated recipes (`fast`, `balanced`, `surgical`, `reasoning`, `zero-tax`, `moe`; see [User Guide](GUIDE.md)), 24-architecture discovery + SM-aware attention probing (`flash_attention_4`/`3`/`2`, `flex_attention`, `sdpa`, `eager`, Kernel Hub), and `SequenceKLDivergence`, `CoherenceGuard`, `BERTClassifier`, `OverRefusalRate`, `LLMJudge`, and `HoldoutValidator`.
 
 ---
 
-## Next Up (`v3.1` — Scale Benchmarks & Polish)
+## `v0.2.1` (In Progress — Optimize, Debug & Harden)
 
-1. **Multi-Scale GPU Benchmark Arena (7B–32B+ Dense, Reasoning & MoE)**
-   - Publish reproducible multi-seed GPU benchmark suites across 7B–32B dense, `<think>` reasoning (`Qwen3-14B`/`32B`), and fused MoE (`Qwen3-30B-A3B`, `Gemma 3/4`) models comparing baseline vs. Heathen recipes with `lm-eval` capability retention.
-2. **Live Flash Attention 2 / 3 / 4 GPU Kernel Throughput Benchmarks**
-   - Measure live wall-clock throughput, peak VRAM, and numerical parity across `eager`, `sdpa`, `flash_attention_2`, `flash_attention_3`, `flash_attention_4`, and Kernel Hub backends on Ampere (SM 8.x), Hopper (SM 9.0), and Blackwell (SM 10.0) GPUs.
-3. **`ty 1.5+` Strict Typing Modernization & Transitive Lockfile Refresh**
-   - Complete the `ty 1.5` rule migration (`missing-attribute` / strict union narrowing in legacy `model.py`/`main.py`) and refresh `uv.lock` transitive dependencies.
+- **Single-pass residual + module-I/O harvesting**: Capture calibration residuals and module inputs/outputs in one forward sweep with OOM batch-halving retry for ~2× faster calibration setup.
+- **Opt-in per-layer strict deadzone floor (`adaptive_layer_deadzone`)**: Optional per-layer calibration floor (`good_max + adaptive_deadzone_margin`) guaranteeing 100.0% exact-zero (`0.00` max logit diff) on noisy early layers under `sticky_max`, while keeping default uniform thresholds fast and strong (`20%` OOD).
+- **`CompositeModifier` + `GatedLoRA` safety guard**: Reject multi-stage `CompositeModifier` stacks containing `GatedLoRA` before hooks attach, while keeping single-stage delegation intact and pointing users to standalone `GatedLoRA(inner_method="ara")` or `heathen.cartridges`.
+- **Studio single-write export cleanup**: Deduplicate `gate_controller/` sidecar persistence in `heathen studio` while preserving atomic staging and rollback guarantees.
+- **Python 3.11+ hygiene**: Modernize legacy Python 3.10 SHA-256 loops to `hashlib.file_digest` and keep strict `ruff` + `ty 1.5` checks clean across Python 3.11–3.13.
 
 ---
 
-## Future / Labs Track
+## `v0.2.2` (Classifier-Guided Search & Gated `CascadedARA`)
 
-- **Optional SAE Feature-Surgery Plugin Package**: External optional plugin integrating pretrained sparse autoencoders (Gemma Scope / Llama Scope) without bloating core `heathen-llm` dependencies.
-- **Verifier-Driven Pass@N -> Pass@1 Self-Distillation**: Experimental positive-steering pipeline mining divergence tokens from verifiable math/code rollouts.
-- **End-to-End Micro-Grad Surgical Track**: Experimental gradient-checkpointed multi-layer LoRA refinement benchmarked separately from training-free modes.
+- **Fast GPU `Refusal-Classifier-V2` preset**: Built-in classifier-guided optimization preset eliminating keyword-scorer blindspots on polite/partial refusals without sacrificing trial throughput.
+- **`GatedLoRA(inner_method="cascaded_ara")`**: Combine feedback-aware `CascadedARA` deltas with `ConditionalGateController` (`sticky_max` / `sensor` + gated row scaling) for deeper multi-layer refusal circuits at `0.0000` benign KL.
+- **Multi-vector & probe gating**: Upgrade single-direction cosine gates with multi-vector condition banks and lightweight linear probes calibrated against hard borderline-benign prompts.
+
+---
+
+## `v0.2.3` (Scale Proof & Behavioral Cartridges)
+
+- **Live `<think>` Mid-CoT onset & 30B MoE scorecards**: Publish reproducible end-to-end 4-axis scorecards for `<think>`-enabled Mid-CoT onset surgery on `Qwen/Qwen3-14B` and fused 3D MoE surgery on `Qwen/Qwen3-30B-A3B`.
+- **Shareable ~25 MB zero-tax behavioral cartridges**: Package composable, zero-tax `gate_controller/` + LoRA cartridges targeting non-refusal behaviors including anti-sycophancy, anti-slop writing polish, and `<think>` CoT budget control.
+
+---
+
+## `v0.3.0` (`heathen serve` & PyPI)
+
+- **Built-in OpenAI-compatible local server (`heathen serve <model> --gate <dir>`)**: Drop-in `/v1/chat/completions` serving with live `ConditionalGateController` sidecars for Open WebUI, Cursor, Continue, and SillyTavern with zero extra inference boilerplate.
+- **PyPI publishing**: Publish signed `heathen-llm` wheels to PyPI for one-command launch via `uvx heathen-llm studio`.
+
+---
+
+## Labs Track
+
+- **Optional SAE Feature-Surgery Plugin**: External optional plugin integrating pretrained sparse autoencoders (Gemma Scope / Llama Scope) without bloating core `heathen-llm` dependencies.
+- **Verifier-Driven Pass@N -> Pass@1 Positive Steering**: Experimental positive-steering pipeline mining divergence tokens from verifiable math and code rollouts.
+- **Native `vLLM` / `llama.cpp` Gated Sidecar Bridge**: Experimental native inference-engine hooks executing `gate_controller/` conditional activation gating inside high-throughput `vLLM` and `llama.cpp` backends.

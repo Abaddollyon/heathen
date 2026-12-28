@@ -19,6 +19,7 @@ import torch
 from optuna import Trial
 from peft import LoraConfig, PeftModel, get_peft_model
 from pydantic import BaseModel, Field
+from torch import Tensor, nn
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from heathen.composite import (
@@ -28,12 +29,28 @@ from heathen.composite import (
 )
 from heathen.config import (
     DatasetSpecification,
+    InitOnlySettings,
     ModifierConfig,
     Settings,
     SingleDatasetSpecification,
 )
+from heathen.model import Model
 from heathen.modifier import Modifier, ModifierEntry, Serializable
+from heathen.modifiers.gated_lora import (
+    ConditionalGateController,
+    GatedLoRA,
+)
+from heathen.modifiers.gated_lora import (
+    Settings as GatedLoRASettings,
+)
+from heathen.modifiers.leace import (
+    LEACE,
+)
+from heathen.modifiers.leace import (
+    Settings as LEACESettings,
+)
 from heathen.plugin import Context
+from heathen.utils import Prompt
 
 
 def _make_settings(**overrides: Any) -> Settings:
@@ -431,6 +448,252 @@ class CompositeModifierTests(unittest.TestCase):
         ctx = Context(settings=settings, model=cast(Any, _FakeModel()))
         with self.assertRaises(ValueError):
             composite.modify_model(ctx, CompositeParameters(stages=[{}, {}]))
+
+
+def _make_tiny_model_context(seed: int = 11) -> tuple[Context, Model]:
+    torch.manual_seed(seed)
+    cfg = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        attention_bias=False,
+        mlp_bias=False,
+    )
+    base = LlamaForCausalLM(cfg).eval()
+    with torch.no_grad():
+        emb = cast(Tensor, base.model.embed_tokens.weight)
+        emb[:16, :8] = 0.0
+        emb[:16, 8:] = torch.randn(16, 8) * 0.5 + 1.5
+        emb[16:, :8] = torch.randn(16, 8) * 0.5 + 1.5
+        emb[16:, 8:] = 0.0
+    settings = InitOnlySettings(model="tiny-composite-gated", seed=seed)
+    wrapper = Model.__new__(Model)
+    wrapper.settings = settings
+    wrapper.needs_reload = False
+    wrapper._row_scales = {}
+    wrapper._original_row_norms = {}
+    wrapper._row_scale_handles = {}
+    wrapper.model = base
+    wrapper.model.config.name_or_path = "tiny-composite-gated"
+    return Context(settings, wrapper), wrapper
+
+
+def _count_all_hooks(module: nn.Module) -> int:
+    total = 0
+    for sub in module.modules():
+        total += len(sub._forward_hooks)
+        total += len(sub._forward_pre_hooks)
+    return total
+
+
+def _collect_last_token_residuals(model: nn.Module, batches: list[Tensor]) -> Tensor:
+    rows: list[Tensor] = []
+    with torch.no_grad():
+        for ids in batches:
+            out = model(input_ids=ids, output_hidden_states=True)
+            rows.append(
+                torch.stack([h[0, -1, :].cpu() for h in out.hidden_states], dim=0)
+            )
+    return torch.stack(rows, dim=0)
+
+
+class CompositeGatedLoRAGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        self._rng = torch.random.get_rng_state()
+        self.addCleanup(torch.random.set_rng_state, self._rng)
+
+    def test_single_stage_composite_with_gated_lora_is_allowed(self) -> None:
+        ctx, model = _make_tiny_model_context(seed=17)
+        good_res = _collect_last_token_residuals(
+            model.model,
+            [torch.tensor([[1, 2, 3, 4]]), torch.tensor([[5, 6, 7, 8]])],
+        )
+        bad_res = _collect_last_token_residuals(
+            model.model,
+            [torch.tensor([[17, 18, 19, 20]]), torch.tensor([[21, 22, 23, 24]])],
+        )
+        gated = GatedLoRA(
+            ctx._settings,
+            GatedLoRASettings(
+                inner_method="leace",
+                rank=1,
+                layer_start_fraction=0.0,
+                layer_end_fraction=1.0,
+            ),
+        )
+        composite = CompositeModifier(
+            [
+                ModifierEntry(
+                    modifier=gated,
+                    name=gated.modifier_name,
+                    config=ModifierConfig(
+                        plugin="heathen.modifiers.gated_lora.GatedLoRA"
+                    ),
+                )
+            ],
+            heathen_settings=ctx._settings,
+        )
+
+        prompts = [Prompt(system="", user="sample")]
+        with (
+            patch.object(ctx, "load_prompts", return_value=prompts),
+            patch.object(
+                model,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            composite.init(ctx)
+
+        self.assertIsInstance(model.model, PeftModel)
+        hooks_before_modify = _count_all_hooks(model.model)
+
+        study = optuna.create_study(direction="minimize")
+        trial = study.ask()
+        params = composite.suggest_parameters(ctx, trial)
+        composite.modify_model(ctx, params)
+
+        self.assertIsInstance(gated.controller, ConditionalGateController)
+        self.assertGreater(_count_all_hooks(model.model), hooks_before_modify)
+
+        composite.reset_model(ctx)
+        self.assertIsNone(gated.controller)
+        self.assertEqual(_count_all_hooks(model.model), hooks_before_modify)
+
+    def test_multistage_composite_with_leace_and_gated_lora_raises_without_hooks(
+        self,
+    ) -> None:
+        ctx, model = _make_tiny_model_context(seed=19)
+        leace = LEACE(ctx._settings, LEACESettings())
+        gated = GatedLoRA(ctx._settings, GatedLoRASettings(inner_method="leace"))
+        expected_msg = (
+            "GatedLoRA cannot be composed inside a multi-stage CompositeModifier "
+            "because conditional runtime hooks cannot be statically merged across "
+            "stages; run GatedLoRA as a standalone modifier (e.g. with "
+            "inner_method='ara') or compose traits with heathen.cartridges."
+        )
+
+        for entries in (
+            [
+                ModifierEntry(
+                    modifier=leace,
+                    name=leace.modifier_name,
+                    config=ModifierConfig(plugin="heathen.modifiers.leace.LEACE"),
+                ),
+                ModifierEntry(
+                    modifier=gated,
+                    name=gated.modifier_name,
+                    config=ModifierConfig(
+                        plugin="heathen.modifiers.gated_lora.GatedLoRA"
+                    ),
+                ),
+            ],
+            [
+                ModifierEntry(
+                    modifier=gated,
+                    name=gated.modifier_name,
+                    config=ModifierConfig(
+                        plugin="heathen.modifiers.gated_lora.GatedLoRA"
+                    ),
+                ),
+                ModifierEntry(
+                    modifier=leace,
+                    name=leace.modifier_name,
+                    config=ModifierConfig(plugin="heathen.modifiers.leace.LEACE"),
+                ),
+            ],
+        ):
+            composite = CompositeModifier(entries, heathen_settings=ctx._settings)
+            with self.assertRaises(ValueError) as init_exc:
+                composite.init(ctx)
+            self.assertEqual(str(init_exc.exception), expected_msg)
+            self.assertNotIsInstance(model.model, PeftModel)
+            self.assertIsNone(getattr(gated, "controller", None))
+            self.assertEqual(_count_all_hooks(model.model), 0)
+
+            with self.assertRaises(ValueError) as modify_exc:
+                composite.modify_model(ctx, CompositeParameters(stages=[{}, {}]))
+            self.assertEqual(str(modify_exc.exception), expected_msg)
+            self.assertIsNone(getattr(gated, "controller", None))
+            self.assertEqual(_count_all_hooks(model.model), 0)
+
+    def test_multistage_composite_rejects_gated_plugin_suffix_and_controller(
+        self,
+    ) -> None:
+        settings = _make_settings(seed=29)
+        ctx = Context(settings=settings, model=cast(Any, _FakeModel()))
+        s0 = _FakeStageModifier(settings, _StageSettings(), name="Stage0", lora_rank=2)
+        s1 = _FakeStageModifier(settings, _StageSettings(), name="Stage1", lora_rank=2)
+
+        by_plugin = CompositeModifier(
+            [
+                ModifierEntry(s0, "Stage0", ModifierConfig(plugin="tests.Stage0")),
+                ModifierEntry(s1, "Stage1", ModifierConfig(plugin="custom.GatedLoRA")),
+            ],
+            heathen_settings=settings,
+        )
+        with self.assertRaisesRegex(ValueError, "multi-stage CompositeModifier"):
+            by_plugin.init(ctx)
+        with self.assertRaisesRegex(ValueError, "multi-stage CompositeModifier"):
+            by_plugin.modify_model(ctx, CompositeParameters(stages=[{}, {}]))
+
+        ctrl = ConditionalGateController({0: torch.ones(4)})
+        s2 = _FakeStageModifier(settings, _StageSettings(), name="Stage2", lora_rank=2)
+        cast(Any, s2).controller = ctrl
+        by_controller = CompositeModifier(
+            [
+                ModifierEntry(s0, "Stage0", ModifierConfig(plugin="tests.Stage0")),
+                ModifierEntry(s2, "Stage2", ModifierConfig(plugin="tests.Stage2")),
+            ],
+            heathen_settings=settings,
+        )
+        with self.assertRaisesRegex(ValueError, "multi-stage CompositeModifier"):
+            by_controller.init(ctx)
+        with self.assertRaisesRegex(ValueError, "multi-stage CompositeModifier"):
+            by_controller.modify_model(ctx, CompositeParameters(stages=[{}, {}]))
+
+        # M1 regression: nested single-stage CompositeModifier wrapping a stage that dynamically
+        # attaches a ConditionalGateController during modify_model must still be caught & detached.
+        class _SneakyGatedStage(_FakeStageModifier):
+            def modify_model(self, ctx: Context, parameters: _StageParams) -> None:
+                super().modify_model(ctx, parameters)
+                cast(Any, self).controller = ConditionalGateController(
+                    {0: torch.ones(4)}
+                )
+
+        sneaky = _SneakyGatedStage(
+            settings, _StageSettings(), name="Sneaky", lora_rank=2
+        )
+        inner_comp = CompositeModifier(
+            [ModifierEntry(sneaky, "Sneaky", ModifierConfig(plugin="tests.Sneaky"))],
+            heathen_settings=settings,
+        )
+        outer_comp = CompositeModifier(
+            [
+                ModifierEntry(s0, "Stage0", ModifierConfig(plugin="tests.Stage0")),
+                ModifierEntry(
+                    inner_comp, "Inner", ModifierConfig(plugin="tests.Inner")
+                ),
+            ],
+            heathen_settings=settings,
+        )
+        with self.assertRaisesRegex(ValueError, "multi-stage CompositeModifier"):
+            outer_comp.modify_model(
+                ctx,
+                CompositeParameters(
+                    stages=[
+                        {"alpha": 1.0, "layers": 1, "mode": "fast"},
+                        {"stages": [{"alpha": 1.0, "layers": 1, "mode": "fast"}]},
+                    ]
+                ),
+            )
+        self.assertIsNone(getattr(sneaky, "controller", None))
 
 
 if __name__ == "__main__":

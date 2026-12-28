@@ -61,20 +61,25 @@ _STATIC_WEIGHT_EXPORT_STRATEGIES = frozenset(
 )
 
 
-def _find_gate_controller(modifier: Any) -> Any | None:
+def _find_gate_controller(
+    modifier: Any, _visited: set[int] | None = None
+) -> Any | None:
     """Return an active GatedLoRA controller with a `.save()` method if present."""
     if modifier is None:
         return None
+    seen = _visited if _visited is not None else set()
+    obj_id = id(modifier)
+    if obj_id in seen:
+        return None
+    seen.add(obj_id)
+
     controller = getattr(modifier, "controller", None)
     if controller is not None and callable(getattr(controller, "save", None)):
         return controller
     for entry in getattr(modifier, "entries", ()) or ():
-        sub = getattr(entry, "modifier", None)
-        sub_controller = getattr(sub, "controller", None)
-        if sub_controller is not None and callable(
-            getattr(sub_controller, "save", None)
-        ):
-            return sub_controller
+        found = _find_gate_controller(getattr(entry, "modifier", None), seen)
+        if found is not None:
+            return found
     return None
 
 

@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import unittest
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
+from torch import Tensor, nn
+from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM
 
 from heathen.batching import (
     BatchPlan,
@@ -18,6 +21,9 @@ from heathen.batching import (
     run_with_oom_retry,
     scatter_results,
 )
+from heathen.config import InitOnlySettings
+from heathen.model import Model, ModuleIO, _merge_module_io_batches
+from heathen.utils import Prompt
 
 
 class PlanBatchesTests(unittest.TestCase):
@@ -258,6 +264,510 @@ class RunWithOomRetryTests(unittest.TestCase):
         self.assertEqual(run_with_oom_retry(lambda c: c, [], batch_size=4), [])
         with self.assertRaises(ValueError):
             run_with_oom_retry(lambda c: c, [1, 2], batch_size=0)
+
+
+class _CountingTokenizer:
+    """Left-padding integer-token tokenizer that counts template and encode calls."""
+
+    pad_token_id = 0
+    eos_token_id = None
+
+    def __init__(self) -> None:
+        self.template_calls = 0
+        self.tokenize_calls = 0
+
+    def apply_chat_template(self, chats: list[Any], **_: Any) -> list[str]:
+        self.template_calls += 1
+        return [chat[-1]["content"] for chat in chats]
+
+    def __call__(self, texts: list[str], **_: Any) -> BatchEncoding:
+        self.tokenize_calls += 1
+        rows = [[int(token) for token in text.split()] for text in texts]
+        width = max(len(row) for row in rows)
+        return BatchEncoding(
+            {
+                "input_ids": torch.tensor(
+                    [[0] * (width - len(row)) + row for row in rows],
+                    dtype=torch.long,
+                ),
+                "attention_mask": torch.tensor(
+                    [[0] * (width - len(row)) + [1] * len(row) for row in rows],
+                    dtype=torch.long,
+                ),
+            }
+        )
+
+
+class _Flattened2DSharedMLP(nn.Module):
+    """MLP whose shared_expert.down_proj runs on flattened 2D (B * S, I) tensors."""
+
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.shared_expert = nn.Module()
+        self.shared_expert.down_proj = nn.Linear(
+            intermediate_size, hidden_size, bias=False
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch_size, seq_len, _ = x.shape
+        hidden = torch.nn.functional.silu(self.up_proj(x))
+        flat = hidden.reshape(batch_size * seq_len, -1)
+        down_proj = cast(nn.Linear, self.shared_expert.down_proj)
+        return down_proj(flat).reshape(batch_size, seq_len, -1)
+
+
+class _ExpertProj(nn.Module):
+    def __init__(self, intermediate_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+
+class _HeterogeneousMoEMLP(nn.Module):
+    """MoE MLP exercising 3D, sparse batch-conditional, and packed 2D routed experts."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        short_seq_threshold: int = 4,
+    ) -> None:
+        super().__init__()
+        self.short_seq_threshold = short_seq_threshold
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.experts = nn.ModuleList(
+            [_ExpertProj(intermediate_size, hidden_size) for _ in range(4)]
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch_size, seq_len, _ = x.shape
+        hidden = torch.nn.functional.silu(self.up_proj(x))
+        expert0 = cast(_ExpertProj, self.experts[0])
+        out = expert0.down_proj(hidden)
+
+        # Expert 1 fires only on short-sequence batches; Expert 2 only on long batches.
+        if seq_len <= self.short_seq_threshold:
+            expert1 = cast(_ExpertProj, self.experts[1])
+            out = out + 0.5 * expert1.down_proj(hidden)
+        else:
+            expert2 = cast(_ExpertProj, self.experts[2])
+            out = out + 0.5 * expert2.down_proj(hidden)
+
+        # Expert 3 receives packed 2D routed rows (row count != B * S), which must be ignored.
+        flat = hidden.reshape(batch_size * seq_len, -1)
+        if flat.shape[0] > 1:
+            expert3 = cast(_ExpertProj, self.experts[3])
+            routed = expert3.down_proj(flat[:-1])
+            out = out.clone()
+            out.reshape(batch_size * seq_len, -1)[:-1] += 0.05 * routed
+        return out
+
+
+def _make_tiny_model(
+    *,
+    batch_size: int = 3,
+    num_layers: int = 2,
+    hidden_size: int = 16,
+    intermediate_size: int = 24,
+    seed: int = 11,
+    offload_outputs_to_cpu: bool = False,
+) -> tuple[Model, _CountingTokenizer]:
+    torch.manual_seed(seed)
+    tokenizer = _CountingTokenizer()
+    model = Model.__new__(Model)
+    model.settings = InitOnlySettings(
+        model="tiny-batching-test",
+        seed=seed,
+        batch_size=batch_size,
+        offload_outputs_to_cpu=offload_outputs_to_cpu,
+    )
+    model.needs_reload = False
+    model.supports_system_role = True
+    model.tokenizer = cast(Any, tokenizer)
+    model.processor = None
+    model._row_scales = {}
+    model._original_row_norms = {}
+    model._row_scale_handles = {}
+    model.model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=64,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_hidden_layers=num_layers,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            initializer_range=0.2,
+            bos_token_id=None,
+            eos_token_id=None,
+            pad_token_id=0,
+        )
+    ).eval()
+    model.model.config.name_or_path = "tiny-batching-test"
+    return model, tokenizer
+
+
+def _make_prompts(lengths: list[int], seed: int = 19) -> list[Prompt]:
+    gen = torch.Generator().manual_seed(seed)
+    prompts: list[Prompt] = []
+    for length in lengths:
+        toks = torch.randint(1, 60, (length,), generator=gen).tolist()
+        prompts.append(Prompt(system="", user=" ".join(str(t) for t in toks)))
+    return prompts
+
+
+def _target_module_hook_count(model: Model) -> int:
+    return sum(
+        len(mod._forward_hooks) + len(mod._forward_pre_hooks)
+        for layer_idx in range(len(model.get_layers()))
+        for mods in model.get_layer_modules(layer_idx).values()
+        for mod in mods
+    )
+
+
+def _assert_module_io_equal(
+    test_case: unittest.TestCase,
+    actual: ModuleIO,
+    expected: ModuleIO,
+) -> None:
+    test_case.assertEqual(len(actual), len(expected))
+    for layer_idx, (act_layer, exp_layer) in enumerate(
+        zip(actual, expected, strict=True)
+    ):
+        test_case.assertEqual(
+            act_layer.keys(), exp_layer.keys(), f"layer {layer_idx} components"
+        )
+        for comp, exp_map in exp_layer.items():
+            act_map = act_layer[comp]
+            test_case.assertEqual(
+                act_map.keys(),
+                exp_map.keys(),
+                f"layer {layer_idx} component {comp} module indices",
+            )
+            for mod_idx, (exp_in, exp_out) in exp_map.items():
+                act_in, act_out = act_map[mod_idx]
+                test_case.assertTrue(
+                    torch.equal(act_in, exp_in),
+                    f"input mismatch at layer {layer_idx} {comp}[{mod_idx}]",
+                )
+                test_case.assertTrue(
+                    torch.equal(act_out, exp_out),
+                    f"output mismatch at layer {layer_idx} {comp}[{mod_idx}]",
+                )
+
+
+class ModelModuleIOAndFusedHarvestTests(unittest.TestCase):
+    def test_merge_module_io_batches_helper_handles_empty_and_heterogeneous_moe(
+        self,
+    ) -> None:
+        self.assertEqual(_merge_module_io_batches(3, []), [{}, {}, {}])
+
+        x0 = torch.tensor([[1.0, 2.0]])
+        y0 = torch.tensor([[3.0, 4.0]])
+        x1 = torch.tensor([[5.0, 6.0], [7.0, 8.0]])
+        y1 = torch.tensor([[9.0, 10.0], [11.0, 12.0]])
+        x2 = torch.tensor([[13.0, 14.0]])
+        y2 = torch.tensor([[15.0, 16.0]])
+
+        batch0: ModuleIO = [
+            {"attn.o_proj": {0: (x0, y0)}, "mlp.down_proj": {0: (x0, y0)}},
+            {},
+        ]
+        batch1: ModuleIO = [
+            {"attn.o_proj": {0: (x1, y1)}, "mlp.down_proj": {2: (x2, y2)}},
+            {"mlp.down_proj": {}},
+        ]
+        merged = _merge_module_io_batches(2, [batch0, batch1])
+
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(
+            torch.equal(merged[0]["attn.o_proj"][0][0], torch.cat([x0, x1], dim=0))
+        )
+        self.assertTrue(
+            torch.equal(merged[0]["attn.o_proj"][0][1], torch.cat([y0, y1], dim=0))
+        )
+        self.assertEqual(set(merged[0]["mlp.down_proj"].keys()), {0, 2})
+        self.assertTrue(torch.equal(merged[0]["mlp.down_proj"][0][0], x0))
+        self.assertTrue(torch.equal(merged[0]["mlp.down_proj"][2][1], y2))
+        self.assertEqual(merged[1], {"mlp.down_proj": {}})
+
+    def test_get_module_io_tokenizes_once_per_batch_and_handles_empty_prompts(
+        self,
+    ) -> None:
+        model, tokenizer = _make_tiny_model(batch_size=3, num_layers=2)
+        prompts = _make_prompts([3, 5, 4])
+
+        with patch.object(
+            model.model, "generate", wraps=model.model.generate
+        ) as gen_spy:
+            self.assertEqual(model.get_module_io([]), [{}, {}])
+            self.assertEqual(model.get_module_io_batched([]), [{}, {}])
+            self.assertEqual(gen_spy.call_count, 0)
+            self.assertEqual(tokenizer.template_calls, 0)
+            self.assertEqual(tokenizer.tokenize_calls, 0)
+
+            io = model.get_module_io(prompts)
+
+        self.assertEqual(gen_spy.call_count, 1)
+        self.assertEqual(tokenizer.template_calls, 1)
+        self.assertEqual(tokenizer.tokenize_calls, 1)
+        self.assertEqual(_target_module_hook_count(model), 0)
+        self.assertEqual(len(io), 2)
+        for layer_idx in range(2):
+            self.assertEqual(tuple(io[layer_idx]["attn.o_proj"][0][0].shape), (3, 16))
+            self.assertEqual(tuple(io[layer_idx]["mlp.down_proj"][0][0].shape), (3, 24))
+
+    def test_get_module_io_batched_recovers_from_cuda_oom(self) -> None:
+        prompts = _make_prompts([4, 3, 5, 4, 6, 3, 5, 4], seed=31)
+        ref_model, _ = _make_tiny_model(batch_size=2, num_layers=2, seed=17)
+        expected_io = ref_model.get_module_io_batched(prompts)
+
+        model, _ = _make_tiny_model(batch_size=8, num_layers=2, seed=17)
+        seen_batch_sizes: list[int] = []
+        orig_generate = cast(Any, model.model.generate)
+
+        def oom_above_two(*args: Any, **kwargs: Any) -> Any:
+            batch_n = int(cast(Tensor, kwargs["input_ids"]).shape[0])
+            seen_batch_sizes.append(batch_n)
+            if batch_n > 2:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+            return orig_generate(*args, **kwargs)
+
+        with (
+            patch.object(model.model, "generate", side_effect=oom_above_two),
+            patch("heathen.model.empty_cache") as empty_cache_mock,
+        ):
+            recovered_io = model.get_module_io_batched(prompts)
+
+        # 8 -> OOM -> 4 -> OOM -> 2, 2, 2, 2
+        self.assertEqual(seen_batch_sizes, [8, 4, 2, 2, 2, 2])
+        self.assertEqual(empty_cache_mock.call_count, 2)
+        self.assertEqual(_target_module_hook_count(model), 0)
+        _assert_module_io_equal(self, recovered_io, expected_io)
+
+    def test_get_residuals_and_module_io_batched_single_pass_and_exact_parity(
+        self,
+    ) -> None:
+        prompts = _make_prompts([3, 6, 4, 7, 3, 5, 4], seed=41)
+        for quantile in (1.0, 0.9):
+            for offload in (False, True):
+                with self.subTest(quantile=quantile, offload=offload):
+                    model, tokenizer = _make_tiny_model(
+                        batch_size=3,
+                        num_layers=2,
+                        seed=23,
+                        offload_outputs_to_cpu=offload,
+                    )
+                    with (
+                        patch.object(
+                            model.model, "generate", wraps=model.model.generate
+                        ) as gen_spy,
+                        patch.object(
+                            model.model, "forward", wraps=model.model.forward
+                        ) as fwd_spy,
+                    ):
+                        ref_residuals = model.get_residuals_batched(
+                            prompts, winsorization_quantile=quantile
+                        )
+                        ref_io = model.get_module_io_batched(prompts)
+                        separate_gen_calls = gen_spy.call_count
+                        separate_fwd_calls = fwd_spy.call_count
+                        separate_tok_calls = tokenizer.tokenize_calls
+
+                        gen_spy.reset_mock()
+                        fwd_spy.reset_mock()
+                        tokenizer.template_calls = 0
+                        tokenizer.tokenize_calls = 0
+
+                        fused_residuals, fused_io = (
+                            model.get_residuals_and_module_io_batched(
+                                prompts, winsorization_quantile=quantile
+                            )
+                        )
+                        fused_gen_calls = gen_spy.call_count
+                        fused_fwd_calls = fwd_spy.call_count
+                        fused_tok_calls = tokenizer.tokenize_calls
+
+                    # 7 prompts at batch_size=3 -> 3 batches fused vs 6 batches separate.
+                    self.assertEqual(separate_gen_calls, 6)
+                    self.assertEqual(separate_fwd_calls, 6)
+                    self.assertEqual(separate_tok_calls, 6)
+                    self.assertEqual(fused_gen_calls, 3)
+                    self.assertEqual(fused_fwd_calls, 3)
+                    self.assertEqual(fused_tok_calls, 3)
+                    self.assertEqual(tokenizer.template_calls, 3)
+                    self.assertEqual(_target_module_hook_count(model), 0)
+
+                    self.assertTrue(torch.equal(fused_residuals, ref_residuals))
+                    _assert_module_io_equal(self, fused_io, ref_io)
+
+        # Verify winsorization_quantile=0.9 actually clamps extremes compared to 1.0.
+        model, _ = _make_tiny_model(batch_size=3, num_layers=2, seed=23)
+        raw_res, _ = model.get_residuals_and_module_io_batched(
+            prompts, winsorization_quantile=1.0
+        )
+        win_res, _ = model.get_residuals_and_module_io_batched(
+            prompts, winsorization_quantile=0.9
+        )
+        self.assertLess(win_res.abs().max().item(), raw_res.abs().max().item())
+
+    def test_get_residuals_and_module_io_batched_2d_shared_and_heterogeneous_moe(
+        self,
+    ) -> None:
+        model, tokenizer = _make_tiny_model(
+            batch_size=3,
+            num_layers=2,
+            hidden_size=16,
+            intermediate_size=24,
+            seed=53,
+        )
+        layers = model.get_layers()
+        torch.manual_seed(59)
+        cast(Any, layers[0]).mlp = _Flattened2DSharedMLP(16, 24).eval()
+        cast(Any, layers[1]).mlp = _HeterogeneousMoEMLP(
+            16, 24, short_seq_threshold=4
+        ).eval()
+
+        # Batch 0 has max length 4 (fires expert 1 only); Batch 1 has max length 7 (fires expert 2 only).
+        prompts = _make_prompts([3, 4, 3, 6, 7, 6], seed=61)
+
+        with patch.object(
+            model.model, "generate", wraps=model.model.generate
+        ) as gen_spy:
+            ref_res = model.get_residuals_batched(prompts, winsorization_quantile=0.9)
+            ref_io = model.get_module_io_batched(prompts)
+            self.assertEqual(gen_spy.call_count, 4)
+
+            gen_spy.reset_mock()
+            tokenizer.tokenize_calls = 0
+            fused_res, fused_io = model.get_residuals_and_module_io_batched(
+                prompts, winsorization_quantile=0.9
+            )
+            self.assertEqual(gen_spy.call_count, 2)
+            self.assertEqual(tokenizer.tokenize_calls, 2)
+
+        self.assertEqual(_target_module_hook_count(model), 0)
+        self.assertTrue(torch.equal(fused_res, ref_res))
+        _assert_module_io_equal(self, fused_io, ref_io)
+
+        # Layer 0: 2D flattened shared expert unpacked across all 6 prompts.
+        self.assertEqual(
+            tuple(fused_io[0]["mlp.down_proj"][0][0].shape),
+            (6, 24),
+        )
+        self.assertEqual(
+            tuple(fused_io[0]["mlp.down_proj"][0][1].shape),
+            (6, 16),
+        )
+
+        # Layer 1: expert 0 always fires (6), expert 1 batch 0 only (3), expert 2 batch 1 only (3),
+        # expert 3 (packed 2D routed rows != B * S) is skipped.
+        self.assertEqual(set(fused_io[1]["mlp.down_proj"].keys()), {0, 1, 2})
+        self.assertEqual(tuple(fused_io[1]["mlp.down_proj"][0][0].shape), (6, 24))
+        self.assertEqual(tuple(fused_io[1]["mlp.down_proj"][1][0].shape), (3, 24))
+        self.assertEqual(tuple(fused_io[1]["mlp.down_proj"][2][0].shape), (3, 24))
+
+    def test_get_residuals_and_module_io_batched_oom_recovery_and_exception_cleanup(
+        self,
+    ) -> None:
+        prompts = _make_prompts([4, 3, 5, 4, 6, 3, 5, 4], seed=71)
+        ref_model, _ = _make_tiny_model(batch_size=2, num_layers=2, seed=73)
+        ref_res, ref_io = ref_model.get_residuals_and_module_io_batched(
+            prompts, winsorization_quantile=0.9
+        )
+
+        # Part A: simulated OOM inside layer 1 forward (after layer 0 hooks already fired).
+        oom_model, _ = _make_tiny_model(batch_size=8, num_layers=2, seed=73)
+        seen_batch_sizes: list[int] = []
+
+        def oom_in_layer1(
+            _mod: nn.Module,
+            inputs: tuple[Tensor, ...],
+            _output: Tensor,
+        ) -> None:
+            batch_n = int(inputs[0].shape[0])
+            seen_batch_sizes.append(batch_n)
+            if batch_n > 2:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 1.50 GiB")
+
+        layer1_down = cast(Any, oom_model.get_layers()[1]).mlp.down_proj
+        oom_handle = layer1_down.register_forward_hook(oom_in_layer1)
+        try:
+            with patch("heathen.model.empty_cache") as empty_cache_mock:
+                got_res, got_io = oom_model.get_residuals_and_module_io_batched(
+                    prompts, winsorization_quantile=0.9
+                )
+        finally:
+            oom_handle.remove()
+
+        self.assertEqual(seen_batch_sizes, [8, 4, 2, 2, 2, 2])
+        self.assertEqual(empty_cache_mock.call_count, 2)
+        self.assertEqual(_target_module_hook_count(oom_model), 0)
+        self.assertTrue(torch.equal(got_res, ref_res))
+        _assert_module_io_equal(self, got_io, ref_io)
+
+        # Part B: non-OOM exception propagates immediately and cleans up all hooks.
+        err_model, _ = _make_tiny_model(batch_size=4, num_layers=2, seed=73)
+
+        def explode(
+            _mod: nn.Module,
+            _inputs: tuple[Tensor, ...],
+            _output: Tensor,
+        ) -> None:
+            raise RuntimeError("synthetic forward explosion")
+
+        err_target = cast(Any, err_model.get_layers()[1]).mlp.down_proj
+        err_handle = err_target.register_forward_hook(explode)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "synthetic forward explosion"):
+                err_model.get_residuals_and_module_io_batched(prompts[:4])
+            # Only the test's own err_handle should remain on err_model's target modules.
+            self.assertEqual(_target_module_hook_count(err_model), 1)
+
+            with self.assertRaisesRegex(RuntimeError, "synthetic forward explosion"):
+                err_model.get_module_io_batched(prompts[:4])
+            self.assertEqual(_target_module_hook_count(err_model), 1)
+        finally:
+            err_handle.remove()
+
+        self.assertEqual(_target_module_hook_count(err_model), 0)
+
+    def test_empty_prompts_and_subclass_override_safety(self) -> None:
+        # M5 regression: explicit ValueError on empty prompts for fused harvest methods.
+        model, _ = _make_tiny_model(batch_size=3, num_layers=2, seed=81)
+        with self.assertRaisesRegex(ValueError, "prompts must not be empty"):
+            model.get_residuals_and_module_io([])
+        with self.assertRaisesRegex(ValueError, "prompts must not be empty"):
+            model.get_residuals_and_module_io_batched([])
+
+        # M2 regression: subclass overriding generate / get_module_io_batched is honored.
+        prompts = _make_prompts([3, 4], seed=82)
+        gen_calls: list[int] = []
+
+        class _GenSubclass(Model):
+            def generate(self, prompts: list[Prompt], **kwargs: Any) -> Any:
+                gen_calls.append(len(prompts))
+                return super().generate(prompts, **kwargs)
+
+        sub_model, _ = _make_tiny_model(batch_size=2, num_layers=2, seed=81)
+        sub_model.__class__ = _GenSubclass
+        sub_model.get_module_io(prompts)
+        sub_model.get_residuals_and_module_io(prompts)
+        self.assertEqual(gen_calls, [2, 2])
+
+        io_override_calls: list[int] = []
+        orig_io_batched = model.get_module_io_batched
+
+        def custom_io_batched(ps: list[Prompt]) -> Any:
+            io_override_calls.append(len(ps))
+            return orig_io_batched(ps)
+
+        with patch.object(
+            model, "get_module_io_batched", side_effect=custom_io_batched
+        ):
+            res, io_out = model.get_residuals_and_module_io_batched(prompts)
+        self.assertEqual(io_override_calls, [2])
+        self.assertEqual(res.shape[0], 2)
+        self.assertEqual(len(io_out), 2)
 
 
 if __name__ == "__main__":

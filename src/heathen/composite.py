@@ -164,6 +164,77 @@ def _is_peft_wrapped(model: Any) -> bool:
     return bool(getattr(model, "_is_peft_wrapped", False))
 
 
+_GATED_LORA_COMPOSITION_ERROR = (
+    "GatedLoRA cannot be composed inside a multi-stage CompositeModifier because "
+    "conditional runtime hooks cannot be statically merged across stages; run "
+    "GatedLoRA as a standalone modifier (e.g. with inner_method='ara') or compose "
+    "traits with heathen.cartridges."
+)
+
+
+def _is_gated_modifier(
+    modifier: Any, plugin: str = "", _visited: set[int] | None = None
+) -> bool:
+    from .modifiers.gated_lora import ConditionalGateController, GatedLoRA
+
+    if plugin == "GatedLoRA" or plugin.endswith(".GatedLoRA"):
+        return True
+    if modifier is None:
+        return False
+    seen = _visited if _visited is not None else set()
+    obj_id = id(modifier)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+
+    if isinstance(modifier, GatedLoRA):
+        return True
+    if isinstance(getattr(modifier, "controller", None), ConditionalGateController):
+        return True
+    nested_entries = getattr(modifier, "entries", None)
+    if isinstance(nested_entries, Sequence) and not isinstance(
+        nested_entries, (str, bytes)
+    ):
+        return any(
+            _is_gated_modifier(
+                getattr(sub, "modifier", None),
+                str(getattr(getattr(sub, "config", None), "plugin", "") or ""),
+                seen,
+            )
+            for sub in nested_entries
+        )
+    return False
+
+
+def _iter_attached_gate_controllers(
+    modifier: Any, _visited: set[int] | None = None
+) -> list[tuple[Any, Any]]:
+    """Recursively yield ``(owner_modifier, controller)`` pairs for attached gate controllers."""
+    from .modifiers.gated_lora import ConditionalGateController
+
+    if modifier is None:
+        return []
+    seen = _visited if _visited is not None else set()
+    obj_id = id(modifier)
+    if obj_id in seen:
+        return []
+    seen.add(obj_id)
+
+    found: list[tuple[Any, Any]] = []
+    controller = getattr(modifier, "controller", None)
+    if isinstance(controller, ConditionalGateController):
+        found.append((modifier, controller))
+    nested_entries = getattr(modifier, "entries", None)
+    if isinstance(nested_entries, Sequence) and not isinstance(
+        nested_entries, (str, bytes)
+    ):
+        for sub in nested_entries:
+            found.extend(
+                _iter_attached_gate_controllers(getattr(sub, "modifier", None), seen)
+            )
+    return found
+
+
 class _DeferredLoraModelProxy:
     """Intercepts ``apply_lora`` during multi-stage ``init()`` to avoid double-wrapping PEFT."""
 
@@ -248,7 +319,34 @@ class CompositeModifier(Modifier[CompositeParameters]):
     def stage_prefix(index: int) -> str:
         return f"m{index}"
 
+    def _validate_multistage_entries(self) -> None:
+        if len(self.entries) <= 1:
+            return
+        for entry in self.entries:
+            plugin = getattr(getattr(entry, "config", None), "plugin", "") or ""
+            if _is_gated_modifier(entry.modifier, str(plugin)):
+                raise ValueError(_GATED_LORA_COMPOSITION_ERROR)
+
+    @staticmethod
+    def _reject_attached_gate_controller(
+        entry: ModifierEntry,
+        model: Any,
+        lora_modules: list[tuple[str, Any]],
+    ) -> None:
+        attached = _iter_attached_gate_controllers(entry.modifier)
+        if not attached:
+            return
+        for owner, controller in attached:
+            controller.detach()
+            owner.controller = None
+        if lora_modules:
+            CompositeModifier._zero_stage_state(model, lora_modules)
+        elif hasattr(model, "clear_row_scales"):
+            model.clear_row_scales()
+        raise ValueError(_GATED_LORA_COMPOSITION_ERROR)
+
     def init(self, ctx: Context) -> None:
+        self._validate_multistage_entries()
         model = ctx.get_model()
         already_peft = _is_peft_wrapped(model)
         model_proxy = _DeferredLoraModelProxy(model)
@@ -256,6 +354,10 @@ class CompositeModifier(Modifier[CompositeParameters]):
 
         for entry in self.entries:
             entry.modifier.init(proxy_ctx)
+            if len(self.entries) > 1:
+                self._reject_attached_gate_controller(
+                    entry, model, self._iter_lora_modules(model)
+                )
 
         if model_proxy.requested_ranks:
             target_rank = sum(model_proxy.requested_ranks)
@@ -312,6 +414,8 @@ class CompositeModifier(Modifier[CompositeParameters]):
             self.entries[0].modifier.modify_model(ctx, stage_params)
             return
 
+        self._validate_multistage_entries()
+
         model = ctx.get_model()
         lora_modules = self._iter_lora_modules(model)
         if not lora_modules:
@@ -319,6 +423,7 @@ class CompositeModifier(Modifier[CompositeParameters]):
             for entry, stage_dict in zip(self.entries, parameters.stages, strict=True):
                 stage_params = entry.modifier.parameters_class.from_dict(stage_dict)
                 entry.modifier.modify_model(ctx, stage_params)
+                self._reject_attached_gate_controller(entry, model, lora_modules)
             return
 
         # Capture each stage's LoRA factors and row-magnitude intent cleanly, then
@@ -334,6 +439,7 @@ class CompositeModifier(Modifier[CompositeParameters]):
                 self._zero_stage_state(model, lora_modules)
             stage_params = entry.modifier.parameters_class.from_dict(stage_dict)
             entry.modifier.modify_model(ctx, stage_params)
+            self._reject_attached_gate_controller(entry, model, lora_modules)
 
             orig_norm_map = getattr(model, "_original_row_norms", {})
             for name, mod in lora_modules:

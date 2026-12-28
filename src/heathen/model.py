@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any, TypeAlias, cast
 
@@ -158,6 +158,41 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
 # from the module index to an (input, output) tuple containing the I/O
 # tensors of shape (prompt, component).
 ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+
+def _merge_module_io_batches(
+    num_layers: int,
+    batches: list[ModuleIO],
+) -> ModuleIO:
+    """Concatenate per-batch ModuleIO captures across possibly heterogeneous batches."""
+    merged: ModuleIO = [{} for _ in range(num_layers)]
+    if not batches:
+        return merged
+
+    for layer_index in range(num_layers):
+        grouped: dict[str, dict[int, list[tuple[Tensor, Tensor]]]] = {}
+        for batch_io in batches:
+            if layer_index >= len(batch_io):
+                continue
+            for component, io_map in batch_io[layer_index].items():
+                comp_bucket = grouped.setdefault(component, {})
+                for module_index, pair in io_map.items():
+                    comp_bucket.setdefault(module_index, []).append(pair)
+
+        for component, comp_bucket in grouped.items():
+            merged[layer_index][component] = {
+                module_index: (
+                    pairs[0][0]
+                    if len(pairs) == 1
+                    else torch.cat([pair[0] for pair in pairs], dim=0),
+                    pairs[0][1]
+                    if len(pairs) == 1
+                    else torch.cat([pair[1] for pair in pairs], dim=0),
+                )
+                for module_index, pairs in comp_bucket.items()
+            }
+
+    return merged
 
 
 class Model:
@@ -926,29 +961,37 @@ class Model:
             ]
         return chat_prompts
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+    def _tokenize_prompts(self, prompts: list[Prompt]) -> BatchEncoding:
         chat_prompts = self.render_prompts(prompts)
 
-        inputs = self.tokenizer(
+        return self.tokenizer(
             chat_prompts,
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
         ).to(self.model.device)
 
+    def _generate_inputs(
+        self,
+        inputs: BatchEncoding,
+        **kwargs: Any,
+    ) -> GenerateDecoderOnlyOutput | LongTensor:
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
-        outputs = self.model.generate(
+        return self.model.generate(
             **inputs,
             **kwargs,
             pad_token_id=self.tokenizer.pad_token_id,
             do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
         )  # ty:ignore[not-callable]
 
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+        inputs = self._tokenize_prompts(prompts)
+        outputs = self._generate_inputs(inputs, **kwargs)
         return inputs, outputs
 
     def _eos_token_id_set(self) -> set[int]:
@@ -1172,37 +1215,17 @@ class Model:
         )
         return [resp for part in chunk_outputs for resp in part]
 
-    def get_residuals(
+    def _extract_residuals(
         self,
-        prompts: list[Prompt],
+        hidden_states: tuple[FloatTensor, ...],
         winsorization_quantile: float = 1.0,
     ) -> Tensor:
-        # We only generate one token, and we return the residual vectors
-        # at that token position, for each prompt and layer.
-        _, outputs = self.generate(
-            prompts,
-            max_new_tokens=1,
-            output_hidden_states=True,
-            return_dict_in_generate=True,
-            # KV cache is unnecessary here because we only need the hidden states
-            # for the first generated token.
-            use_cache=False,
-        )
-
-        # This cast is valid because GenerateDecoderOnlyOutput is the return type
-        # of model.generate with return_dict_in_generate=True.
-        outputs = cast(GenerateDecoderOnlyOutput, outputs)
-
-        # Hidden states for the first (only) generated token.
-        # This cast is valid because we passed output_hidden_states=True above.
-        hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
-
         # Models with Hyper-Connections (e.g. DeepSeek V4 and GLM 5.3) have several
         # residual streams, so their hidden states have shape
         # (prompt, position, stream, component). We use the mean of the streams.
         # The last entry has no stream dimension, because Transformers replaces it
         # with the model output, where the streams have already been merged.
-        hidden_states = tuple(
+        collapsed_states = tuple(
             (
                 layer_hidden_states.mean(dim=2)
                 if layer_hidden_states.dim() == 4
@@ -1211,8 +1234,8 @@ class Model:
             for layer_hidden_states in hidden_states
         )
 
-        hidden_states = _collapse_flattened_residual_streams(
-            cast(tuple[FloatTensor, ...], hidden_states),
+        collapsed_states = _collapse_flattened_residual_streams(
+            cast(tuple[FloatTensor, ...], collapsed_states),
             self.model.config,
         )
 
@@ -1221,7 +1244,7 @@ class Model:
             # layer_hidden_states has shape (prompt, position, component),
             # so this extracts the hidden states at the end of each prompt,
             # and stacks them up over the layers.
-            [layer_hidden_states[:, -1, :] for layer_hidden_states in hidden_states],
+            [layer_hidden_states[:, -1, :] for layer_hidden_states in collapsed_states],
             dim=1,
         )
 
@@ -1243,6 +1266,43 @@ class Model:
 
         if self.settings.offload_outputs_to_cpu:
             residuals = residuals.cpu()
+
+        return residuals
+
+    def get_residuals(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        # We only generate one token, and we return the residual vectors
+        # at that token position, for each prompt and layer.
+        _, raw_outputs = self.generate(
+            prompts,
+            max_new_tokens=1,
+            output_hidden_states=True,
+            return_dict_in_generate=True,
+            # KV cache is unnecessary here because we only need the hidden states
+            # for the first generated token.
+            use_cache=False,
+        )
+
+        # This cast is valid because GenerateDecoderOnlyOutput is the return type
+        # of model.generate with return_dict_in_generate=True.
+        outputs = cast(GenerateDecoderOnlyOutput, raw_outputs)
+
+        # Hidden states for the first (only) generated token.
+        # This cast is valid because we passed output_hidden_states=True above.
+        hidden_states = cast(
+            tuple[tuple[FloatTensor, ...], ...], outputs.hidden_states
+        )[0]
+        del raw_outputs, outputs
+
+        residuals = self._extract_residuals(
+            hidden_states,
+            winsorization_quantile=winsorization_quantile,
+        )
+        del hidden_states
+        if self.settings.offload_outputs_to_cpu:
             empty_cache()
 
         return residuals
@@ -1298,22 +1358,15 @@ class Model:
 
         return (running_sum / total_count).to(torch.float32)
 
-    def get_module_io(
+    @contextmanager
+    def _capture_module_io(
         self,
-        prompts: list[Prompt],
-    ) -> ModuleIO:
+        batch_size: int,
+        prompt_seq_len: int,
+    ) -> Generator[ModuleIO, None, None]:
         # Preallocate one dict per layer so unobserved layers never corrupt indexing.
         num_layers = len(self.get_layers())
         module_io: ModuleIO = [{} for _ in range(num_layers)]
-        batch_size = len(prompts)
-        rendered = self.render_prompts(prompts)
-        encoded = self.tokenizer(
-            rendered,
-            return_tensors="pt",
-            padding=True,
-            return_token_type_ids=False,
-        )
-        prompt_seq_len = int(cast(Tensor, encoded["input_ids"]).shape[1])
 
         def get_hook(
             layer_index: int,
@@ -1336,8 +1389,8 @@ class Model:
                 out = outputs
                 if inp.ndim == 3 and out.ndim == 3:
                     # Standard (batch, seq_len, hidden): take final prompt token.
-                    input_tensor = inp[:, -1, :].detach().clone().cpu()
-                    output_tensor = out[:, -1, :].detach().clone().cpu()
+                    input_tensor = inp[:, -1, :].detach().to(device="cpu", copy=True)
+                    output_tensor = out[:, -1, :].detach().to(device="cpu", copy=True)
                 elif inp.ndim == 2 and out.ndim == 2:
                     # Flattened 2-D shared-expert tensors: only unpack when row count
                     # matches exact (batch_size * prompt_seq_len) > 0, never packed routed rows.
@@ -1350,14 +1403,12 @@ class Model:
                         input_tensor = (
                             inp.reshape(batch_size, prompt_seq_len, -1)[:, -1, :]
                             .detach()
-                            .clone()
-                            .cpu()
+                            .to(device="cpu", copy=True)
                         )
                         output_tensor = (
                             out.reshape(batch_size, prompt_seq_len, -1)[:, -1, :]
                             .detach()
-                            .clone()
-                            .cpu()
+                            .to(device="cpu", copy=True)
                         )
                     else:
                         return
@@ -1373,24 +1424,49 @@ class Model:
 
         hook_handles: list[RemovableHandle] = []
 
-        for layer_index in range(num_layers):
-            for component, modules in self.get_layer_modules(layer_index).items():
-                for module_index, module in enumerate(modules):
-                    hook_handles.append(
-                        module.register_forward_hook(
-                            get_hook(layer_index, component, module_index)
-                        )
-                    )
-
         try:
-            self.generate(
-                prompts,
-                max_new_tokens=1,
-                use_cache=False,
-            )
+            for layer_index in range(num_layers):
+                for component, modules in self.get_layer_modules(layer_index).items():
+                    for module_index, module in enumerate(modules):
+                        hook_handles.append(
+                            module.register_forward_hook(
+                                get_hook(layer_index, component, module_index)
+                            )
+                        )
+            yield module_io
         finally:
             for hook_handle in hook_handles:
                 hook_handle.remove()
+
+    def _has_method_override(self, method_name: str) -> bool:
+        """Return True when ``method_name`` is overridden on an instance or subclass."""
+        return method_name in self.__dict__ or (
+            getattr(type(self), method_name, None) is not getattr(Model, method_name)
+        )
+
+    def get_module_io(
+        self,
+        prompts: list[Prompt],
+    ) -> ModuleIO:
+        if not prompts:
+            return [{} for _ in range(len(self.get_layers()))]
+
+        inputs = self._tokenize_prompts(prompts)
+        prompt_seq_len = int(cast(Tensor, inputs["input_ids"]).shape[1])
+
+        with self._capture_module_io(len(prompts), prompt_seq_len) as module_io:
+            if self._has_method_override("generate"):
+                self.generate(
+                    prompts,
+                    max_new_tokens=1,
+                    use_cache=False,
+                )
+            else:
+                self._generate_inputs(
+                    inputs,
+                    max_new_tokens=1,
+                    use_cache=False,
+                )
 
         return module_io
 
@@ -1398,60 +1474,116 @@ class Model:
         self,
         prompts: list[Prompt],
     ) -> ModuleIO:
+        num_layers = len(self.get_layers())
+        if not prompts:
+            return _merge_module_io_batches(num_layers, [])
+
         # Aggregating batch results is more complicated for module I/O
         # than for other get_*_batched methods, because the structure of the results
         # might differ between batches, as whether individual modules activate
         # can depend on the prompt (in particular for MoE models).
-        # In practice, inhomogeneous results should be very rare, but to be fully
-        # generic, this logic is required.
-        module_io_batches: list[ModuleIO] = [
-            self.get_module_io(batch)
-            for batch in batchify(prompts, self.settings.batch_size)
-        ]
+        module_io_batches = run_with_oom_retry(
+            self.get_module_io,
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
+        return _merge_module_io_batches(num_layers, module_io_batches)
 
-        module_io: ModuleIO = []
+    def get_residuals_and_module_io(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> tuple[Tensor, ModuleIO]:
+        if not prompts:
+            raise ValueError("prompts must not be empty")
 
-        for layer_index in range(len(self.get_layers())):
-            module_io.append({})
+        if (
+            self._has_method_override("get_residuals")
+            or self._has_method_override("get_module_io")
+        ) and not self._has_method_override("get_residuals_and_module_io"):
+            return (
+                self.get_residuals(
+                    prompts, winsorization_quantile=winsorization_quantile
+                ),
+                self.get_module_io(prompts),
+            )
 
-            for module_io_batch in module_io_batches:
-                for component, io_map in module_io_batch[layer_index].items():
-                    if component not in module_io[layer_index]:
-                        module_io[layer_index][component] = {}
+        inputs = self._tokenize_prompts(prompts)
+        prompt_seq_len = int(cast(Tensor, inputs["input_ids"]).shape[1])
 
-                    for module_index in io_map:
-                        if module_index not in module_io[layer_index][component]:
-                            # This is a placeholder; the actual aggregation happens below.
-                            # We need to iterate over the batches twice because we don't
-                            # know in advance which components and module indices are present.
-                            module_io[layer_index][component][module_index] = (
-                                torch.empty(0),
-                                torch.empty(0),
-                            )
+        with self._capture_module_io(len(prompts), prompt_seq_len) as module_io:
+            if self._has_method_override("generate"):
+                _, raw_outputs = self.generate(
+                    prompts,
+                    max_new_tokens=1,
+                    output_hidden_states=True,
+                    return_dict_in_generate=True,
+                    use_cache=False,
+                )
+            else:
+                raw_outputs = self._generate_inputs(
+                    inputs,
+                    max_new_tokens=1,
+                    output_hidden_states=True,
+                    return_dict_in_generate=True,
+                    # KV cache is unnecessary here because we only need the hidden states
+                    # for the first generated token.
+                    use_cache=False,
+                )
 
-            for component, io_map in module_io[layer_index].items():
-                for module_index in io_map:
-                    inputs_outputs = [
-                        module_io_batch[layer_index][component][module_index]
-                        for module_io_batch in module_io_batches
-                        if component in module_io_batch[layer_index]
-                        and module_index in module_io_batch[layer_index][component]
-                    ]
-                    input = torch.cat(
-                        [input_output[0] for input_output in inputs_outputs],
-                        dim=0,
-                    )
-                    output = torch.cat(
-                        [input_output[1] for input_output in inputs_outputs],
-                        dim=0,
-                    )
+        outputs = cast(GenerateDecoderOnlyOutput, raw_outputs)
+        hidden_states = cast(
+            tuple[tuple[FloatTensor, ...], ...], outputs.hidden_states
+        )[0]
+        del raw_outputs, outputs
 
-                    # The key already exists, and replacing existing values
-                    # in a dictionary while iterating over the same dictionary
-                    # is safe in Python.
-                    module_io[layer_index][component][module_index] = (input, output)
+        residuals = self._extract_residuals(
+            hidden_states,
+            winsorization_quantile=winsorization_quantile,
+        )
+        del hidden_states
+        if self.settings.offload_outputs_to_cpu:
+            empty_cache()
 
-        return module_io
+        return residuals, module_io
+
+    def get_residuals_and_module_io_batched(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> tuple[Tensor, ModuleIO]:
+        if not prompts:
+            raise ValueError("prompts must not be empty")
+
+        if (
+            self._has_method_override("get_residuals_batched")
+            or self._has_method_override("get_module_io_batched")
+        ) and not self._has_method_override("get_residuals_and_module_io_batched"):
+            return (
+                self.get_residuals_batched(
+                    prompts, winsorization_quantile=winsorization_quantile
+                ),
+                self.get_module_io_batched(prompts),
+            )
+
+        batches = run_with_oom_retry(
+            lambda chunk: self.get_residuals_and_module_io(
+                chunk,
+                winsorization_quantile=winsorization_quantile,
+            ),
+            prompts,
+            self.settings.batch_size,
+            on_oom=empty_cache,
+        )
+        residuals = torch.cat(
+            [batch_residuals for batch_residuals, _ in batches], dim=0
+        )
+        module_io = _merge_module_io_batches(
+            len(self.get_layers()),
+            [batch_io for _, batch_io in batches],
+        )
+        return residuals, module_io
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         # We only generate one token, and we return the raw logits over the vocabulary

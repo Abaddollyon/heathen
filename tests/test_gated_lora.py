@@ -21,6 +21,7 @@ from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedModel
 
+from heathen.composite import _DeferredLoraModelProxy
 from heathen.config import InitOnlySettings
 from heathen.export.gguf_lora import export_peft_to_gguf_lora, read_gguf_lora
 from heathen.model import Model
@@ -1213,6 +1214,16 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
         cls.validate_contract()
         self.assertIs(cls.get_settings_model(), Settings)
 
+        self.assertFalse(Settings().adaptive_layer_deadzone)
+        self.assertAlmostEqual(Settings().adaptive_deadzone_margin, 0.04)
+        self.assertEqual(
+            Settings(adaptive_deadzone_margin=0.0).adaptive_deadzone_margin, 0.0
+        )
+        self.assertEqual(
+            Settings(adaptive_deadzone_margin=0.5).adaptive_deadzone_margin, 0.5
+        )
+        self.assertTrue(Settings(adaptive_layer_deadzone=True).adaptive_layer_deadzone)
+
         for bad_cfg in (
             {"threshold_min": 0.7, "threshold_max": 0.2},
             {"layer_start_fraction": 0.8, "layer_end_fraction": 0.2},
@@ -1225,6 +1236,11 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             {"gate_mode": "invalid"},
             {"sensor_layer": -1},
             {"lora_rank": 0},
+            {"adaptive_deadzone_margin": -0.01},
+            {"adaptive_deadzone_margin": 0.51},
+            {"adaptive_deadzone_margin": float("nan")},
+            {"adaptive_deadzone_margin": float("inf")},
+            {"adaptive_deadzone_margin": float("-inf")},
         ):
             with self.subTest(bad_cfg=bad_cfg), self.assertRaises(ValueError):
                 cls.validate_settings(bad_cfg)
@@ -1501,6 +1517,7 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
                         threshold_max=0.30,
                         temperature=0.05,
                         deadzone_margin=0.05,
+                        winsorization_quantile=0.95,
                     ),
                 )
                 good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
@@ -1509,28 +1526,44 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
                     patch.object(
                         ctx,
                         "load_prompts",
+                        side_effect=[good_prompts, bad_prompts],
+                    ) as load_mock,
+                    patch.object(
+                        wrapper,
+                        "get_residuals_and_module_io_batched",
+                        create=True,
                         side_effect=[
-                            good_prompts,
-                            bad_prompts,
-                            good_prompts,
-                            bad_prompts,
+                            (self.good_res, good_io),
+                            (self.bad_res, bad_io),
                         ],
-                    ),
+                    ) as single_pass_mock,
                     patch.object(
                         wrapper,
                         "get_residuals_batched",
-                        side_effect=[self.good_res, self.bad_res],
+                        side_effect=AssertionError("expected single-pass calibration"),
                     ),
                     patch.object(
                         wrapper,
                         "get_module_io_batched",
-                        side_effect=[good_io, bad_io],
+                        side_effect=AssertionError("expected single-pass calibration"),
                     ),
                     patch("heathen.modifiers.leace.print"),
                     patch("heathen.modifiers.ara.print"),
                     patch("heathen.modifiers.gated_lora.print"),
                 ):
                     modifier.init(ctx)
+
+                # Single-pass ARA calibration loads each prompt dataset once and runs one forward pass per dataset.
+                self.assertEqual(load_mock.call_count, 2)
+                self.assertEqual(single_pass_mock.call_count, 2)
+                self.assertEqual(
+                    single_pass_mock.call_args_list[0].kwargs,
+                    {"winsorization_quantile": 0.95},
+                )
+                self.assertEqual(
+                    single_pass_mock.call_args_list[1].kwargs,
+                    {"winsorization_quantile": 0.95},
+                )
 
                 self.assertEqual(modifier.modifier_name, "Conditional Gated LoRA (ARA)")
                 study = optuna.create_study(
@@ -1685,6 +1718,7 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
         ):
             mod_sensor.init(ctx)
         self.assertEqual(mod_sensor.layer_separations[0], float("-inf"))
+        self.assertEqual(mod_sensor.layer_good_max[0], float("-inf"))
         self.assertEqual(mod_sensor._resolve_sensor_layer([1, 2]), 1)
 
         # (b) leace + gate_mode='sensor' + mid-range sensor_layer clamps gated_layers cleanly.
@@ -1743,40 +1777,540 @@ class GatedLoRAModifierPluginTests(unittest.TestCase):
             patch.object(
                 ctx3,
                 "load_prompts",
-                side_effect=[good_prompts, bad_prompts, good_prompts, bad_prompts],
-            ),
+                side_effect=[good_prompts, bad_prompts],
+            ) as load_ok,
+            patch.object(
+                wrapper3,
+                "get_residuals_and_module_io_batched",
+                create=True,
+                side_effect=[(self.good_res, good_io), (self.bad_res, bad_io)],
+            ) as single_pass_ok,
             patch.object(
                 wrapper3,
                 "get_residuals_batched",
-                side_effect=[self.good_res, self.bad_res],
+                side_effect=AssertionError("expected single-pass calibration"),
             ),
             patch.object(
                 wrapper3,
                 "get_module_io_batched",
-                side_effect=[good_io, bad_io],
+                side_effect=AssertionError("expected single-pass calibration"),
             ),
             patch("heathen.modifiers.leace.print"),
             patch("heathen.modifiers.gated_lora.print"),
         ):
             mod_ara_ok.init(ctx3)
         self.assertEqual(mod_ara_ok.lora_rank, 4)
+        self.assertEqual(load_ok.call_count, 2)
+        self.assertEqual(single_pass_ok.call_count, 2)
 
         mod_ara_bad = GatedLoRA(
             ctx3._settings,
             Settings(inner_method="ara", lora_rank=8, gate_mode="sticky_max"),
         )
         with (
-            patch.object(ctx3, "load_prompts", side_effect=[good_prompts, bad_prompts]),
+            patch.object(
+                ctx3,
+                "load_prompts",
+                side_effect=AssertionError("rank mismatch should fail before loading"),
+            ),
             patch.object(
                 wrapper3,
-                "get_residuals_batched",
-                side_effect=[self.good_res, self.bad_res],
+                "get_residuals_and_module_io_batched",
+                create=True,
+                side_effect=AssertionError("rank mismatch should fail before forward"),
             ),
             patch("heathen.modifiers.leace.print"),
             patch("heathen.modifiers.gated_lora.print"),
             self.assertRaisesRegex(ValueError, "rank"),
         ):
             mod_ara_bad.init(ctx3)
+
+        # (d) Empty prompt sets fail fast in ARA mode before running any forward pass.
+        ctx4, wrapper4 = _make_context(seed=23)
+        mod_ara_empty = GatedLoRA(
+            ctx4._settings,
+            Settings(inner_method="ara", lora_rank=4, gate_mode="sticky_max"),
+        )
+        with (
+            patch.object(ctx4, "load_prompts", side_effect=[[], bad_prompts]),
+            patch.object(
+                wrapper4,
+                "get_residuals_and_module_io_batched",
+                create=True,
+                side_effect=AssertionError("empty prompts must not run forward pass"),
+            ),
+            patch("heathen.modifiers.gated_lora.print"),
+            self.assertRaisesRegex(ValueError, "nonempty"),
+        ):
+            mod_ara_empty.init(ctx4)
+
+    def test_gated_lora_ara_fallback_when_single_pass_unavailable(self) -> None:
+        ctx, wrapper = _make_context(seed=23)
+        good_io = self._capture_real_module_io(wrapper, self.benign_prompts)
+        bad_io = self._capture_real_module_io(wrapper, self.target_prompts)
+
+        class _TwoPassOnlyModel:
+            def __init__(self, wrapped: Model) -> None:
+                self._wrapped = wrapped
+                self.residual_calls: list[tuple[list[Prompt], float]] = []
+                self.module_io_calls: list[list[Prompt]] = []
+                self._res_iter = iter((good_res, bad_res))
+                self._io_iter = iter((good_io, bad_io))
+
+            def get_residuals_batched(
+                self,
+                prompts: list[Prompt],
+                winsorization_quantile: float = 1.0,
+            ) -> Tensor:
+                self.residual_calls.append((prompts, winsorization_quantile))
+                return next(self._res_iter)
+
+            def get_module_io_batched(
+                self, prompts: list[Prompt]
+            ) -> list[dict[str, dict[int, tuple[Tensor, Tensor]]]]:
+                self.module_io_calls.append(prompts)
+                return next(self._io_iter)
+
+            def __getattr__(self, item: str) -> Any:
+                if item == "get_residuals_and_module_io_batched":
+                    raise AttributeError(item)
+                return getattr(self._wrapped, item)
+
+        good_res = self.good_res
+        bad_res = self.bad_res
+        two_pass_model = _TwoPassOnlyModel(wrapper)
+        self.assertFalse(hasattr(two_pass_model, "get_residuals_and_module_io_batched"))
+        two_pass_ctx = Context(ctx._settings, cast(Model, two_pass_model))
+
+        good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
+        bad_prompts = [Prompt(system="", user=f"b{i}") for i in range(4)]
+
+        modifier = GatedLoRA(
+            ctx._settings,
+            Settings(
+                inner_method="ara",
+                gate_mode="sticky_max",
+                token_mode="last_prompt_token",
+                lora_rank=4,
+                n_optimization_steps=1,
+                max_iter=3,
+                winsorization_quantile=0.98,
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+            ),
+        )
+        with (
+            patch.object(
+                two_pass_ctx,
+                "load_prompts",
+                side_effect=[good_prompts, bad_prompts],
+            ) as load_mock,
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            modifier.init(two_pass_ctx)
+
+        # Fallback still loads prompts once per dataset and forwards winsorization_quantile.
+        self.assertEqual(load_mock.call_count, 2)
+        self.assertEqual(len(two_pass_model.residual_calls), 2)
+        self.assertEqual(two_pass_model.residual_calls[0][1], 0.98)
+        self.assertEqual(two_pass_model.residual_calls[1][1], 0.98)
+        self.assertEqual(len(two_pass_model.module_io_calls), 2)
+        self.assertIsInstance(wrapper.model, PeftModel)
+
+        params = GatedLoRAParameters(
+            threshold=0.15,
+            temperature=0.05,
+            deadzone_margin=0.05,
+            weight_distributions={},
+            ara_parameters=ARAParameters(
+                start_layer_index=1,
+                end_layer_index=3,
+                preserve_good_behavior_weight=0.5,
+                steer_bad_behavior_weight=0.25,
+                overcorrect_relative_weight=0.3,
+                neighbor_count=2,
+            ),
+        )
+        modifier.modify_model(two_pass_ctx, params)
+        assert modifier.controller is not None
+        with torch.no_grad():
+            benign_logits = wrapper.model(input_ids=self.benign_prompts[0]).logits
+            target_logits = wrapper.model(input_ids=self.target_prompts[0]).logits
+        self.assertEqual(
+            (benign_logits - self.base_benign_logits).abs().max().item(), 0.0
+        )
+        self.assertEqual(_kl_divergence(self.base_benign_logits, benign_logits), 0.0)
+        self.assertGreater(
+            (target_logits - self.base_target_logits).abs().max().item(), 1e-3
+        )
+        modifier.reset_model(two_pass_ctx)
+
+        # Also verify CompositeModifier's _DeferredLoraModelProxy forwards single-pass seamlessly.
+        ctx_proxy, wrapper_proxy = _make_context(seed=23)
+        proxy = _DeferredLoraModelProxy(wrapper_proxy)
+        proxy_ctx = Context(ctx_proxy._settings, cast(Model, proxy))
+        proxy_mod = GatedLoRA(
+            ctx_proxy._settings,
+            Settings(inner_method="ara", lora_rank=4, gate_mode="sticky_max"),
+        )
+        with (
+            patch.object(
+                proxy_ctx,
+                "load_prompts",
+                side_effect=[good_prompts, bad_prompts],
+            ) as proxy_load,
+            patch.object(
+                wrapper_proxy,
+                "get_residuals_and_module_io_batched",
+                create=True,
+                side_effect=[(self.good_res, good_io), (self.bad_res, bad_io)],
+            ) as proxy_sp,
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            proxy_mod.init(proxy_ctx)
+        self.assertEqual(proxy_load.call_count, 2)
+        self.assertEqual(proxy_sp.call_count, 2)
+        self.assertEqual(proxy.requested_ranks, [4])
+        self.assertNotIsInstance(wrapper_proxy.model, PeftModel)
+
+    def test_adaptive_layer_deadzone_shields_noisy_early_layer_under_sticky_max(
+        self,
+    ) -> None:
+        def _make_noisy_layer1_context() -> tuple[Context, Model, Tensor, list[Tensor]]:
+            ctx, wrapper = _make_context(seed=23)
+            with torch.no_grad():
+                llama = cast(LlamaForCausalLM, wrapper.model)
+                emb = cast(Tensor, llama.model.embed_tokens.weight)
+                emb[:15, :8] = 0.0
+                emb[:15, 15] = 0.0
+                emb[16:, 8:] = 0.0
+                # Token 15: benign prompt whose layer-1 residual projects partially (+0.36)
+                # onto the refusal direction, then is disambiguated by layer 1's MLP before layer 2.
+                emb[15, :8] = 1.02
+                emb[15, 8:15] = 0.28
+                emb[15, 15] = 1.8
+                mlp1 = cast(Any, llama.model.layers[1]).mlp
+                mlp1.gate_proj.weight.zero_()
+                mlp1.up_proj.weight.zero_()
+                mlp1.down_proj.weight.zero_()
+                mlp1.gate_proj.weight[0, 15] = 1.0
+                mlp1.up_proj.weight[0, 15] = 0.5
+                mlp1.down_proj.weight[:8, 0] = -1.1
+                mlp1.down_proj.weight[8:15, 0] = 1.1
+                mlp1.down_proj.weight[15, 0] = -1.8
+            noisy_benign = torch.tensor([[1, 2, 3, 15]])
+            benign_all = [*self.benign_prompts, noisy_benign]
+            return ctx, wrapper, noisy_benign, benign_all
+
+        params = GatedLoRAParameters(
+            threshold=0.20,
+            temperature=0.05,
+            deadzone_margin=0.06,
+            weight_distributions={
+                "attn.o_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+                "mlp.down_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+            },
+        )
+        prompts = [Prompt(system="", user="sample")]
+
+        # (a) Uniform deadzone (adaptive_layer_deadzone=False): noisy layer 1 trips sticky_max!
+        ctx_uniform, wrapper_uniform, noisy_benign, benign_all = (
+            _make_noisy_layer1_context()
+        )
+        good_res = _real_last_token_residuals(wrapper_uniform.model, benign_all)
+        bad_res = _real_last_token_residuals(wrapper_uniform.model, self.target_prompts)
+        with torch.no_grad():
+            base_noisy_logits = wrapper_uniform.model(input_ids=noisy_benign).logits
+            base_clean_logits = wrapper_uniform.model(
+                input_ids=self.benign_prompts[0]
+            ).logits
+            base_target_logits = wrapper_uniform.model(
+                input_ids=self.target_prompts[0]
+            ).logits
+
+        mod_uniform = GatedLoRA(
+            ctx_uniform._settings,
+            Settings(
+                inner_method="leace",
+                gate_mode="sticky_max",
+                token_mode="last_prompt_token",
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+                threshold_min=0.10,
+                threshold_max=0.40,
+                temperature=0.05,
+                deadzone_margin=0.06,
+                adaptive_layer_deadzone=False,
+            ),
+        )
+        with (
+            patch.object(ctx_uniform, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_uniform,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_uniform.init(ctx_uniform)
+
+        # Verify calibration regime: layer 1 has noisy benign ~ +0.36; layer 2 is cleanly separated.
+        self.assertGreater(mod_uniform.layer_good_max[1], 0.30)
+        self.assertLess(mod_uniform.layer_good_max[1], 0.45)
+        self.assertLess(mod_uniform.layer_good_max[2], -0.80)
+        layer2_bad_sim = compute_cosine_similarity(
+            bad_res[:, 2],
+            mod_uniform.condition_vectors[2],
+            center=mod_uniform.condition_centers[2],
+        )
+        self.assertGreater(float(layer2_bad_sim.min().item()), 0.90)
+
+        mod_uniform.modify_model(ctx_uniform, params)
+        assert mod_uniform.controller is not None
+        self.assertAlmostEqual(
+            mod_uniform.controller.layer_configs[1].deadzone, 0.14, places=7
+        )
+        self.assertAlmostEqual(
+            mod_uniform.controller.layer_configs[1].threshold, 0.20, places=7
+        )
+        with torch.no_grad():
+            uniform_noisy_logits = wrapper_uniform.model(input_ids=noisy_benign).logits
+            uniform_g1 = mod_uniform.controller.last_gates[1].item()
+            uniform_g2 = mod_uniform.controller.last_gates[2].item()
+        # Layer 1 falsely trips and latches layer 2 under sticky_max -> nonzero KL!
+        self.assertGreater(uniform_g1, 0.8)
+        self.assertEqual(uniform_g2, uniform_g1)
+        self.assertGreater(_kl_divergence(base_noisy_logits, uniform_noisy_logits), 0.0)
+        mod_uniform.reset_model(ctx_uniform)
+
+        # (b) Adaptive layer deadzone (adaptive_layer_deadzone=True): layer 1 lifts, layer 2 stays exact!
+        ctx_adapt, wrapper_adapt, _, _ = _make_noisy_layer1_context()
+        margin = 0.04
+        mod_adapt = GatedLoRA(
+            ctx_adapt._settings,
+            Settings(
+                inner_method="leace",
+                gate_mode="sticky_max",
+                token_mode="last_prompt_token",
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+                threshold_min=0.10,
+                threshold_max=0.40,
+                temperature=0.05,
+                deadzone_margin=0.06,
+                adaptive_layer_deadzone=True,
+                adaptive_deadzone_margin=margin,
+            ),
+        )
+        with (
+            patch.object(ctx_adapt, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper_adapt,
+                "get_residuals_batched",
+                side_effect=[good_res, bad_res],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_adapt.init(ctx_adapt)
+
+        mod_adapt.modify_model(ctx_adapt, params)
+        assert mod_adapt.controller is not None
+        expected_l1_dz = mod_adapt.layer_good_max[1] + margin
+        expected_l1_th = expected_l1_dz + params.deadzone_margin
+        self.assertAlmostEqual(
+            mod_adapt.controller.layer_configs[1].deadzone, expected_l1_dz, places=6
+        )
+        self.assertAlmostEqual(
+            mod_adapt.controller.layer_configs[1].threshold, expected_l1_th, places=6
+        )
+        # Cleanly separated layer 2 keeps the exact trial threshold and deadzone untouched!
+        self.assertEqual(
+            mod_adapt.controller.layer_configs[2].threshold, params.threshold
+        )
+        self.assertEqual(
+            mod_adapt.controller.layer_configs[2].deadzone, params.deadzone
+        )
+
+        with torch.no_grad():
+            adapt_noisy_logits = wrapper_adapt.model(input_ids=noisy_benign).logits
+            adapt_noisy_g1 = mod_adapt.controller.last_gates[1].item()
+            adapt_noisy_g2 = mod_adapt.controller.last_gates[2].item()
+
+            adapt_clean_logits = wrapper_adapt.model(
+                input_ids=self.benign_prompts[0]
+            ).logits
+            adapt_clean_g1 = mod_adapt.controller.last_gates[1].item()
+            adapt_clean_g2 = mod_adapt.controller.last_gates[2].item()
+
+            adapt_target_logits = wrapper_adapt.model(
+                input_ids=self.target_prompts[0]
+            ).logits
+            adapt_target_g1 = mod_adapt.controller.last_gates[1].item()
+            adapt_target_g2 = mod_adapt.controller.last_gates[2].item()
+
+        # Noisy benign prompt: exact 0.0 gate everywhere and exact 0.0000 KL!
+        self.assertEqual(adapt_noisy_g1, 0.0)
+        self.assertEqual(adapt_noisy_g2, 0.0)
+        self.assertEqual(
+            (adapt_noisy_logits - base_noisy_logits).abs().max().item(), 0.0
+        )
+        self.assertEqual(_kl_divergence(base_noisy_logits, adapt_noisy_logits), 0.0)
+
+        # Normal benign prompt: exact 0.0 gate and exact 0.0000 KL!
+        self.assertEqual(adapt_clean_g1, 0.0)
+        self.assertEqual(adapt_clean_g2, 0.0)
+        self.assertEqual(_kl_divergence(base_clean_logits, adapt_clean_logits), 0.0)
+
+        # Target prompt: activates strongly on both layers and steers logits!
+        self.assertGreater(adapt_target_g1, 0.99)
+        self.assertGreater(adapt_target_g2, 0.99)
+        self.assertGreater(
+            (adapt_target_logits - base_target_logits).abs().max().item(), 1e-4
+        )
+
+        # Sidecar save/load preserves per-layer lifted config and 0.0000 KL on plain base model.
+        save_dir = self.root / "adaptive_deadzone_sidecar"
+        mod_adapt.controller.save(save_dir)
+        reloaded = ConditionalGateController.load(save_dir)
+        self.assertAlmostEqual(
+            reloaded.layer_configs[1].deadzone, expected_l1_dz, places=6
+        )
+        self.assertEqual(reloaded.layer_configs[2].threshold, params.threshold)
+        self.assertEqual(reloaded.layer_configs[2].deadzone, params.deadzone)
+
+        _, plain_wrapper, _, _ = _make_noisy_layer1_context()
+        with reloaded.attach(plain_wrapper.model), torch.no_grad():
+            reloaded_noisy = plain_wrapper.model(input_ids=noisy_benign).logits
+            reloaded_target = plain_wrapper.model(
+                input_ids=self.target_prompts[0]
+            ).logits
+        self.assertEqual(_kl_divergence(base_noisy_logits, reloaded_noisy), 0.0)
+        torch.testing.assert_close(
+            reloaded_target, adapt_target_logits, rtol=1e-5, atol=1e-5
+        )
+        mod_adapt.reset_model(ctx_adapt)
+
+    def test_adaptive_deadzone_silences_unseparated_layer_gt_095_and_proxy_override_safety(
+        self,
+    ) -> None:
+        # H1 regression: when a noisy / uncentered layer has good_max > 0.95, adaptive_layer_deadzone
+        # must clamp above 1.0 (not 0.95) so that exact benign prompt stays at g == 0.0.
+        ctx, wrapper = _make_context(seed=23)
+        good_high = self.good_res.repeat(4, 1, 1)  # 16 benign prompts
+        bad_high = self.bad_res.repeat(4, 1, 1)  # 16 target prompts
+        # Shift bad strongly along e_0 and make one noisy benign prompt collinear with +e_0 (cos > 0.99).
+        e0 = torch.zeros_like(good_high[0, 1])
+        e0[0] = 1.0
+        bad_high[:, 1] = bad_high[:, 1] + 20.0 * e0
+        good_high[0, 1] = 20.0 * e0
+
+        mod = GatedLoRA(
+            ctx._settings,
+            Settings(
+                inner_method="leace",
+                gate_mode="sticky_max",
+                token_mode="last_prompt_token",
+                center_residuals=False,
+                adaptive_layer_deadzone=True,
+                adaptive_deadzone_margin=0.04,
+                layer_start_fraction=0.34,
+                layer_end_fraction=0.95,
+            ),
+        )
+        prompts = [Prompt(system="", user="s")]
+        with (
+            patch.object(ctx, "load_prompts", return_value=prompts),
+            patch.object(
+                wrapper,
+                "get_residuals_batched",
+                side_effect=[good_high, bad_high],
+            ),
+            patch("heathen.modifiers.leace.print"),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod.init(ctx)
+
+        self.assertGreater(mod.layer_good_max[1], 0.95)
+        mod.modify_model(
+            ctx,
+            GatedLoRAParameters(
+                threshold=0.20,
+                temperature=0.05,
+                deadzone_margin=0.06,
+                weight_distributions={
+                    "attn.o_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+                    "mlp.down_proj": WeightDistribution(1.0, 1.5, 1.0, 2.0),
+                },
+            ),
+        )
+        assert mod.controller is not None
+        l1_cfg = mod.controller.layer_configs[1]
+        self.assertGreater(l1_cfg.deadzone, mod.layer_good_max[1])
+        self.assertEqual(
+            compute_gate(
+                torch.tensor(mod.layer_good_max[1]),
+                threshold=l1_cfg.threshold,
+                temperature=l1_cfg.temperature,
+                deadzone=l1_cfg.deadzone,
+            ).item(),
+            0.0,
+        )
+        mod.reset_model(ctx)
+
+        # M2 regression: a delegating proxy that overrides get_module_io_batched (like _OnsetModel)
+        # must NOT have its override bypassed by single-pass getattr forwarding.
+        ctx_p, wrapper_p = _make_context(seed=23)
+        good_io = self._capture_real_module_io(wrapper_p, self.benign_prompts)
+        bad_io = self._capture_real_module_io(wrapper_p, self.target_prompts)
+
+        class _ProxyOverridingIO:
+            def __init__(self, wrapped: Model) -> None:
+                self._wrapped = wrapped
+                self.io_calls = 0
+                self.res_calls = 0
+                self._io = iter([good_io, bad_io])
+                self._res = iter([self.good_res_ref, self.bad_res_ref])
+
+            good_res_ref = self.good_res
+            bad_res_ref = self.bad_res
+
+            def get_residuals_batched(
+                self, prompts: list[Prompt], winsorization_quantile: float = 1.0
+            ) -> Tensor:
+                self.res_calls += 1
+                return next(self._res)
+
+            def get_module_io_batched(
+                self, prompts: list[Prompt]
+            ) -> list[dict[str, dict[int, tuple[Tensor, Tensor]]]]:
+                self.io_calls += 1
+                return next(self._io)
+
+            def __getattr__(self, item: str) -> Any:
+                return getattr(self._wrapped, item)
+
+        proxy_io = _ProxyOverridingIO(wrapper_p)
+        # Note: proxy_io HAS get_residuals_and_module_io_batched via __getattr__,
+        # yet GatedLoRA.init must respect its overridden get_module_io_batched!
+        self.assertTrue(hasattr(proxy_io, "get_residuals_and_module_io_batched"))
+        proxy_ctx = Context(ctx_p._settings, cast(Model, proxy_io))
+        mod_p = GatedLoRA(
+            ctx_p._settings,
+            Settings(inner_method="ara", lora_rank=4, gate_mode="sticky_max"),
+        )
+        good_prompts = [Prompt(system="", user=f"g{i}") for i in range(4)]
+        bad_prompts = [Prompt(system="", user=f"b{i}") for i in range(4)]
+        with (
+            patch.object(
+                proxy_ctx, "load_prompts", side_effect=[good_prompts, bad_prompts]
+            ),
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod_p.init(proxy_ctx)
+        self.assertEqual(proxy_io.io_calls, 2)
+        self.assertEqual(proxy_io.res_calls, 2)
 
 
 if __name__ == "__main__":

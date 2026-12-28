@@ -8,6 +8,18 @@ Heathen is derived from archived upstream [p-e-w/heretic](https://github.com/p-e
 preserved verbatim on branch `archived-upstream`). See [NOTICE](NOTICE) for full
 AGPL-3.0 Section 5(a) modification attribution.
 
+## [Unreleased]
+
+### Added
+- **Single-pass residual + module I/O harvesting** (`Model.get_residuals_and_module_io_batched`): Captures calibration hidden states and module I/O in one forward sweep with automatic CUDA OOM batch-halving retry (`1.47×` faster live calibration on `Qwen/Qwen3-8B` with bit-exact parity), wired directly into `GatedLoRA(inner_method="ara")` with single dataset loading.
+- **Opt-in strict per-layer deadzone floor** (`GatedLoRA` `adaptive_layer_deadzone` / `adaptive_deadzone_margin`): Lifts noisy early layers' deadzones above their calibration benign max cosine (`good_max + margin`, clamped above `1.0` for unseparated layers) to guarantee `100.0%` exact-zero (`0.00` max logit diff) under `sticky_max` when strict zero-trigger behavior is required.
+
+### Fixed
+- **OOM-resilient & single-tokenized `Model.get_module_io_batched()`**: Eliminated duplicate prompt rendering/tokenization in `Model.get_module_io()` and wrapped `get_module_io_batched()` with `run_with_oom_retry` auto batch-halving.
+- **Multi-stage `CompositeModifier` + `GatedLoRA` guard**: Fails fast with an actionable `ValueError` (and detaches nested/dynamic gate controllers cleanly) when `GatedLoRA` is placed in a multi-stage `CompositeModifier`, while keeping single-stage delegation intact.
+- **Studio single-write `gate_controller/` export & nested gating detection**: Avoids redundant double sidecar writes during `heathen studio` exports and detects gated controllers recursively across nested single-stage composites.
+- **Python 3.11+ `hashlib.file_digest`**: Replaced legacy Python 3.10 manual SHA-256 loops in `src/heathen/utils.py` and `tests/run_tests.py`.
+
 ## [0.2.0] - 2026-12-28
 
 **Zero-Tax `GatedLoRA(ARA)` release** — pairs rank-16 Fixed-Magnitude ARA deltas with cross-layer `sticky_max` activation gating and gated row-magnitude scaling for ARA-level OOD generalization at `0.0000` benign KL and `Δ 0.0000` across `lm-eval` benchmarks.

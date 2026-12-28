@@ -39,6 +39,7 @@ from . import __version__, recipes
 from .attention import detect_available_attention_backends, detect_gpu_sm_capability
 from .config import ExportStrategy, QuantizationMethod
 from .plugin import Context
+from .session import _find_gate_controller
 from .surgical import SurgicalPipeline
 from .system import get_accelerator_info_dict
 from .utils import Prompt
@@ -1507,10 +1508,13 @@ class StudioState:
         self._emit_locked("log", entry)
 
     def _is_gated(self) -> bool:
-        from .modifiers.gated_lora import GatedLoRA
+        if self._recipe == "zero-tax":
+            return True
+        from .composite import _is_gated_modifier
 
-        return self._recipe == "zero-tax" or isinstance(
-            getattr(self._session, "modifier", None), GatedLoRA
+        modifier = getattr(self._session, "modifier", None)
+        return (
+            _is_gated_modifier(modifier) or _find_gate_controller(modifier) is not None
         )
 
     def _supported_exports(self) -> list[str]:
@@ -1518,7 +1522,7 @@ class StudioState:
             return []
         modifier = getattr(self._session, "modifier", None)
         if self._is_gated():
-            if not self._demo_mode and getattr(modifier, "controller", None) is None:
+            if not self._demo_mode and _find_gate_controller(modifier) is None:
                 return []
             return [ExportStrategy.ADAPTER.value]
         return [
@@ -2263,7 +2267,15 @@ class StudioState:
                                 )
                         raise
                     if self._is_gated():
-                        session.modifier.controller.save(stage / "gate_controller")
+                        gate_controller = _find_gate_controller(session.modifier)
+                        sidecar_dir = stage / "gate_controller"
+                        sidecar_complete = (
+                            sidecar_dir / "gate_config.json"
+                        ).is_file() and (
+                            sidecar_dir / "gate_tensors.safetensors"
+                        ).is_file()
+                        if gate_controller is not None and not sidecar_complete:
+                            gate_controller.save(sidecar_dir)
                 files = _collect_exported_files(stage, out_path)
                 validate_export_dir(str(out_path), source_model_path=model_name)
                 stage.replace(out_path)

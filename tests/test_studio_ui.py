@@ -884,6 +884,56 @@ class StudioServerIntegrationTests(unittest.TestCase):
             gated.export.assert_called_once()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_gated_sidecar_deduplication_and_nested_composite_gating_detection(
+        self,
+    ) -> None:
+        from heathen.composite import CompositeModifier, ModifierEntry
+        from heathen.config import ModifierConfig
+        from heathen.modifiers.gated_lora import ConditionalGateController
+
+        # (a) When session.export already writes both gate_config.json and gate_tensors.safetensors,
+        # StudioState.export_model must NOT call controller.save() a second time!
+        gated = _live_fixture()
+        self._live(gated, recipe="zero-tax")
+        controller = Mock(spec=ConditionalGateController)
+        gated.modifier.controller = controller
+
+        def fake_export(stage: Path, _strategy: ExportStrategy) -> None:
+            (stage / "adapter_config.json").write_text("{}")
+            (stage / "adapter_model.safetensors").write_bytes(b"ok")
+            gc_dir = stage / "gate_controller"
+            gc_dir.mkdir(parents=True, exist_ok=True)
+            (gc_dir / "gate_config.json").write_text("{}")
+            (gc_dir / "gate_tensors.safetensors").write_bytes(b"ok")
+
+        gated.export.side_effect = fake_export
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "dedup_out"
+            code, record = self._post(
+                "export", strategy="adapter", output_dir=str(dest)
+            )
+            self.assertEqual(code, 200, record)
+            gated.export.assert_called_once()
+            controller.save.assert_not_called()
+
+        # (b) Nested single-stage CompositeModifier wrapping a gated controller is detected by _is_gated().
+        leaf = Mock()
+        leaf.controller = controller
+        leaf.heathen_settings = Mock()
+        inner = CompositeModifier(
+            [ModifierEntry(leaf, "Leaf", ModifierConfig(plugin="tests.Leaf"))],
+            heathen_settings=leaf.heathen_settings,
+        )
+        outer = CompositeModifier(
+            [ModifierEntry(inner, "Inner", ModifierConfig(plugin="tests.Inner"))],
+            heathen_settings=leaf.heathen_settings,
+        )
+        nested_session = _live_fixture()
+        nested_session.modifier = outer
+        self._live(nested_session, recipe="balanced")
+        self.assertTrue(self.state._is_gated())
+        self.assertEqual(self._status()["supported_export_strategies"], ["adapter"])
+
     def test_output_becoming_nonempty_during_export_is_preserved(self) -> None:
         session = _live_fixture()
         self._live(session)
