@@ -149,11 +149,43 @@ class _Plan:
     phase_whitespace_ids: tuple[int, ...] | None
 
 
+_MAX_TOKEN_ID = (1 << 63) - 1
+
+
 def _ids(values: Sequence[int] | None) -> tuple[int, ...]:
-    ids = tuple(values) if values is not None else ()
-    if any(type(token) is not int or token < 0 for token in ids):
-        raise ValueError("Phase tags require non-negative integer token IDs")
+    if values is None:
+        return ()
+    if isinstance(values, bytes):
+        raise TypeError(
+            "Phase tags require a sequence of non-negative 64-bit integer token IDs"
+        )
+    try:
+        ids = tuple(values)
+    except TypeError as exc:
+        raise ValueError(
+            "Phase tags require a sequence of non-negative 64-bit integer token IDs"
+        ) from exc
+    if any(
+        type(token) is not int or token < 0 or token > _MAX_TOKEN_ID for token in ids
+    ):
+        raise ValueError("Phase tags require non-negative 64-bit integer token IDs")
     return ids
+
+
+def _config_attr(obj: Any, name: str) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _config_hidden_size(config: Any) -> Any:
+    if config is None:
+        return None
+    text_cfg = _config_attr(config, "text_config")
+    width = _config_attr(text_cfg, "hidden_size") if text_cfg is not None else None
+    if width is None:
+        width = _config_attr(config, "hidden_size")
+    return width
 
 
 def gate_row_peaks(gate: Tensor, mask: Tensor | None = None) -> Tensor:
@@ -594,14 +626,9 @@ class GateStack:
                 phase_open_ids = tokenizer.encode("<think>", add_special_tokens=False)
                 phase_close_ids = tokenizer.encode("</think>", add_special_tokens=False)
             if phase_whitespace_ids is None and plan.phase_whitespace_ids is None:
-                phase_whitespace_ids = sorted(
-                    {
-                        token
-                        for text in (" ", "  ", "\t", "\n", "\n\n", "\r\n")
-                        for token in tokenizer.encode(text, add_special_tokens=False)
-                        if token != getattr(tokenizer, "unk_token_id", None)
-                    }
-                )
+                from heathen.harvest import resolve_whitespace_token_ids
+
+                phase_whitespace_ids = resolve_whitespace_token_ids(tokenizer)
         return GateRun(
             self,
             request_id,
@@ -712,10 +739,7 @@ class GateStack:
         markers: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
         whitespace: tuple[int, ...] | None = None
         config = getattr(root, "config", None)
-        text_cfg = getattr(config, "text_config", None) or config
-        width = getattr(text_cfg, "hidden_size", None) or getattr(
-            config, "hidden_size", None
-        )
+        width = _config_hidden_size(config)
         for name, controller in self._controllers.items():
             if (
                 controller.token_mode == "streaming"
