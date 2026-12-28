@@ -10,7 +10,6 @@ telemetry. The model, tokenizer and optional stack belong to one worker.
 
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 import queue
@@ -21,11 +20,10 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
-from importlib import import_module
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -193,84 +191,13 @@ def _parse_job(
     )
 
 
-class _SingleGate:
-    """Compatibility for releases predating GateStack. Never compose legacy hooks."""
-
-    def __init__(self, path: Path) -> None:
-        from .modifiers.gated_lora import ConditionalGateController
-
-        if (path / "gate_controller").is_dir():
-            if (path / "gate_config.json").exists():
-                raise ValueError("Ambiguous gate directory")
-            path = path / "gate_controller"
-        self.controller = ConditionalGateController.load(path)
-        digest = hashlib.sha256()
-        for filename in ("gate_config.json", "gate_tensors.safetensors"):
-            with (path / filename).open("rb") as source:
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(block)
-        self.fingerprint = digest.hexdigest()[:16]
-        self.model: Any = None
-
-    def attach(self, model: Any) -> None:
-        self.model = model
-
-    def detach(self) -> None:
-        self.controller.detach()
-        self.model = None
-
-    @contextmanager
-    def request(self, *, telemetry: bool, **kwargs: Any) -> Generator[_SingleGate]:
-        # Legacy controllers clear all latches only on detach.
-        self.peaks: list[float] = []
-
-        def record(*_: Any) -> None:
-            self.peaks.append(
-                max(
-                    (float(g.max()) for g in self.controller.last_gates.values()),
-                    default=0.0,
-                )
-            )
-
-        with (
-            self.controller.attach(self.model),
-            self.model.register_forward_hook(record) if telemetry else nullcontext(),
-        ):
-            try:
-                yield self
-            finally:
-                self.controller.clear_telemetry()
-                self.peaks.clear()
-
-    def summary(self) -> _SingleGate:
-        return self
-
-    def to_dict(self) -> dict[str, Any]:
-        peak = max(self.peaks, default=0.0)
-        active = [i for i, g in enumerate(self.peaks) if g > 0]
-        return {
-            "fired_gates": ["gate"] if active else [],
-            "max_gate": peak,
-            "per_gate_max": {"gate": peak},
-            "first_fire_step": {"gate": active[0] if active else None},
-            "active_steps": {"gate": len(active)},
-            "gate_count": 1,
-        }
-
-
 def _load_stack(config: ServeConfig) -> Any:
     if not config.gates:
         return None
+    from .gate_runtime import GateStack
+
     paths = [Path(p).expanduser().resolve(strict=True) for p in config.gates]
-    try:
-        runtime = import_module("heathen.gate_runtime")
-    except ModuleNotFoundError as error:
-        if error.name != "heathen.gate_runtime":
-            raise
-        if len(paths) != 1:
-            raise ValueError("Multiple gates require heathen.gate_runtime") from error
-        return _SingleGate(paths[0])
-    return runtime.GateStack.load(paths)
+    return GateStack.load(paths)
 
 
 def _load_model(config: ServeConfig) -> tuple[Any, Any]:
@@ -407,12 +334,9 @@ class _Inference:
         if job.temperature:
             options.update(temperature=job.temperature, top_p=job.top_p, top_k=0)
         stack = self.stack
-        options_for_run = self.phase
-        if isinstance(stack, _SingleGate):
-            options_for_run = {"telemetry": job.include_summary}
         request = (
             stack.request(
-                request_id=job.request_id, prompt_lengths=[length], **options_for_run
+                request_id=job.request_id, prompt_lengths=[length], **self.phase
             )
             if stack is not None
             else nullcontext()

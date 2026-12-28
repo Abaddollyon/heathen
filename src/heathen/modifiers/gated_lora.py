@@ -2036,11 +2036,14 @@ def warn_static_gated_export(
     controller = find_gate_controller(modifier)
     if controller is None:
         return False
-    extra = (
-        " (including gated fixed-magnitude row scales)"
-        if getattr(controller, "row_scales", None)
-        else ""
-    )
+    if getattr(controller, "row_scales", None):
+        extra = (
+            " (row scales are refit statically into the GGUF factors)"
+            if strategy == ExportStrategy.GGUF_LORA
+            else " (and will omit gated fixed-magnitude row scales)"
+        )
+    else:
+        extra = ""
     message = (
         f"Export strategy {strategy.value!r} writes static weights only and cannot preserve "
         f"GatedLoRA's runtime conditional zero-tax gating{extra}. The exported weights "

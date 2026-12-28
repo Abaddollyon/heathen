@@ -24,10 +24,12 @@ from .dora_export import (
 from .gguf_lora import (
     GGUFLoRAManifest,
     LoRALayerSpec,
+    export_gate_controller_to_gguf_lora,
     export_peft_to_gguf_lora,
     hf_module_to_gguf_tensor_name,
     normalize_gguf_architecture,
     read_gguf_lora,
+    resolve_gguf_lora_output_path,
     write_gguf_lora,
 )
 from .shard_merge import MergeManifest, merge_safetensors_streaming
@@ -51,6 +53,7 @@ __all__ = [
     "SvdRefitReport",
     "SvdRefitTarget",
     "export_dora_adapter",
+    "export_gate_controller_to_gguf_lora",
     "export_peft_to_gguf_lora",
     "export_svd_refit_lora",
     "hf_module_to_gguf_tensor_name",
@@ -59,6 +62,7 @@ __all__ = [
     "read_gguf_cvector",
     "read_gguf_lora",
     "register_exporter",
+    "resolve_gguf_lora_output_path",
     "write_gguf_cvector",
     "write_gguf_lora",
 ]

@@ -189,6 +189,7 @@ class ExportedSymbolTests(unittest.TestCase):
     def test_export(self) -> None:
         functions = {
             "export_dora_adapter",
+            "export_gate_controller_to_gguf_lora",
             "export_peft_to_gguf_lora",
             "export_svd_refit_lora",
             "hf_module_to_gguf_tensor_name",
@@ -197,6 +198,7 @@ class ExportedSymbolTests(unittest.TestCase):
             "read_gguf_cvector",
             "read_gguf_lora",
             "register_exporter",
+            "resolve_gguf_lora_output_path",
             "write_gguf_cvector",
             "write_gguf_lora",
         }

@@ -722,22 +722,18 @@ class ServeTests(unittest.TestCase):
         self.assertFalse(server._listener.is_alive())
         self.assertEqual(server.fileno(), -1)
 
-    def test_legacy_rejects_multiple_gates_and_preserves_import_failure(self) -> None:
+    def test_load_stack_resolves_paths_and_delegates_to_gate_stack(self) -> None:
+        from heathen.gate_runtime import GateStack
+
         config = ServeConfig("base", gates=(Path("."), Path("tests")))
-        with (
-            patch.dict(sys.modules, {"heathen.gate_runtime": None}),
-            self.assertRaisesRegex(ValueError, "Multiple gates"),
-        ):
-            serve._load_stack(config)
-        with (
-            patch.object(
-                serve,
-                "import_module",
-                side_effect=ModuleNotFoundError(name="missing_dependency"),
-            ),
-            self.assertRaises(ModuleNotFoundError),
-        ):
-            serve._load_stack(config)
+        sentinel = object()
+        with patch.object(GateStack, "load", return_value=sentinel) as loader:
+            self.assertIs(serve._load_stack(config), sentinel)
+        loader.assert_called_once_with([Path.cwd(), Path("tests").resolve()])
+        with self.assertRaises(FileNotFoundError):
+            serve._load_stack(
+                ServeConfig("base", gates=(Path("definitely-missing-gate-dir"),))
+            )
 
     def test_cli_help_before_ml_imports(self) -> None:
         console = Path(sys.executable).with_name("heathen")
@@ -859,6 +855,52 @@ class RealModelTests(unittest.TestCase):
                         chunks = _events(response)
                         self.assertEqual(_text(chunks), "target")
                         self.assertEqual(chunks[-1]["heathen"]["gate_summary"], summary)
+
+            # Multi-gate real GateStack integration: two saved controllers on the
+            # same writer compose order-independently over HTTP JSON and SSE.
+            half_spec = GatedDeltaSpec(
+                name,
+                0,
+                torch.eye(16),
+                torch.eye(16) * 10,
+                row_scale=torch.linspace(0.95, 1.05, 16),
+            )
+            gate_a = ConditionalGateController(
+                {0: model.get_input_embeddings()(ids)[0, -1].detach()},
+                threshold=0.9,
+                temperature=0.005,
+                deadzone=0.85,
+                token_mode="last_prompt_token",
+                deltas={name: half_spec},
+            ).save(Path(tmp) / "gate_a")
+            gate_b = ConditionalGateController(
+                {0: model.get_input_embeddings()(ids)[0, -1].detach()},
+                threshold=0.9,
+                temperature=0.005,
+                deadzone=0.85,
+                token_mode="last_prompt_token",
+                deltas={name: half_spec},
+            ).save(Path(tmp) / "gate_b")
+            telemetry = {"include_gate_summary": True}
+            multi_outputs: list[tuple[str, dict[str, Any]]] = []
+            for order in ((gate_a, gate_b), (gate_b, gate_a)):
+                with launch(*order) as server:
+                    status, payload = _json(
+                        server, _body(max_tokens=1, heathen=telemetry)
+                    )
+                    self.assertEqual(status, 200, payload)
+                    summary = payload["heathen"]["gate_summary"]
+                    self.assertEqual(summary["gate_count"], 2)
+                    self.assertEqual(len(summary["fired_gates"]), 2)
+                    self.assertGreater(summary["max_gate"], 0.99)
+                    multi_outputs.append(
+                        (payload["choices"][0]["message"]["content"], summary)
+                    )
+            self.assertEqual(multi_outputs[0][0], multi_outputs[1][0])
+            self.assertEqual(
+                multi_outputs[0][1]["max_gate"], multi_outputs[1][1]["max_gate"]
+            )
+
             (base / "adapter_config.json").write_text("{}", encoding="utf-8")
             with self.assertRaises(RuntimeError) as failure:
                 launch(adapter).start()

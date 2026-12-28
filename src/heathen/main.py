@@ -222,11 +222,14 @@ from .export import (
     export_dora_adapter,
     export_peft_to_gguf_lora,
     merge_safetensors_streaming,
+    resolve_gguf_lora_output_path,
     write_gguf_cvector,
 )
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
 from .modifiers.ara_math import ARANumericalError
+from .modifiers.gated_lora import find_gate_controller as _find_gate_controller
+from .modifiers.gated_lora import warn_static_gated_export
 from .plugin import Context, is_builtin_plugin
 from .pruning import (
     build_kl_gate,
@@ -263,15 +266,6 @@ _LOCAL_ONLY_EXPORT_STRATEGIES = frozenset(
     }
 )
 
-_STATIC_WEIGHT_EXPORT_STRATEGIES = frozenset(
-    {
-        ExportStrategy.MERGE,
-        ExportStrategy.STREAMING_MERGE,
-        ExportStrategy.GGUF_LORA,
-        ExportStrategy.DORA_ADAPTER,
-    }
-)
-
 
 def _validate_upload_strategy(strategy: ExportStrategy | None) -> None:
     if strategy is not None and strategy in _LOCAL_ONLY_EXPORT_STRATEGIES:
@@ -281,43 +275,12 @@ def _validate_upload_strategy(strategy: ExportStrategy | None) -> None:
         )
 
 
-def _find_gate_controller(
-    modifier: Any, _visited: set[int] | None = None
-) -> Any | None:
-    if modifier is None:
-        return None
-    seen = _visited if _visited is not None else set()
-    obj_id = id(modifier)
-    if obj_id in seen:
-        return None
-    seen.add(obj_id)
-
-    controller = getattr(modifier, "controller", None)
-    if controller is not None and callable(getattr(controller, "save", None)):
-        return controller
-    for entry in getattr(modifier, "entries", ()) or ():
-        found = _find_gate_controller(getattr(entry, "modifier", None), seen)
-        if found is not None:
-            return found
-    return None
-
-
 def _warn_static_gated_export(strategy: ExportStrategy, modifier: Any) -> bool:
-    controller = _find_gate_controller(modifier)
-    if strategy not in _STATIC_WEIGHT_EXPORT_STRATEGIES or controller is None:
-        return False
-    extra = (
-        " (and will omit gated fixed-magnitude row scales)"
-        if getattr(controller, "row_scales", None)
-        else ""
+    return warn_static_gated_export(
+        strategy,
+        modifier,
+        printer=lambda message: print(f"[yellow]* Warning: {message}[/]"),
     )
-    print(
-        f"[yellow]* Warning: export strategy {strategy.value!r} writes static weights "
-        f"only and cannot preserve GatedLoRA's runtime conditional zero-tax gating{extra}; "
-        "the exported weights will behave as an always-on edit. Use 'adapter' export "
-        "to save the gate_controller sidecar alongside the adapter.[/]"
-    )
-    return True
 
 
 def _save_gate_controller_sidecar(modifier: Any, output_dir: Path) -> Path | None:
@@ -327,16 +290,6 @@ def _save_gate_controller_sidecar(modifier: Any, output_dir: Path) -> Path | Non
     sidecar_path = Path(controller.save(output_dir / "gate_controller"))
     print(f"* Saved conditional gate controller sidecar to [bold]{sidecar_path}[/]")
     return sidecar_path
-
-
-def resolve_gguf_lora_output_path(output_path: Path | str) -> Path:
-    """Resolve a directory or explicit `.gguf` file path for GGUF LoRA export."""
-    out_path = Path(output_path)
-    return (
-        out_path / "adapter.gguf"
-        if (out_path.is_dir() or out_path.suffix.lower() != ".gguf")
-        else out_path
-    )
 
 
 def save_gguf_lora(
