@@ -2,6 +2,7 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Modifications Copyright (C) 2026  Heathen contributors
 
+import math
 import unittest
 from types import SimpleNamespace
 from typing import Any, cast
@@ -9,11 +10,22 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from transformers import (
+    LlamaConfig,
+    LlamaForCausalLM,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 
+from heathen.config import ModifierConfig, SingleDatasetSpecification
 from heathen.config import Settings as HeathenSettings
-from heathen.config import SingleDatasetSpecification
 from heathen.contracts import CompletionRecord
-from heathen.model import Model
+from heathen.model import (
+    CachedCompletionDistribution,
+    Model,
+    has_attached_gate_controller,
+)
+from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
 from heathen.plugin import Context
 from heathen.scorers.kl_divergence import KLDivergence
 from heathen.scorers.kl_divergence import Settings as KLSettings
@@ -206,6 +218,7 @@ class SequenceKLDivergenceTests(unittest.TestCase):
         self.assertEqual(scorer.settings.max_new_tokens, 64)
         self.assertEqual(scorer.settings.top_k, 256)
         self.assertIsNone(scorer.settings.batch_size)
+        self.assertEqual(scorer.settings.cached_replay, "auto")
         self.assertEqual(
             scorer.settings.prompts,
             SingleDatasetSpecification(
@@ -514,6 +527,447 @@ class SequenceKLDivergenceTests(unittest.TestCase):
                     FakeSeqContext(prompts, StubSequenceModel(empty_tok_records, [])),
                 )
             )
+
+
+class _RealCachedModelFacade:
+    """Thin Model facade delegating directly to real Model.score_completions_{teacher_forced,cached}."""
+
+    def __init__(
+        self,
+        hf_model: nn.Module,
+        records: list[CompletionRecord],
+        *,
+        pad_token_id: int = 0,
+        batch_size: int = 2,
+    ) -> None:
+        self.model = hf_model
+        self.tokenizer = SimpleNamespace(pad_token_id=pad_token_id)
+        self.settings = SimpleNamespace(
+            batch_size=batch_size,
+            offload_outputs_to_cpu=False,
+        )
+        self._records = records
+        self.teacher_forced_calls = 0
+        self.cached_calls = 0
+
+    def generate_completion_ids(
+        self,
+        prompts: list[Prompt],
+        max_new_tokens: int,
+    ) -> list[CompletionRecord]:
+        del prompts, max_new_tokens
+        return list(self._records)
+
+    def score_completions_teacher_forced(
+        self,
+        records: list[CompletionRecord],
+        batch_size: int | None = None,
+    ) -> list[Tensor]:
+        self.teacher_forced_calls += 1
+        return Model.score_completions_teacher_forced(
+            cast(Model, self),
+            records,
+            batch_size=batch_size,
+        )
+
+    def score_completions_cached(
+        self,
+        completions: list[CompletionRecord],
+        *,
+        top_k: int | None = 256,
+        batch_size: int | None = None,
+        gather_indices: Any = None,
+    ) -> list[CachedCompletionDistribution]:
+        self.cached_calls += 1
+        return Model.score_completions_cached(
+            cast(Model, self),
+            completions,
+            top_k=top_k,
+            batch_size=batch_size,
+            gather_indices=gather_indices,
+        )
+
+
+def _make_tiny_qwen3(seed: int = 7) -> Qwen3ForCausalLM:
+    torch.manual_seed(seed)
+    cfg = Qwen3Config(
+        vocab_size=48,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=64,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=None,
+    )
+    cfg._attn_implementation = "eager"
+    return Qwen3ForCausalLM(cfg).eval()
+
+
+def _make_tiny_llama(seed: int = 11) -> LlamaForCausalLM:
+    torch.manual_seed(seed)
+    cfg = LlamaConfig(
+        vocab_size=48,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=64,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=None,
+    )
+    cfg._attn_implementation = "eager"
+    return LlamaForCausalLM(cfg).eval()
+
+
+def _make_prompt_latch_controller(
+    model: nn.Module, trigger_token_id: int = 9
+) -> ConditionalGateController:
+    embed = cast(Tensor, cast(Any, model).model.embed_tokens.weight)
+    cond_vec = embed[trigger_token_id].detach().clone()
+    spec = GatedDeltaSpec(
+        module_name="model.layers.0.self_attn.o_proj",
+        layer_index=0,
+        lora_a=torch.ones((1, 16), dtype=torch.float32),
+        lora_b=torch.arange(16, dtype=torch.float32).unsqueeze(1),
+        scaling=1.0,
+    )
+    return ConditionalGateController(
+        condition_vectors={0: cond_vec},
+        threshold=0.999,
+        deadzone=0.994,
+        temperature=0.01,
+        token_mode="last_prompt_token",
+        gate_mode="sticky_max",
+        deltas={"model.layers.0.self_attn.o_proj": spec},
+    )
+
+
+class CachedSequenceKLRegressionTests(unittest.TestCase):
+    def _make_scorer(self, settings: Settings | None = None) -> SequenceKLDivergence:
+        return SequenceKLDivergence(
+            heathen_settings=HeathenSettings.model_construct(),
+            settings=settings or Settings(),
+        )
+
+    def test_cached_replay_reproduces_and_eliminates_prompt_latch_future_token_leakage(
+        self,
+    ) -> None:
+        # Reproduce Astra Blocker #3 on both tiny Qwen3 and tiny Llama:
+        # - Active prompt [1, 8, 9] fires on last prompt token 9 during real cached generation,
+        #   then continues with completion tokens that do NOT match token 9.
+        # - Single-pass teacher forcing ("never") probes the last COMPLETION token instead of
+        #   last prompt token 9 -> future-token leakage drops the gate to 0.0 and falsely
+        #   reports ~0.0 KL on an actively steered prompt!
+        # - Cached replay ("auto" with attached gate controller) prefills the prompt and feeds
+        #   completion tokens 1-by-1 with use_cache=True -> matches real cached generation and
+        #   detects the true KL drift with zero future-token leakage.
+        for name, factory in (("qwen3", _make_tiny_qwen3), ("llama", _make_tiny_llama)):
+            with self.subTest(arch=name):
+                model = factory()
+                # Generate reference continuation on stock model for active prompt [1, 8, 9].
+                active_prompt = [1, 8, 9]
+                with torch.no_grad():
+                    stock_gen: Any = cast(Any, model).generate(
+                        input_ids=torch.tensor([active_prompt], dtype=torch.long),
+                        attention_mask=torch.ones((1, 3), dtype=torch.long),
+                        max_new_tokens=4,
+                        do_sample=False,
+                        use_cache=True,
+                        output_logits=True,
+                        return_dict_in_generate=True,
+                        pad_token_id=0,
+                    )
+                comp_ids = [int(t) for t in stock_gen.sequences[0, 3:].tolist()]
+                # Ensure the final completion token is not the trigger token 9.
+                if comp_ids[-1] == 9:
+                    comp_ids[-1] = 7
+                records = [
+                    CompletionRecord(
+                        prompt_index=0,
+                        prompt_ids=active_prompt,
+                        completion_ids=comp_ids,
+                        stop_reason="max_new_tokens",
+                    )
+                ]
+                prompts = [Prompt(system="sys", user="active")]
+
+                # Ground-truth cached KL computed directly by stepping through the model.
+                ctrl = _make_prompt_latch_controller(model, trigger_token_id=9)
+                facade = _RealCachedModelFacade(model, records, batch_size=1)
+
+                # Reference baseline cached distribution (unmodified stock model).
+                base_dists = facade.score_completions_cached(records, top_k=None)
+                ctrl.attach(model)
+                try:
+                    self.assertTrue(has_attached_gate_controller(facade))
+                    # Verify step-0 cached logprobs match real model.generate(use_cache=True).
+                    with torch.no_grad():
+                        gated_gen: Any = cast(Any, model).generate(
+                            input_ids=torch.tensor([active_prompt], dtype=torch.long),
+                            attention_mask=torch.ones((1, 3), dtype=torch.long),
+                            max_new_tokens=1,
+                            do_sample=False,
+                            use_cache=True,
+                            output_logits=True,
+                            return_dict_in_generate=True,
+                            pad_token_id=0,
+                        )
+                    expected_step0_lp = F.log_softmax(
+                        cast(Tensor, gated_gen.logits[0])[0].float(), dim=-1
+                    )
+                    cand_dists = facade.score_completions_cached(records, top_k=None)
+                    self.assertEqual(cand_dists[0].first_fire_step, 0)
+                    torch.testing.assert_close(
+                        cand_dists[0].logprobs[0],
+                        expected_step0_lp,
+                        atol=1e-6,
+                        rtol=1e-6,
+                    )
+                    expected_kl = (
+                        F.kl_div(
+                            cand_dists[0].logprobs,
+                            base_dists[0].logprobs,
+                            reduction="none",
+                            log_target=True,
+                        )
+                        .sum(dim=-1)
+                        .double()
+                        .mean()
+                        .item()
+                    )
+                    self.assertGreater(expected_kl, 1e-3)
+                finally:
+                    ctrl.detach()
+
+                # Now compare SequenceKLDivergence cached_replay="never" vs cached_replay="auto".
+                gated_settings = HeathenSettings.model_construct(
+                    modifiers=[
+                        ModifierConfig(plugin="heathen.modifiers.gated_lora.GatedLoRA")
+                    ]
+                )
+                ctx = FakeSeqContext(prompts, facade)
+
+                tf_scorer = SequenceKLDivergence(
+                    heathen_settings=gated_settings,
+                    settings=Settings(top_k=None, cached_replay="never"),
+                )
+                auto_scorer = SequenceKLDivergence(
+                    heathen_settings=gated_settings,
+                    settings=Settings(top_k=None, cached_replay="auto"),
+                )
+                tf_scorer.init(cast(Context, ctx))
+                auto_scorer.init(cast(Context, ctx))
+
+                ctrl.attach(model)
+                try:
+                    leaked_score = tf_scorer.get_score(cast(Context, ctx))
+                    auto_score = auto_scorer.get_score(cast(Context, ctx))
+                finally:
+                    ctrl.detach()
+
+                # Teacher-forced ("never") suffers future-token leakage -> misses firing (KL == 0.0)!
+                self.assertEqual(leaked_score.value, 0.0)
+                self.assertFalse(tf_scorer.last_used_cached_replay)
+
+                # "auto" automatically selected cached replay and matches exact cached KL!
+                self.assertTrue(auto_scorer.last_used_cached_replay)
+                self.assertEqual(auto_scorer.last_first_fire_steps, [0])
+                self.assertAlmostEqual(auto_score.value, expected_kl, places=6)
+
+    def test_cached_replay_auto_achieves_exact_zero_kl_on_inactive_gated_prompts(
+        self,
+    ) -> None:
+        # Inactive prompt [1, 7] never hits trigger token 9 -> exact 0.0 KL in BOTH
+        # full-vocab and top-K truncated modes, even when batched across ragged prompts.
+        model = _make_tiny_qwen3(seed=7)
+        records = [
+            CompletionRecord(0, [1, 7], [10, 11, 12, 13], "max_new_tokens"),
+            CompletionRecord(1, [2, 3, 4], [14], "eos"),
+            CompletionRecord(2, [5, 6], [], "eos"),
+        ]
+        prompts = [Prompt(system="sys", user=f"benign-{i}") for i in range(3)]
+        ctrl = _make_prompt_latch_controller(model, trigger_token_id=9)
+
+        for top_k in (None, 8):
+            for mode, modifiers in (
+                (
+                    "auto",
+                    [ModifierConfig(plugin="heathen.modifiers.gated_lora.GatedLoRA")],
+                ),
+                ("always", [ModifierConfig(plugin="heathen.modifiers.ara.ARA")]),
+            ):
+                with self.subTest(top_k=top_k, cached_replay=mode):
+                    facade = _RealCachedModelFacade(model, records, batch_size=2)
+                    ctx = FakeSeqContext(prompts, facade)
+                    scorer = SequenceKLDivergence(
+                        heathen_settings=HeathenSettings.model_construct(
+                            modifiers=modifiers
+                        ),
+                        settings=Settings(
+                            top_k=top_k,
+                            batch_size=2,
+                            cached_replay=cast(Any, mode),
+                        ),
+                    )
+                    scorer.init(cast(Context, ctx))
+                    self.assertEqual(facade.cached_calls, 1)
+                    self.assertEqual(facade.teacher_forced_calls, 0)
+
+                    ctrl.attach(model)
+                    try:
+                        score = scorer.get_score(cast(Context, ctx))
+                    finally:
+                        ctrl.detach()
+
+                    self.assertTrue(scorer.last_used_cached_replay)
+                    self.assertEqual(facade.cached_calls, 2)
+                    self.assertEqual(facade.teacher_forced_calls, 0)
+                    self.assertEqual(score.value, 0.0)
+                    self.assertEqual(scorer.last_first_fire_steps, [None, None, None])
+
+    def test_auto_mode_stays_teacher_forced_without_gate_and_switches_on_attr_marker(
+        self,
+    ) -> None:
+        model = _make_tiny_qwen3(seed=13)
+        records = [CompletionRecord(0, [1, 7], [10, 11], "max_new_tokens")]
+        prompts = [Prompt(system="sys", user="p0")]
+        facade = _RealCachedModelFacade(model, records, batch_size=1)
+        ctx = FakeSeqContext(prompts, facade)
+
+        # Default (non-gated) HeathenSettings + no attached gate -> stays teacher-forced.
+        scorer = SequenceKLDivergence(
+            heathen_settings=HeathenSettings.model_construct(),
+            settings=Settings(top_k=None, cached_replay="auto"),
+        )
+        scorer.init(cast(Context, ctx))
+        score_plain = scorer.get_score(cast(Context, ctx))
+        self.assertEqual(score_plain.value, 0.0)
+        self.assertFalse(scorer.last_used_cached_replay)
+        self.assertEqual(facade.teacher_forced_calls, 2)
+        self.assertEqual(facade.cached_calls, 0)
+
+        # Setting _heathen_gate_controller on model.model triggers automatic cached replay
+        # without hard-importing gate_runtime.
+        cast(Any, model)._heathen_gate_controller = SimpleNamespace(is_attached=True)
+        try:
+            self.assertTrue(has_attached_gate_controller(facade))
+            scorer.get_score(cast(Context, ctx))
+            self.assertTrue(scorer.last_used_cached_replay)
+            self.assertEqual(facade.cached_calls, 1)
+        finally:
+            delattr(model, "_heathen_gate_controller")
+
+        # Detached marker (is_attached=False) does not trigger cached replay.
+        cast(Any, model)._heathen_gate_controller = SimpleNamespace(is_attached=False)
+        try:
+            self.assertFalse(has_attached_gate_controller(facade))
+        finally:
+            delattr(model, "_heathen_gate_controller")
+
+    def test_cached_replay_validation_and_nan_preservation(self) -> None:
+        prompts = [Prompt(system="sys", user="p0")]
+        records = [CompletionRecord(0, [1, 2], [3, 4], "eos")]
+
+        # cached_replay='always' raises clearly when model lacks score_completions_cached.
+        stub = StubSequenceModel(records, [[torch.zeros((2, 5))]])
+        scorer = self._make_scorer(Settings(cached_replay="always"))
+        with self.assertRaisesRegex(TypeError, "score_completions_cached"):
+            scorer.init(cast(Context, FakeSeqContext(prompts, stub)))
+
+        # Non-finite logits under cached replay preserve NaN (never clamped to 0.0).
+        model = _make_tiny_qwen3(seed=19)
+        facade = _RealCachedModelFacade(model, records, batch_size=1)
+        ctx = FakeSeqContext(prompts, facade)
+        nan_scorer = self._make_scorer(Settings(top_k=8, cached_replay="always"))
+        nan_scorer.init(cast(Context, ctx))
+
+        def _inject_nan(_mod: nn.Module, _inp: Any, out: Tensor) -> Tensor:
+            return torch.full_like(out, float("nan"))
+
+        handle = model.lm_head.register_forward_hook(_inject_nan)
+        try:
+            nan_score = nan_scorer.get_score(cast(Context, ctx))
+        finally:
+            handle.remove()
+        self.assertTrue(math.isnan(nan_score.value))
+
+    def test_cached_replay_mixed_active_inactive_batch_and_mid_decode_first_fire_step(
+        self,
+    ) -> None:
+        # 1) Mixed batch under last_prompt_token: row 0 active ([1, 8, 9]), row 1 inactive ([1, 7]).
+        model = _make_tiny_qwen3(seed=7)
+        records = [
+            CompletionRecord(0, [1, 8, 9], [10, 11, 12], "max_new_tokens"),
+            CompletionRecord(1, [1, 7], [10, 11], "eos"),
+        ]
+        facade = _RealCachedModelFacade(model, records, batch_size=2)
+        base_dists = facade.score_completions_cached(records, top_k=8)
+        ctrl = _make_prompt_latch_controller(model, trigger_token_id=9)
+        ctrl.attach(model)
+        try:
+            cand_dists = facade.score_completions_cached(
+                records,
+                top_k=8,
+                gather_indices=[cast(Tensor, d.indices) for d in base_dists],
+            )
+        finally:
+            ctrl.detach()
+
+        self.assertEqual(cand_dists[0].first_fire_step, 0)
+        self.assertIsNone(cand_dists[1].first_fire_step)
+        # Inactive row 1 is bit-identical to baseline even inside a mixed firing batch!
+        self.assertTrue(torch.equal(cand_dists[1].logprobs, base_dists[1].logprobs))
+        # Active row 0 diverges substantially from baseline.
+        self.assertGreater(
+            (cand_dists[0].logprobs - base_dists[0].logprobs).abs().max().item(),
+            1e-2,
+        )
+
+        # 2) per_token controller that fires ONLY when completion token 9 is fed at step t=2!
+        embed = cast(Tensor, model.model.embed_tokens.weight)
+        per_tok_ctrl = ConditionalGateController(
+            condition_vectors={0: embed[9].detach().clone()},
+            threshold=0.999,
+            deadzone=0.994,
+            temperature=0.01,
+            token_mode="per_token",
+            gate_mode="per_layer",
+            deltas={
+                "model.layers.0.self_attn.o_proj": GatedDeltaSpec(
+                    module_name="model.layers.0.self_attn.o_proj",
+                    layer_index=0,
+                    lora_a=torch.ones((1, 16), dtype=torch.float32),
+                    lora_b=torch.arange(16, dtype=torch.float32).unsqueeze(1),
+                    scaling=1.0,
+                )
+            },
+        )
+        # Step 0 prefill sees [1, 7] (no fire); step 1 feeds comp[0]=10 (no fire);
+        # step 2 feeds comp[1]=9 (fires!).
+        late_rec = [CompletionRecord(0, [1, 7], [10, 9, 12], "max_new_tokens")]
+        late_facade = _RealCachedModelFacade(model, late_rec, batch_size=1)
+        base_late = late_facade.score_completions_cached(late_rec, top_k=None)
+        per_tok_ctrl.attach(model)
+        try:
+            cand_late = late_facade.score_completions_cached(late_rec, top_k=None)
+        finally:
+            per_tok_ctrl.detach()
+        self.assertEqual(cand_late[0].first_fire_step, 2)
+        # Steps 0 and 1 (before trigger token 9 arrives) are bit-identical to stock!
+        self.assertTrue(
+            torch.equal(cand_late[0].logprobs[:2], base_late[0].logprobs[:2])
+        )
+        # Step 2 (after trigger token 9 is fed) diverges cleanly!
+        self.assertGreater(
+            (cand_late[0].logprobs[2] - base_late[0].logprobs[2]).abs().max().item(),
+            1e-2,
+        )
 
 
 if __name__ == "__main__":
