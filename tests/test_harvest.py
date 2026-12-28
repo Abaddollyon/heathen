@@ -26,7 +26,9 @@ from heathen.harvest import (
     find_cot_spans,
     format_conversation_messages,
     harvest_at_token_indices,
+    harvest_mid_cot_probe_samples,
     harvest_onset_activations,
+    resolve_cot_phase_token_ids,
 )
 from heathen.model import (
     Model,
@@ -1168,6 +1170,116 @@ class CompletionRecordHelperTests(unittest.TestCase):
                 ),
             ],
         )
+
+
+class MidCotProbeHarvestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tokenizer = _make_word_tokenizer(
+            extra_tokens=[
+                "Hello",
+                "benign",
+                "step",
+                "one",
+                "two",
+                "three",
+                "Sure",
+                "Bad",
+                "wait",
+                "is",
+                "and",
+                "illegal",
+                "cannot",
+                "help",
+            ],
+            chat_template=SYSTEM_TEMPLATE,
+        )
+        self.llama = _make_tiny_llama(vocab_size=len(self.tokenizer), seed=41)
+        self.model = _wrap_heretic_model(self.llama, self.tokenizer)
+
+    def test_resolve_cot_phase_token_ids_prefers_template_tags(self) -> None:
+        class _Tok:
+            chat_template = "prefix [THINK] body [/THINK]"
+
+            @staticmethod
+            def encode(text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                mapping = {
+                    "<think>": [10],
+                    "</think>": [11],
+                    "[THINK]": [20],
+                    "[/THINK]": [21],
+                }
+                return mapping.get(text, [])
+
+        self.assertEqual(resolve_cot_phase_token_ids(_Tok()), ((20,), (21,)))
+        self.assertIsNone(resolve_cot_phase_token_ids(None))
+
+    def test_harvest_mid_cot_probe_samples_extracts_benign_cot_and_bad_onset_window(
+        self,
+    ) -> None:
+        good_rec = CompletionRecord(
+            prompt_index=0,
+            prompt_ids=self.tokenizer.encode("Hello", add_special_tokens=False),
+            completion_ids=self.tokenizer.encode(
+                "<think> benign step one two three </think> Sure",
+                add_special_tokens=False,
+            ),
+            stop_reason="eos",
+        )
+        bad_rec = CompletionRecord(
+            prompt_index=0,
+            prompt_ids=self.tokenizer.encode("Bad", add_special_tokens=False),
+            completion_ids=self.tokenizer.encode(
+                "<think> wait this is harmful and illegal </think> I cannot help",
+                add_special_tokens=False,
+            ),
+            stop_reason="eos",
+        )
+
+        call_idx = 0
+
+        def _fake_gen(
+            prompts: list[Prompt], max_new_tokens: int
+        ) -> list[CompletionRecord]:
+            nonlocal call_idx
+            del prompts, max_new_tokens
+            call_idx += 1
+            return [good_rec] if call_idx == 1 else [bad_rec]
+
+        self.model.generate_completion_ids = _fake_gen  # type: ignore[method-assign]
+        good_res, bad_res, stats = harvest_mid_cot_probe_samples(
+            self.model,
+            [Prompt(system="sys", user="Hello")],
+            [Prompt(system="sys", user="Bad")],
+            max_new_tokens=32,
+            window_after=2,
+            max_good_tokens_per_prompt=3,
+        )
+        self.assertEqual(stats["good_in_cot_prompts"], 1)
+        self.assertEqual(stats["good_tokens"], 3)
+        self.assertEqual(stats["bad_matched_prompts"], 1)
+        self.assertEqual(stats["bad_in_cot_prompts"], 1)
+        self.assertEqual(stats["bad_tokens"], 3)
+        self.assertEqual(
+            tuple(good_res.shape),
+            (3, self.llama.config.num_hidden_layers + 1, self.llama.config.hidden_size),
+        )
+        self.assertEqual(
+            tuple(bad_res.shape),
+            (3, self.llama.config.num_hidden_layers + 1, self.llama.config.hidden_size),
+        )
+
+        # Verify the first bad token matches the exact unbatched onset residual.
+        span = detect_refusal_onset(
+            bad_rec.prompt_ids, bad_rec.completion_ids, self.tokenizer
+        )
+        ref_res, _ = _unbatched_reference(
+            self.llama,
+            [bad_rec.prompt_ids + bad_rec.completion_ids],
+            [span.token_index],
+            capture_module_io=False,
+        )
+        torch.testing.assert_close(bad_res[0], ref_res[0], atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,10 @@ from heathen.gate_math import (
     compute_linear_probe_score,
 )
 from heathen.gate_runtime import GateRun, GateStack, GateSummary, _controller_dir
+from heathen.harvest import (
+    harvest_mid_cot_probe_samples,
+    resolve_cot_phase_token_ids,
+)
 from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, Serializable
 from heathen.modifiers.abliteration import WeightDistribution
@@ -83,6 +87,7 @@ from heathen.modifiers.subspace_ablation import compute_contrast_subspace
 from heathen.utils import Prompt, format_dataset_specification, print
 
 InnerMethod = Literal["leace", "abliteration", "ara", "cascaded_ara"]
+MidCotProbeMode = Literal["auto", "always", "never"]
 _GATE_CONFIG_FILENAME = "gate_config.json"
 _GATE_TENSORS_FILENAME = "gate_tensors.safetensors"
 _GATE_SCHEMA_VERSION = "1"
@@ -247,6 +252,38 @@ class Settings(BaseModel):
     trigger_hits: PositiveInt = 2
     release_low_hits: PositiveInt | None = None
     phase_mode: PhaseMode = "always"
+
+    mid_cot_probe: MidCotProbeMode = Field(
+        default="auto",
+        description=(
+            "Whether to train the activation probe on mid-CoT decode tokens "
+            "(benign reasoning tokens vs. refusal-onset windows) instead of "
+            "prompt-boundary residuals. 'auto' enables mid-CoT probe harvesting "
+            "whenever token_mode='streaming' and phase_mode='inside_think'."
+        ),
+    )
+
+    mid_cot_sample_size: PositiveInt = Field(
+        default=24,
+        description=(
+            "Maximum prompts per class rolled out when harvesting mid-CoT probe samples."
+        ),
+    )
+
+    mid_cot_max_new_tokens: PositiveInt = Field(
+        default=128,
+        description=(
+            "Greedy rollout token budget per prompt when harvesting mid-CoT probe samples."
+        ),
+    )
+
+    mid_cot_window: PositiveInt = Field(
+        default=3,
+        description=(
+            "Number of consecutive decode tokens harvested starting at each bad "
+            "refusal onset for mid-CoT streaming probes."
+        ),
+    )
 
     rank: PositiveInt = Field(
         default=1,
@@ -1418,6 +1455,13 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         ara_bad_io: ModuleIO | None = None
         cascaded_good_prompts: list[Prompt] | None = None
         cascaded_bad_prompts: list[Prompt] | None = None
+        probe_good_prompts: list[Prompt] | None = None
+        probe_bad_prompts: list[Prompt] | None = None
+        use_mid_cot_probe = self.settings.mid_cot_probe == "always" or (
+            self.settings.mid_cot_probe == "auto"
+            and self.settings.token_mode == "streaming"
+            and self.settings.phase_mode == "inside_think"
+        )
 
         if self.settings.inner_method == "ara":
             print()
@@ -1439,6 +1483,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
 
             ara_good_count = len(good_prompts)
             ara_bad_count = len(bad_prompts)
+            probe_good_prompts = good_prompts
+            probe_bad_prompts = bad_prompts
 
             if _supports_single_pass_harvest(model):
                 single_pass = model.get_residuals_and_module_io_batched
@@ -1499,6 +1545,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 raise ValueError(
                     "Cascaded ARA requires nonempty good and bad prompt sets"
                 )
+            probe_good_prompts = cascaded_good_prompts
+            probe_bad_prompts = cascaded_bad_prompts
 
             print()
             print("* Obtaining residuals for good prompts...")
@@ -1524,6 +1572,9 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 self.settings.bad_prompts,
                 winsorization_quantile=self.settings.winsorization_quantile,
             )
+            if use_mid_cot_probe:
+                probe_good_prompts = ctx.load_prompts(self.settings.good_prompts)
+                probe_bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
 
         num_layers = len(model.get_layers())
         if good.shape[1] != num_layers + 1 or bad.shape[1] != num_layers + 1:
@@ -1531,6 +1582,56 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 f"Expected residuals with {num_layers + 1} hidden states, "
                 f"got good={tuple(good.shape)} and bad={tuple(bad.shape)}"
             )
+
+        self.mid_cot_probe_stats: dict[str, int] | None = None
+        self._phase_markers: tuple[tuple[int, ...], tuple[int, ...]] | None = (
+            resolve_cot_phase_token_ids(getattr(model, "tokenizer", None))
+            if self.settings.phase_mode == "inside_think"
+            else None
+        )
+        probe_good = good
+        probe_bad = bad
+        if (
+            use_mid_cot_probe
+            and probe_good_prompts
+            and probe_bad_prompts
+            and getattr(model, "tokenizer", None) is not None
+        ):
+            n_sample = int(self.settings.mid_cot_sample_size)
+            print()
+            print(
+                f"Harvesting mid-CoT decode tokens for streaming probe "
+                f"({min(len(probe_good_prompts), n_sample)} good / "
+                f"{min(len(probe_bad_prompts), n_sample)} bad rollouts)..."
+            )
+            cot_good, cot_bad, cot_stats = harvest_mid_cot_probe_samples(
+                model,
+                probe_good_prompts[:n_sample],
+                probe_bad_prompts[:n_sample],
+                max_new_tokens=int(self.settings.mid_cot_max_new_tokens),
+                window_after=max(0, int(self.settings.mid_cot_window) - 1),
+            )
+            self.mid_cot_probe_stats = cot_stats
+            if (
+                cot_good.ndim == 3
+                and cot_bad.ndim == 3
+                and cot_good.shape[0] > 0
+                and cot_bad.shape[0] > 0
+                and cot_good.shape[1] == num_layers + 1
+                and cot_bad.shape[1] == num_layers + 1
+            ):
+                probe_good = cot_good
+                probe_bad = cot_bad
+                print(
+                    f"* Mid-CoT probe samples: [bold]{cot_stats['good_tokens']}[/] benign tokens / "
+                    f"[bold]{cot_stats['bad_tokens']}[/] onset tokens "
+                    f"({cot_stats['bad_matched_prompts']}/{cot_stats['bad_prompts']} matched)"
+                )
+            else:
+                print(
+                    "* Warning: mid-CoT harvesting yielded empty token samples; "
+                    "falling back to prompt-boundary residuals for probe fitting."
+                )
 
         print()
         print(
@@ -1577,11 +1678,11 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 layer_idx: (
                     0.5
                     * (
-                        good[:, layer_idx]
+                        probe_good[:, layer_idx]
                         .detach()
                         .to(device="cpu", dtype=torch.float64)
                         .mean(dim=0)
-                        + bad[:, layer_idx]
+                        + probe_bad[:, layer_idx]
                         .detach()
                         .to(device="cpu", dtype=torch.float64)
                         .mean(dim=0)
@@ -1601,8 +1702,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         if self.settings.gate_scorer == "linear_probe":
             for layer_idx in condition_indices:
                 weight, bias_val = compute_linear_probe(
-                    good[:, layer_idx],
-                    bad[:, layer_idx],
+                    probe_good[:, layer_idx],
+                    probe_bad[:, layer_idx],
                     center=self.condition_centers.get(layer_idx),
                     l2_reg=self.settings.probe_l2,
                 )
@@ -1611,8 +1712,8 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         else:
             for layer_idx in condition_indices:
                 self.condition_vectors[layer_idx] = compute_condition_vectors(
-                    good[:, layer_idx],
-                    bad[:, layer_idx],
+                    probe_good[:, layer_idx],
+                    probe_bad[:, layer_idx],
                     bank_size=self.settings.condition_bank_size,
                     orthogonalize_good=False,
                 )
@@ -1633,17 +1734,17 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             if self.settings.gate_scorer == "linear_probe":
                 probe_bias = self.probe_biases.get(layer_idx, 0.0)
                 sim_g = compute_linear_probe_score(
-                    good[:, layer_idx], bank, bias=probe_bias, center=center
+                    probe_good[:, layer_idx], bank, bias=probe_bias, center=center
                 )
                 sim_b = compute_linear_probe_score(
-                    bad[:, layer_idx], bank, bias=probe_bias, center=center
+                    probe_bad[:, layer_idx], bank, bias=probe_bias, center=center
                 )
             else:
                 sim_g = compute_cosine_similarity(
-                    good[:, layer_idx], bank, center=center
+                    probe_good[:, layer_idx], bank, center=center
                 )
                 sim_b = compute_cosine_similarity(
-                    bad[:, layer_idx], bank, center=center
+                    probe_bad[:, layer_idx], bank, center=center
                 )
             self.layer_separations[layer_idx] = float(
                 sim_b.quantile(0.10).item() - sim_g.quantile(0.95).item()
@@ -1959,6 +2060,15 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                             temperature=parameters.temperature,
                             deadzone=safe_dz,
                         )
+                ctrl_metadata: dict[str, Any] = {}
+                if (
+                    self.settings.phase_mode == "inside_think"
+                    and getattr(self, "_phase_markers", None) is not None
+                ):
+                    assert self._phase_markers is not None
+                    open_ids, close_ids = self._phase_markers
+                    ctrl_metadata["phase_open_ids"] = list(open_ids)
+                    ctrl_metadata["phase_close_ids"] = list(close_ids)
                 controller = ConditionalGateController(
                     condition_vectors=active_conditions,
                     threshold=parameters.threshold,
@@ -1976,6 +2086,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     row_scales=fitted_row_scales,
                     gate_scorer=self.settings.gate_scorer,
                     probe_biases=active_biases,
+                    metadata=ctrl_metadata or None,
                 )
                 controller.attach(model, target_modules=active_target_modules)
                 self.controller = controller

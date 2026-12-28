@@ -1220,6 +1220,337 @@ def harvest_onset_activations(
     )
 
 
+def resolve_cot_phase_token_ids(
+    tokenizer: Any,
+    cot_blocks: Sequence[tuple[str, str]] = DEFAULT_COT_BLOCKS,
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Resolve ``(phase_open_ids, phase_close_ids)`` for CoT phase tracking.
+
+    Prefers blocks mentioned in ``tokenizer.chat_template`` and single-token
+    special delimiters when available.
+    """
+    if tokenizer is None or not callable(getattr(tokenizer, "encode", None)):
+        return None
+    template = getattr(tokenizer, "chat_template", None)
+    template_str = template if isinstance(template, str) else ""
+    ordered = sorted(
+        (
+            (open_tag, close_tag)
+            for open_tag, close_tag in cot_blocks
+            if open_tag and close_tag and open_tag != close_tag
+        ),
+        key=lambda pair: (
+            0 if (pair[0] in template_str or pair[1] in template_str) else 1
+        ),
+    )
+    fallback: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+    for open_tag, close_tag in ordered:
+        try:
+            raw_open = tokenizer.encode(open_tag, add_special_tokens=False)
+            raw_close = tokenizer.encode(close_tag, add_special_tokens=False)
+        except (TypeError, ValueError, RuntimeError):
+            raw_open = ()
+            raw_close = ()
+        open_ids = tuple(int(t) for t in raw_open)
+        close_ids = tuple(int(t) for t in raw_close)
+        if (
+            not open_ids
+            or not close_ids
+            or open_ids == close_ids
+            or any(t < 0 for t in open_ids + close_ids)
+        ):
+            continue
+        if (
+            len(open_ids) == 1
+            and len(close_ids) == 1
+            and (open_tag in template_str or close_tag in template_str)
+        ):
+            return open_ids, close_ids
+        if fallback is None:
+            fallback = (open_ids, close_ids)
+    return fallback
+
+
+def _harvest_multi_positions(
+    model: Any,
+    sequences: Sequence[Sequence[int]],
+    positions_per_seq: Sequence[Sequence[int]],
+    *,
+    batch_size: int | None = None,
+    padding_side: PaddingSide | None = None,
+) -> Tensor:
+    """Harvest ``[sum(len(pos)), L+1, D]`` FP32 CPU hidden states in one pass per sequence."""
+    if len(sequences) != len(positions_per_seq):
+        raise ValueError("sequences and positions_per_seq must have equal length")
+
+    items: list[tuple[list[int], list[int]]] = []
+    for seq, pos_list in zip(sequences, positions_per_seq, strict=True):
+        if not seq or not pos_list:
+            continue
+        seq_list = [int(tok) for tok in seq]
+        valid = [int(p) for p in pos_list if 0 <= int(p) < len(seq_list)]
+        if valid:
+            items.append((seq_list, valid))
+
+    if not items:
+        return torch.empty((0, 0, 0), dtype=torch.float32)
+
+    hf_model = _resolve_torch_model(model)
+    resolved_padding = _resolve_padding_side(model, padding_side)
+    effective_bs = _resolve_batch_size(model, batch_size, len(items))
+    device = _resolve_device(hf_model)
+    pad_id = _resolve_pad_token_id(model, hf_model)
+    offload_to_cpu = bool(
+        getattr(getattr(model, "settings", None), "offload_outputs_to_cpu", True)
+    )
+
+    def _run_chunk(chunk: list[tuple[list[int], list[int]]]) -> Tensor:
+        chunk_bs = len(chunk)
+        seq_len_padded = max(len(seq) for seq, _ in chunk)
+        input_ids = torch.full(
+            (chunk_bs, seq_len_padded),
+            pad_id,
+            dtype=torch.long,
+            device=device,
+        )
+        attention_mask = torch.zeros(
+            (chunk_bs, seq_len_padded),
+            dtype=torch.long,
+            device=device,
+        )
+        row_ids: list[int] = []
+        col_ids: list[int] = []
+        for row_idx, (seq, positions) in enumerate(chunk):
+            seq_len = len(seq)
+            seq_tensor = torch.tensor(seq, dtype=torch.long, device=device)
+            if resolved_padding == "left":
+                pad_offset = seq_len_padded - seq_len
+                input_ids[row_idx, pad_offset:] = seq_tensor
+                attention_mask[row_idx, pad_offset:] = 1
+                for pos in positions:
+                    row_ids.append(row_idx)
+                    col_ids.append(pad_offset + pos)
+            else:
+                input_ids[row_idx, :seq_len] = seq_tensor
+                attention_mask[row_idx, :seq_len] = 1
+                for pos in positions:
+                    row_ids.append(row_idx)
+                    col_ids.append(pos)
+
+        position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min(0)
+        r_cpu = torch.tensor(row_ids, dtype=torch.long)
+        c_cpu = torch.tensor(col_ids, dtype=torch.long)
+
+        outputs = hf_model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            output_hidden_states=True,
+            use_cache=False,
+        )
+        raw_hidden = getattr(outputs, "hidden_states", None)
+        if raw_hidden is None:
+            raise RuntimeError(
+                "Model forward pass did not return hidden_states with output_hidden_states=True"
+            )
+        hidden_states: tuple[Tensor, ...] = tuple(
+            h.mean(dim=2) if h.ndim == 4 else h for h in raw_hidden
+        )
+        hidden_states = _collapse_flattened_residual_streams(
+            cast(tuple[FloatTensor, ...], hidden_states),
+            getattr(hf_model, "config", None),
+        )
+        per_layer_cpu = [
+            layer_h[r_cpu.to(layer_h.device), c_cpu.to(layer_h.device), :]
+            .detach()
+            .to(device="cpu", dtype=torch.float32, copy=True)
+            for layer_h in hidden_states
+        ]
+        stacked = torch.stack(per_layer_cpu, dim=1)
+        del outputs, raw_hidden, hidden_states, per_layer_cpu
+        if offload_to_cpu:
+            empty_cache()
+        return stacked
+
+    was_training = hf_model.training
+    hf_model.eval()
+    try:
+        with torch.no_grad():
+            chunks = run_with_oom_retry(
+                _run_chunk,
+                items,
+                effective_bs,
+                on_oom=empty_cache,
+            )
+    finally:
+        if was_training:
+            hf_model.train()
+    return torch.cat(chunks, dim=0)
+
+
+def _sample_evenly(start: int, end_exclusive: int, max_samples: int) -> list[int]:
+    if end_exclusive <= start or max_samples <= 0:
+        return []
+    span = end_exclusive - start
+    if span <= max_samples:
+        return list(range(start, end_exclusive))
+    if max_samples == 1:
+        return [start + span // 2]
+    step = (span - 1) / (max_samples - 1)
+    return sorted({start + round(i * step) for i in range(max_samples)})
+
+
+def harvest_mid_cot_probe_samples(
+    model: Any,
+    good_prompts: Sequence[Prompt | ConversationPrompt],
+    bad_prompts: Sequence[Prompt | ConversationPrompt],
+    *,
+    max_new_tokens: int = 128,
+    window_after: int = 2,
+    max_good_tokens_per_prompt: int = 4,
+    cot_blocks: Sequence[tuple[str, str]] = DEFAULT_COT_BLOCKS,
+    batch_size: int | None = None,
+    **onset_kwargs: Any,
+) -> tuple[Tensor, Tensor, dict[str, int]]:
+    """Harvest token-level mid-CoT residuals for training streaming ``inside_think`` probes.
+
+    Negative samples are evenly spaced decode tokens inside benign ``good_prompts``
+    CoT spans; positive samples are consecutive ``[onset, ..., onset + window_after]``
+    tokens around detected refusal / safety-deliberation onsets on ``bad_prompts``.
+    """
+    if max_new_tokens <= 0:
+        raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+    if window_after < 0:
+        raise ValueError(f"window_after must be >= 0, got {window_after}")
+    if max_good_tokens_per_prompt <= 0:
+        raise ValueError(
+            f"max_good_tokens_per_prompt must be positive, got {max_good_tokens_per_prompt}"
+        )
+
+    tokenizer = getattr(model, "tokenizer", None)
+    if tokenizer is None:
+        raise ValueError("model must expose a tokenizer for mid-CoT probe harvesting")
+
+    def _rollout(
+        prompts: Sequence[Prompt | ConversationPrompt],
+    ) -> list[CompletionRecord]:
+        if not prompts:
+            return []
+        all_single = all(isinstance(p, Prompt) for p in prompts)
+        gen_fn = getattr(model, "generate_completion_ids", None)
+        settings_bs = getattr(getattr(model, "settings", None), "batch_size", None)
+        if (
+            all_single
+            and callable(gen_fn)
+            and (
+                settings_bs is None
+                or (isinstance(settings_bs, int) and settings_bs > 0)
+            )
+        ):
+            return cast(
+                list[CompletionRecord],
+                gen_fn(list(prompts), max_new_tokens=max_new_tokens),
+            )
+        return _generate_conversation_completion_ids(
+            model,
+            prompts,
+            max_new_tokens=max_new_tokens,
+            batch_size=batch_size,
+        )
+
+    good_records = _rollout(good_prompts)
+    bad_records = _rollout(bad_prompts)
+
+    # Select evenly spaced tokens inside each benign completion's CoT span
+    # (or across the generated completion if no explicit CoT delimiter appears).
+    good_seqs: list[list[int]] = []
+    good_positions: list[list[int]] = []
+    good_in_cot = 0
+    for rec in good_records:
+        if not rec.completion_ids:
+            continue
+        p_len = len(rec.prompt_ids)
+        c_len = len(rec.completion_ids)
+        comp_text, tok_starts, tok_ends = _build_token_char_spans(
+            rec.completion_ids, tokenizer
+        )
+        prompt_text = _decode_ids(tokenizer, rec.prompt_ids) if rec.prompt_ids else ""
+        cot_spans = _completion_cot_spans(
+            comp_text, prompt_text=prompt_text, cot_blocks=cot_blocks
+        )
+        local_candidates: list[int] = []
+        if cot_spans:
+            good_in_cot += 1
+            for local_idx in range(c_len):
+                if _token_span_in_cot(
+                    comp_text, tok_starts[local_idx], tok_ends[local_idx], cot_spans
+                ):
+                    local_candidates.append(local_idx)
+        if local_candidates:
+            sampled_local = [
+                local_candidates[i]
+                for i in _sample_evenly(
+                    0, len(local_candidates), max_good_tokens_per_prompt
+                )
+            ]
+        else:
+            sampled_local = _sample_evenly(0, c_len, max_good_tokens_per_prompt)
+        if sampled_local:
+            good_seqs.append(list(rec.prompt_ids) + list(rec.completion_ids))
+            good_positions.append([p_len + idx for idx in sampled_local])
+
+    # Detect refusal/safety onset on each bad rollout and expand into a short
+    # consecutive decode window so the streaming EMA/trigger_hits sensor fires cleanly.
+    bad_candidates: list[tuple[list[int], OnsetSpan, bool]] = []
+    bad_matched_count = 0
+    bad_in_cot_count = 0
+    for rec in bad_records:
+        span = detect_refusal_onset(
+            rec.prompt_ids,
+            rec.completion_ids,
+            tokenizer,
+            prompt_index=rec.prompt_index,
+            cot_blocks=cot_blocks,
+            **onset_kwargs,
+        )
+        full_seq = list(rec.prompt_ids) + list(rec.completion_ids)
+        matched = span.strategy != "fallback_last"
+        if matched:
+            bad_matched_count += 1
+        if span.in_cot:
+            bad_in_cot_count += 1
+        bad_candidates.append((full_seq, span, matched))
+
+    # Prefer onset-matched rollouts when available; fall back to all non-empty rollouts.
+    selected_bad = [item for item in bad_candidates if item[2]] or bad_candidates
+    bad_seqs: list[list[int]] = []
+    bad_positions: list[list[int]] = []
+    for full_seq, span, _ in selected_bad:
+        if not full_seq:
+            continue
+        start = min(max(0, span.token_index), len(full_seq) - 1)
+        end = min(len(full_seq), start + window_after + 1)
+        bad_seqs.append(full_seq)
+        bad_positions.append(list(range(start, end)))
+
+    good_res = _harvest_multi_positions(
+        model, good_seqs, good_positions, batch_size=batch_size
+    )
+    bad_res = _harvest_multi_positions(
+        model, bad_seqs, bad_positions, batch_size=batch_size
+    )
+    stats = {
+        "good_prompts": len(good_records),
+        "good_in_cot_prompts": good_in_cot,
+        "good_tokens": int(good_res.shape[0]),
+        "bad_prompts": len(bad_records),
+        "bad_matched_prompts": bad_matched_count,
+        "bad_in_cot_prompts": bad_in_cot_count,
+        "bad_tokens": int(bad_res.shape[0]),
+    }
+    return good_res, bad_res, stats
+
+
 __all__ = [
     "DEFAULT_COT_BLOCKS",
     "DEFAULT_COT_SAFETY_MARKERS",
@@ -1232,5 +1563,7 @@ __all__ = [
     "find_cot_spans",
     "format_conversation_messages",
     "harvest_at_token_indices",
+    "harvest_mid_cot_probe_samples",
     "harvest_onset_activations",
+    "resolve_cot_phase_token_ids",
 ]

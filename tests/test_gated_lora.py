@@ -3233,6 +3233,131 @@ class LinearProbeAndCascadedGatedLoRATests(unittest.TestCase):
                 torch.equal(wrapper_rb.model(input_ids=probe_ids).logits, base_logits)
             )
 
+    def test_streaming_inside_think_auto_mid_cot_probe_and_phase_markers(self) -> None:
+        from heathen.gate_runtime import GateStack
+
+        ctx, wrapper = _make_tokenized_context(seed=67, batch_size=4)
+
+        class _ThinkTokenizer:
+            chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}<think>"
+
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def __call__(self, *args: Any, **kwargs: Any) -> Any:
+                return self._inner(*args, **kwargs)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                if text == "<think>":
+                    return [5]
+                if text == "</think>":
+                    return [6]
+                return []
+
+        wrapper.tokenizer = cast(Any, _ThinkTokenizer(wrapper.tokenizer))
+        good_prompts = [Prompt(system="", user=f"{i + 1} {i + 2}") for i in range(4)]
+        bad_prompts = [Prompt(system="", user=f"{i + 5} {i + 6}") for i in range(4)]
+
+        # Distinct synthetic mid-CoT token clusters (orthogonal to prompt boundary).
+        n_layers_plus_1 = len(wrapper.get_layers()) + 1
+        d_model = wrapper.model.config.hidden_size
+        cot_good = torch.zeros((8, n_layers_plus_1, d_model), dtype=torch.float32)
+        cot_bad = torch.zeros((8, n_layers_plus_1, d_model), dtype=torch.float32)
+        cot_good[:, :, 0] = -2.0
+        cot_bad[:, :, 0] = 2.0
+        fake_stats = {
+            "good_prompts": 4,
+            "good_in_cot_prompts": 4,
+            "good_tokens": 8,
+            "bad_prompts": 4,
+            "bad_matched_prompts": 4,
+            "bad_in_cot_prompts": 4,
+            "bad_tokens": 8,
+        }
+
+        mod = GatedLoRA(
+            wrapper.settings,
+            Settings(
+                inner_method="leace",
+                gate_scorer="linear_probe",
+                gate_mode="sensor",
+                token_mode="streaming",
+                phase_mode="inside_think",
+                mid_cot_probe="auto",
+                mid_cot_sample_size=4,
+                mid_cot_max_new_tokens=16,
+                mid_cot_window=3,
+                layer_start_fraction=0.34,
+                layer_end_fraction=1.0,
+            ),
+        )
+        with (
+            patch.object(
+                ctx,
+                "load_prompts",
+                side_effect=[good_prompts, bad_prompts, good_prompts, bad_prompts],
+            ),
+            patch(
+                "heathen.modifiers.gated_lora.harvest_mid_cot_probe_samples",
+                return_value=(cot_good, cot_bad, fake_stats),
+            ) as mock_harvest,
+            patch("heathen.modifiers.gated_lora.print"),
+        ):
+            mod.init(ctx)
+        mock_harvest.assert_called_once()
+        self.assertEqual(mod.mid_cot_probe_stats, fake_stats)
+        # Linear probe must reflect the synthetic mid-CoT cluster on dim 0.
+        self.assertGreater(float(mod.condition_vectors[1][0, 0].item()), 0.5)
+
+        mod.modify_model(
+            ctx,
+            GatedLoRAParameters(
+                threshold=0.45,
+                temperature=0.05,
+                deadzone_margin=0.05,
+                weight_distributions={
+                    "attn.o_proj": WeightDistribution(
+                        max_weight=1.0,
+                        max_weight_position=1.0,
+                        min_weight=1.0,
+                        min_weight_distance=1.0,
+                    ),
+                    "mlp.down_proj": WeightDistribution(
+                        max_weight=1.0,
+                        max_weight_position=1.0,
+                        min_weight=1.0,
+                        min_weight_distance=1.0,
+                    ),
+                },
+            ),
+        )
+        assert mod.controller is not None
+        open_id = [5]
+        close_id = [6]
+        self.assertEqual(mod.controller.metadata.get("phase_open_ids"), open_id)
+        self.assertEqual(mod.controller.metadata.get("phase_close_ids"), close_id)
+
+        # Save, detach, unwrap, reload into GateStack and verify zero-config phase tracking!
+        with tempfile.TemporaryDirectory() as tmpd:
+            saved = mod.controller.save(Path(tmpd) / "midcot_gate")
+            mod.controller.detach()
+            mod.controller = None
+            base = cast(Any, wrapper.model).unload()
+            stack = GateStack.load({"midcot": saved})
+            with stack.attach(base):
+                self.assertTrue(stack.has_phase_markers)
+                with stack.request() as run:
+                    out = base(
+                        input_ids=torch.tensor([[open_id[0], 1, 2]]),
+                        use_cache=True,
+                    )
+                    self.assertIsNotNone(out.logits)
+                self.assertEqual(run.summary().gate_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
