@@ -18,11 +18,12 @@ base model outputs.
 
 from __future__ import annotations
 
-import inspect
+import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,17 +33,36 @@ if TYPE_CHECKING:
     from typing import Self
 
 import torch
-import torch.nn.functional as F
 from optuna import Trial
 from peft import PeftModel
 from peft.tuners.lora.layer import LoraLayer
 from pydantic import BaseModel, Field, PositiveInt, model_validator
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load, load_file, save_file
 from torch import Tensor, nn
-from torch.utils.hooks import RemovableHandle
 
-from heathen.arch import get_decoder_layers
-from heathen.config import DatasetSpecification, SingleDatasetSpecification
+from heathen.config import (
+    DatasetSpecification,
+    ExportStrategy,
+    SingleDatasetSpecification,
+)
+from heathen.gate_math import (
+    GatedDeltaSpec,
+    GateMode,
+    GateScorer,
+    LayerGateConfig,
+    PhaseMode,
+    StreamingPolicy,
+    TokenMode,
+    _normalize_condition_bank,
+    _validate_probe_bank,
+    _validate_probe_bias,
+    compute_condition_vectors,
+    compute_cosine_similarity,
+    compute_gate,
+    compute_linear_probe,
+    compute_linear_probe_score,
+)
+from heathen.gate_runtime import GateRun, GateStack, GateSummary
 from heathen.model import Model, ModuleIO
 from heathen.modifier import Context, Modifier, Serializable
 from heathen.modifiers.abliteration import WeightDistribution
@@ -62,40 +82,19 @@ from heathen.modifiers.leace import (
 from heathen.modifiers.subspace_ablation import compute_contrast_subspace
 from heathen.utils import Prompt, format_dataset_specification, print
 
-TokenMode = Literal["per_token", "last_prompt_token"]
 InnerMethod = Literal["leace", "abliteration", "ara", "cascaded_ara"]
-GateMode = Literal["per_layer", "sticky_max", "sensor"]
-GateScorer = Literal["cosine", "linear_probe"]
-
 _GATE_CONFIG_FILENAME = "gate_config.json"
 _GATE_TENSORS_FILENAME = "gate_tensors.safetensors"
 _GATE_SCHEMA_VERSION = "1"
 _GATE_LINEAR_PROBE_SCHEMA_VERSION = "2"
+_GATE_POLICY_SCHEMA_VERSION = "3"
 _SUPPORTED_GATE_SCHEMA_VERSIONS = frozenset(
-    {_GATE_SCHEMA_VERSION, _GATE_LINEAR_PROBE_SCHEMA_VERSION}
+    {
+        _GATE_SCHEMA_VERSION,
+        _GATE_LINEAR_PROBE_SCHEMA_VERSION,
+        _GATE_POLICY_SCHEMA_VERSION,
+    }
 )
-_NORM_EPS = 1e-12
-
-
-@dataclass(frozen=True)
-class LayerGateConfig:
-    """Gate hyperparameters for a single transformer layer."""
-
-    threshold: float
-    temperature: float
-    deadzone: float
-
-
-@dataclass(frozen=True)
-class GatedDeltaSpec:
-    """Standalone low-rank delta ``scaling * (lora_b @ lora_a)`` with optional gated row scale."""
-
-    module_name: str
-    layer_index: int
-    lora_a: Tensor
-    lora_b: Tensor
-    scaling: float = 1.0
-    row_scale: Tensor | None = None
 
 
 @dataclass
@@ -239,9 +238,15 @@ class Settings(BaseModel):
         default="per_token",
         description=(
             "Whether to gate each token independently ('per_token') or compute one "
-            "gate from the final prompt token ('last_prompt_token')."
+            "gate from the final prompt token ('last_prompt_token'), or latch "
+            "a sensor during cached decode ('streaming')."
         ),
     )
+
+    ema_alpha: float = Field(default=0.25, gt=0.0, le=1.0)
+    trigger_hits: PositiveInt = 2
+    release_low_hits: PositiveInt | None = None
+    phase_mode: PhaseMode = "always"
 
     rank: PositiveInt = Field(
         default=1,
@@ -493,341 +498,11 @@ class Settings(BaseModel):
                 f"layer_start_fraction ({self.layer_start_fraction}) must be <= "
                 f"layer_end_fraction ({self.layer_end_fraction})"
             )
+        if self.token_mode == "streaming" and self.gate_mode != "sensor":
+            raise ValueError("streaming requires gate_mode='sensor'")
         if self.sensor_layer is not None and self.gate_mode != "sensor":
             raise ValueError("sensor_layer is only valid when gate_mode='sensor'")
         return self
-
-
-def _normalize_condition_bank(vectors: Tensor) -> Tensor:
-    """Normalize a 1D (H,) or 2D (K, H) condition tensor to unit rows in FP32."""
-    if vectors.ndim == 1:
-        bank = vectors.detach().to(device="cpu", dtype=torch.float32).unsqueeze(0)
-    elif vectors.ndim == 2:
-        bank = vectors.detach().to(device="cpu", dtype=torch.float32)
-    else:
-        raise ValueError(
-            f"Condition vector must be 1D or 2D, got shape {tuple(vectors.shape)}"
-        )
-    if bank.shape[1] == 0:
-        raise ValueError("Condition vector hidden dimension must be positive")
-    if not torch.isfinite(bank).all():
-        raise ValueError("Condition vectors must be finite")
-    if bank.shape[0] == 0:
-        raise ValueError("Condition bank must contain at least one row")
-    norms = torch.linalg.vector_norm(bank, dim=-1, keepdim=True)
-    safe = norms.clamp_min(_NORM_EPS)
-    normalized = torch.where(norms > _NORM_EPS, bank / safe, torch.zeros_like(bank))
-    return normalized.contiguous()
-
-
-def _validate_probe_bank(vectors: Tensor) -> Tensor:
-    """Validate a 1D (H,) or 2D (K, H) linear-probe bank in FP32 without normalizing."""
-    if vectors.ndim == 1:
-        bank = vectors.detach().to(device="cpu", dtype=torch.float32).unsqueeze(0)
-    elif vectors.ndim == 2:
-        bank = vectors.detach().to(device="cpu", dtype=torch.float32)
-    else:
-        raise ValueError(
-            f"Linear probe weight must be 1D or 2D, got shape {tuple(vectors.shape)}"
-        )
-    if bank.shape[0] == 0:
-        raise ValueError("Linear probe bank must contain at least one row")
-    if bank.shape[1] == 0:
-        raise ValueError("Linear probe hidden dimension must be positive")
-    if not torch.isfinite(bank).all():
-        raise ValueError("Linear probe weights must be finite")
-    return bank.contiguous()
-
-
-def _validate_probe_bias(value: Any, layer_idx: int) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-    ):
-        raise ValueError(
-            f"Probe bias for layer {layer_idx} must be a finite number, got {value!r}"
-        )
-    return float(value)
-
-
-class _NonFiniteProbeError(RuntimeError):
-    """Internal sentinel raised when linear-probe L-BFGS hits a non-finite iterate."""
-
-
-def compute_linear_probe(
-    good: Tensor,
-    bad: Tensor,
-    *,
-    center: Tensor | None = None,
-    l2_reg: float = 0.01,
-    max_iter: int = 50,
-) -> tuple[Tensor, float]:
-    """Fit an exact SVD-reduced L2-regularized logistic linear probe in pure PyTorch.
-
-    Applies scale-invariant RMS normalization and Representer-Theorem SVD reduction to
-    solve the exact convex N-invariant balanced logistic regression objective in FP64
-    using L-BFGS. Returns ``(weight, bias)`` with ``weight`` shaped ``(1, H)`` in FP32.
-    """
-    if good.ndim != 2 or bad.ndim != 2 or good.shape[1] != bad.shape[1]:
-        raise ValueError("Linear probe requires two 2D matrices of equal width")
-    hidden_dim = int(good.shape[1])
-    if hidden_dim <= 0:
-        raise ValueError("Linear probe hidden dimension must be positive")
-    if good.shape[0] == 0 or bad.shape[0] == 0:
-        raise ValueError("Linear probe requires non-empty good and bad residuals")
-    if (
-        isinstance(l2_reg, bool)
-        or not isinstance(l2_reg, (int, float))
-        or not math.isfinite(l2_reg)
-        or l2_reg <= 0.0
-    ):
-        raise ValueError(f"l2_reg must be positive and finite, got {l2_reg!r}")
-    if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter < 1:
-        raise ValueError(f"max_iter must be an integer >= 1, got {max_iter!r}")
-
-    with torch.inference_mode(False):
-        good64 = good.detach().to(device="cpu", dtype=torch.float64).clone()
-        bad64 = bad.detach().to(device="cpu", dtype=torch.float64).clone()
-        if not (torch.isfinite(good64).all() and torch.isfinite(bad64).all()):
-            raise ValueError("Linear probe residuals must be finite")
-
-        if center is not None:
-            center64 = center.detach().to(device="cpu", dtype=torch.float64).clone()
-            if center64.ndim != 1 or center64.shape[0] != hidden_dim:
-                raise ValueError(
-                    f"Linear probe center must have shape ({hidden_dim},), "
-                    f"got {tuple(center64.shape)}"
-                )
-            if not torch.isfinite(center64).all():
-                raise ValueError("Linear probe center must be finite")
-            good64 = good64 - center64
-            bad64 = bad64 - center64
-
-        mu_g = good64.mean(dim=0)
-        mu_b = bad64.mean(dim=0)
-        noise = 4 * torch.finfo(torch.float32).eps * (mu_g.norm() + mu_b.norm())
-        if float((mu_b - mu_g).norm().item()) <= max(float(noise), _NORM_EPS):
-            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
-
-        # Always center internally around the class midpoint before RMS scaling and SVD
-        # so uncentered inputs with large DC offsets (residual sinks when center=None)
-        # do not crush contrast variance; fold the shift back into the returned bias.
-        internal_mu = 0.5 * (mu_g + mu_b)
-        n_g = int(good64.shape[0])
-        n_b = int(bad64.shape[0])
-        n_total = n_g + n_b
-        x_all = torch.cat((good64 - internal_mu, bad64 - internal_mu), dim=0)
-        rms = torch.sqrt(x_all.square().sum(dim=-1).mean())
-        if not torch.isfinite(rms) or float(rms.item()) <= _NORM_EPS:
-            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
-
-        z = x_all / rms
-        u, s, vh = torch.linalg.svd(z, full_matrices=False)
-        if (
-            s.numel() == 0
-            or not torch.isfinite(s).all()
-            or float(s[0].item()) <= _NORM_EPS
-        ):
-            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
-        keep = s > (1e-12 * s[0])
-        if not keep.any():
-            return torch.zeros((1, hidden_dim), dtype=torch.float32), 0.0
-
-        z_red = (u[:, keep] * s[keep]).contiguous()
-        v_red = vh[keep].T.contiguous()
-        rank = int(z_red.shape[1])
-
-        y = torch.cat(
-            (
-                torch.zeros(n_g, dtype=torch.float64),
-                torch.ones(n_b, dtype=torch.float64),
-            )
-        )
-        sample_weights = torch.cat(
-            (
-                torch.full((n_g,), 0.5 * n_total / n_g, dtype=torch.float64),
-                torch.full((n_b,), 0.5 * n_total / n_b, dtype=torch.float64),
-            )
-        )
-
-        reg = float(l2_reg)
-        alpha = torch.zeros(rank, dtype=torch.float64, requires_grad=True)
-        bias = torch.zeros((), dtype=torch.float64, requires_grad=True)
-        best_loss = math.inf
-        best_alpha = alpha.detach().clone()
-        best_bias = bias.detach().clone()
-
-        optimizer = torch.optim.LBFGS(
-            [alpha, bias],
-            lr=1.0,
-            max_iter=max_iter,
-            line_search_fn="strong_wolfe",
-        )
-
-        def closure() -> Tensor:
-            nonlocal best_loss, best_alpha, best_bias
-            optimizer.zero_grad(set_to_none=True)
-            if not (torch.isfinite(alpha).all() and torch.isfinite(bias)):
-                raise _NonFiniteProbeError("Non-finite linear probe parameters")
-            logits = z_red @ alpha + bias
-            data_loss = (
-                sample_weights
-                * F.binary_cross_entropy_with_logits(logits, y, reduction="none")
-            ).mean()
-            loss = data_loss + 0.5 * reg * alpha.square().sum()
-            if not torch.isfinite(loss):
-                raise _NonFiniteProbeError("Non-finite linear probe loss")
-            loss_val = float(loss.item())
-            loss.backward()
-            if (
-                alpha.grad is None
-                or bias.grad is None
-                or not (torch.isfinite(alpha.grad).all() and torch.isfinite(bias.grad))
-            ):
-                raise _NonFiniteProbeError("Non-finite linear probe gradients")
-            if loss_val < best_loss:
-                best_loss = loss_val
-                best_alpha = alpha.detach().clone()
-                best_bias = bias.detach().clone()
-            return loss
-
-        with torch.enable_grad():
-            try:
-                optimizer.step(closure)
-            except _NonFiniteProbeError:
-                with torch.no_grad():
-                    alpha.copy_(best_alpha)
-                    bias.copy_(best_bias)
-
-        if torch.isfinite(alpha).all() and torch.isfinite(bias):
-            final_alpha = alpha.detach()
-            final_bias = bias.detach()
-        else:
-            final_alpha = best_alpha
-            final_bias = best_bias
-
-        w = (v_red @ final_alpha) / rms
-        w_f32 = w.to(torch.float32)
-        bias_val = float((final_bias - (w_f32.double() @ internal_mu)).item())
-        if not (torch.isfinite(w_f32).all() and math.isfinite(bias_val)):
-            raise ValueError("Linear probe optimization produced non-finite values")
-        return w_f32.unsqueeze(0).contiguous(), bias_val
-
-
-def compute_linear_probe_score(
-    hidden: Tensor,
-    weight: Tensor,
-    *,
-    bias: float = 0.0,
-    center: Tensor | None = None,
-) -> Tensor:
-    """Compute ``tanh``-squashed linear probe score in ``[-1.0, +1.0]``."""
-    if (
-        isinstance(bias, bool)
-        or not isinstance(bias, (int, float))
-        or not math.isfinite(bias)
-    ):
-        raise ValueError(f"bias must be a finite number, got {bias!r}")
-    with torch.amp.autocast(hidden.device.type, enabled=False):
-        h_f32 = hidden.to(torch.float32)
-        if center is not None:
-            h_f32 = h_f32 - center.to(device=h_f32.device, dtype=torch.float32)
-        w_f32 = weight.to(device=h_f32.device, dtype=torch.float32)
-        if w_f32.ndim == 1:
-            w_f32 = w_f32.unsqueeze(0)
-        logits = F.linear(h_f32, w_f32) + float(bias)
-        return torch.tanh(logits).max(dim=-1).values
-
-
-def compute_condition_vectors(
-    good: Tensor,
-    bad: Tensor,
-    *,
-    bank_size: int = 1,
-    orthogonalize_good: bool = False,
-) -> Tensor:
-    """Compute a unit-normalized condition bank of shape ``(K, H)`` from contrastive residuals.
-
-    Row 0 is always the normalized difference of means ``normalize(mu_bad - mu_good)``
-    (optionally orthogonalized against ``mu_good``). When ``bank_size > 1``, additional
-    rows are top principal contrast directions from ``compute_contrast_subspace``.
-    """
-    if good.ndim != 2 or bad.ndim != 2 or good.shape[1] != bad.shape[1]:
-        raise ValueError("Condition vectors require two 2D matrices of equal width")
-    if good.shape[0] == 0 or bad.shape[0] == 0:
-        raise ValueError("Condition vectors require non-empty good and bad residuals")
-    if bank_size < 1:
-        raise ValueError(f"bank_size must be >= 1, got {bank_size}")
-
-    good64 = good.detach().to(device="cpu", dtype=torch.float64)
-    bad64 = bad.detach().to(device="cpu", dtype=torch.float64)
-    if not (torch.isfinite(good64).all() and torch.isfinite(bad64).all()):
-        raise ValueError("Condition vector residuals must be finite")
-
-    # A singular vector is free to flip sign. The directional cosine gate isn't.
-    mu_good, mu_bad = good64.mean(0), bad64.mean(0)
-    diff = mu_bad - mu_good
-    noise = 4 * torch.finfo(torch.float32).eps * (mu_good.norm() + mu_bad.norm())
-    if orthogonalize_good and mu_good.norm() > noise:
-        unit = mu_good / mu_good.norm()
-        diff = diff - (diff @ unit) * unit
-    norm = diff.norm()
-    if norm <= max(float(noise), _NORM_EPS):
-        return torch.zeros((1, good64.shape[1]), dtype=torch.float32)
-    primary = (diff / norm).unsqueeze(0)
-    if bank_size == 1:
-        return primary.float()
-
-    basis = compute_contrast_subspace(
-        good64, bad64, rank=bank_size, orthogonalize_direction=orthogonalize_good
-    )
-    return torch.cat((primary, basis[1:])).float().contiguous()
-
-
-def compute_cosine_similarity(
-    hidden: Tensor,
-    condition_bank: Tensor,
-    *,
-    center: Tensor | None = None,
-) -> Tensor:
-    """Compute max cosine similarity across a unit-normalized condition bank ``(K, H)``."""
-    with torch.amp.autocast(hidden.device.type, enabled=False):
-        h_f32 = hidden.to(torch.float32)
-        if center is not None:
-            h_f32 = h_f32 - center.to(device=h_f32.device, dtype=torch.float32)
-        h_norm = torch.linalg.vector_norm(h_f32, dim=-1, keepdim=True)
-        h_unit = torch.where(
-            h_norm > _NORM_EPS,
-            h_f32 / h_norm.clamp_min(_NORM_EPS),
-            torch.zeros_like(h_f32),
-        )
-        sims = torch.matmul(
-            h_unit, condition_bank.to(device=h_f32.device, dtype=torch.float32).T
-        )
-        return sims.max(dim=-1).values
-
-
-def compute_gate(
-    similarity: Tensor,
-    *,
-    threshold: float,
-    temperature: float,
-    deadzone: float,
-) -> Tensor:
-    """Compute deadzoned smooth sigmoid gate with exact ``0.0`` floor below ``deadzone``."""
-    if not math.isfinite(temperature) or temperature <= 0:
-        raise ValueError(
-            f"temperature must be positive and finite, got {temperature!r}"
-        )
-    if not (math.isfinite(threshold) and math.isfinite(deadzone)):
-        raise ValueError("threshold and deadzone must be finite")
-    if not 0 <= deadzone <= threshold:
-        raise ValueError("Expected 0 <= deadzone <= threshold")
-    with torch.amp.autocast(similarity.device.type, enabled=False):
-        sim_f32 = similarity.to(torch.float32)
-        smooth = torch.sigmoid((sim_f32 - threshold) / temperature)
-        return torch.where(sim_f32 <= deadzone, torch.zeros_like(smooth), smooth)
 
 
 def _select_gated_layers(
@@ -842,23 +517,6 @@ def _select_gated_layers(
     start_idx = max(0, min(start_idx, num_layers - 1))
     end_idx = max(start_idx, min(end_idx, num_layers - 1))
     return list(range(start_idx, end_idx + 1))
-
-
-def _broadcast_gate(gate: Tensor, target: Tensor) -> Tensor:
-    """Align gate tensor shape with a linear module output tensor."""
-    if gate.ndim == 3 and target.ndim == 2:
-        rows = gate.shape[0] * gate.shape[1]
-        if rows != target.shape[0]:
-            raise ValueError(
-                f"Expected {rows} flattened token rows, got {target.shape[0]}. "
-                "Routed expert subsets require token indices for gating."
-            )
-        gate = gate.reshape(rows, 1)
-    if gate.shape[:-1] != target.shape[:-1]:
-        raise ValueError(
-            f"Gate shape {gate.shape} incompatible with output {target.shape}"
-        )
-    return gate.to(device=target.device)
 
 
 def _strip_peft_prefix(name: str) -> str:
@@ -917,69 +575,24 @@ def _snapshot(spec: GatedDeltaSpec) -> GatedDeltaSpec:
     )
 
 
-def _forward_arguments(
-    module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> dict[str, Any]:
-    if len(args) < 2:
-        return kwargs
-    # Some decoder implementations pass the mask and cache positionally.
-    positional = inspect.signature(module.forward).bind_partial(*args).arguments
-    return {**positional, **kwargs}
-
-
-def _is_decode(kwargs: Mapping[str, Any]) -> bool | None:
-    position = kwargs.get("cache_position")
-    if position is not None:
-        positions = torch.as_tensor(position).flatten()
-        return bool(positions.numel()) and int(positions[0]) > 0
-    if "past_key_values" not in kwargs and "past_key_value" not in kwargs:
-        return None
-    past = kwargs.get("past_key_values", kwargs.get("past_key_value"))
-    if past is None:
-        return False
-    if hasattr(past, "get_seq_length"):
-        return int(past.get_seq_length()) > 0
-    if isinstance(past, (list, tuple)):
-        if not past:
-            return False
-        key = past[0]
-        if isinstance(key, (list, tuple)):
-            if not key:
-                return False
-            key = key[0]
-        if isinstance(key, Tensor):
-            return key.shape[-2] > 0
-    return bool(past)
-
-
-def _last_unmasked(hidden: Tensor, mask: Tensor | None) -> Tensor:
-    if mask is None:
-        return hidden[..., -1, :]
-    if mask.ndim == 4:
-        # The last causal query sees every unmasked key. Additive masks use
-        # zero for visible tokens, boolean masks use True.
-        mask = mask[:, 0, -1, :]
-        if mask.is_floating_point():
-            mask = mask >= 0
-    batch = hidden if hidden.ndim == 3 else hidden.unsqueeze(0)
+def _saved_number(entry: Mapping[str, Any], key: str) -> float:
+    value = entry.get(key)
     if (
-        mask.ndim != 2
-        or mask.shape[-1] < hidden.shape[-2]
-        or mask.shape[0] not in (1, batch.shape[0])
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
     ):
-        raise ValueError("Expected a padding mask covering the prompt")
-    valid = mask[:, -hidden.shape[-2] :].to(device=hidden.device, dtype=torch.bool)
-    positions = torch.arange(hidden.shape[-2], device=hidden.device)
-    last = torch.where(valid, positions, -1).amax(dim=-1)
-    probe = batch[torch.arange(batch.shape[0], device=hidden.device), last]
-    probe = torch.where(last[:, None] >= 0, probe, 0.0)
-    return probe if hidden.ndim == 3 else probe.squeeze(0)
+        raise ValueError(f"Expected a finite number for gate field {key!r}")
+    return float(value)
 
 
-@dataclass
-class _LayerRuntimeState:
-    current_gate: Tensor | None = None
-    latched_gate: Tensor | None = None
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate gate config key {key!r}")
+        result[key] = value
+    return result
 
 
 class ConditionalGateController:
@@ -1012,10 +625,21 @@ class ConditionalGateController:
         row_scales: Mapping[str, Tensor] | None = None,
         gate_scorer: GateScorer = "cosine",
         probe_biases: Mapping[int, float] | None = None,
+        ema_alpha: float = 0.25,
+        trigger_hits: int = 2,
+        release_low_hits: int | None = None,
+        phase_mode: PhaseMode = "always",
+        metadata: Mapping[str, Any] | None = None,
     ) -> None:
         if not condition_vectors:
             raise ValueError("condition_vectors must contain at least one layer")
-        if token_mode not in ("per_token", "last_prompt_token"):
+        if token_mode == "streaming" and gate_mode != "sensor":
+            raise ValueError("streaming requires gate_mode='sensor'")
+        self.streaming_policy = StreamingPolicy(
+            ema_alpha, trigger_hits, release_low_hits, phase_mode
+        )
+        self.metadata = dict(metadata or {})
+        if token_mode not in ("per_token", "last_prompt_token", "streaming"):
             raise ValueError(f"Unsupported token_mode {token_mode!r}")
         if gate_mode not in ("per_layer", "sticky_max", "sensor"):
             raise ValueError(f"Unsupported gate_mode {gate_mode!r}")
@@ -1049,6 +673,13 @@ class ConditionalGateController:
         self.gate_mode: GateMode = gate_mode
         self.gate_scorer: GateScorer = gate_scorer
         self.adapter_name = adapter_name
+        self.schema_version = (
+            _GATE_POLICY_SCHEMA_VERSION
+            if token_mode == "streaming" or metadata is not None
+            else _GATE_LINEAR_PROBE_SCHEMA_VERSION
+            if gate_scorer == "linear_probe"
+            else _GATE_SCHEMA_VERSION
+        )
 
         if gate_scorer == "linear_probe":
             self.condition_vectors: dict[int, Tensor] = {
@@ -1199,22 +830,34 @@ class ConditionalGateController:
             if missing or not delta_layers:
                 raise ValueError("Delta layers must match all condition layers")
 
-        self._handles: list[RemovableHandle] = []
+        self._stack: GateStack | None = None
         self._snapshots: list[GatedDeltaSpec] = []
-        self._layer_states: dict[int, _LayerRuntimeState] = {}
-        self._prompt_mask: Tensor | None = None
-        self._decode: bool | None = None
-        self._running_gate: Tensor | None = None
         self.last_similarities: dict[int, Tensor] = {}
         self.last_gates: dict[int, Tensor] = {}
 
     @property
+    def phase_mode(self) -> PhaseMode:
+        return self.streaming_policy.phase_mode
+
+    @property
+    def ema_alpha(self) -> float:
+        return self.streaming_policy.ema_alpha
+
+    @property
+    def trigger_hits(self) -> int:
+        return self.streaming_policy.trigger_hits
+
+    @property
+    def release_low_hits(self) -> int | None:
+        return self.streaming_policy.release_low_hits
+
+    @property
     def is_attached(self) -> bool:
-        return bool(self._handles)
+        return self._stack is not None
 
     @property
     def hook_count(self) -> int:
-        return len(self._handles)
+        return self._stack.hook_count if self._stack else 0
 
     def clear_telemetry(self) -> None:
         self.last_similarities.clear()
@@ -1372,285 +1015,33 @@ class ConditionalGateController:
         """
         self.detach()
         self.clear_telemetry()
-        inner = self._unwrap_model(model)
-        layers = get_decoder_layers(cast(Any, inner))
-        planned = self._plan_targets(
-            model, inner, layers, target_modules, allow_adapter_mismatch
+        stack = GateStack({"default": self})
+        stack._attach(
+            model,
+            direct=self,
+            target_modules=target_modules,
+            allow_adapter_mismatch=allow_adapter_mismatch,
         )
-        try:
-            if self.token_mode == "last_prompt_token" or self.gate_mode in (
-                "sticky_max",
-                "sensor",
-            ):
-                # Capture the original padding mask before causal mask conversion,
-                # cache length before the first block appends keys, and reset cross-layer gate state.
-                root = inner.get_base_model() if isinstance(inner, PeftModel) else inner
-                self._handles.append(
-                    root.register_forward_pre_hook(self._begin_prompt, with_kwargs=True)
-                )
-                self._handles.append(
-                    root.register_forward_hook(self._end_prompt, always_call=True)
-                )
-            for idx in self.condition_vectors:
-                self._hook_layer(layers[idx], idx)
-            for mod, spec, peft in planned:
-                self._hook_target(mod, spec, peft)
-        except BaseException:
-            self.detach()
-            raise
-        self._snapshots = [spec for _, spec, _ in planned]
+        self._stack = stack
         return self
 
-    def _begin_prompt(
-        self, _mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> None:
-        self._running_gate = None
-        if self.token_mode != "last_prompt_token":
-            return
-        kwargs = _forward_arguments(_mod, args, kwargs)
-        self._prompt_mask = kwargs.get("attention_mask")
-        self._decode = _is_decode(kwargs)
-        if self._decode is None:
-            # Standard HF forwards can create an empty cache internally, which
-            # already looks nonempty to the second block of a one-token prompt.
-            self._decode = False
-        if not self._decode:
-            for st in self._layer_states.values():
-                st.latched_gate = None
-
-    def _end_prompt(
-        self, _mod: nn.Module, _args: tuple[Any, ...], _output: Any
-    ) -> None:
-        self._prompt_mask = None
-        self._decode = None
-        self._running_gate = None
-
-    def _hook_layer(self, layer: nn.Module, idx: int) -> None:
-        state = _LayerRuntimeState()
-        self._layer_states[idx] = state
-        cfg = self.layer_configs[idx]
-        bank = self.condition_vectors[idx]
-        center = self.condition_centers.get(idx)
-        probe_bias = self.probe_biases.get(idx, 0.0)
-        cache: dict[torch.device, Tensor] = {}
-        center_cache: dict[torch.device, Tensor] = {}
-        first_layer = min(self.condition_vectors)
-        last_layer = max(self.condition_vectors)
-        is_sensor_follower = (
-            self.gate_mode == "sensor"
-            and self.sensor_layer is not None
-            and idx != self.sensor_layer
-        )
-
-        def pre(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-            hidden = args[0] if args else kwargs.get("hidden_states")
-            if (
-                not isinstance(hidden, Tensor)
-                or hidden.ndim not in (2, 3)
-                or hidden.shape[-1] != bank.shape[1]
-            ):
-                raise ValueError(f"Invalid hidden states for condition layer {idx}")
-            if idx == first_layer:
-                self._running_gate = None
-
-            if is_sensor_follower:
-                if self._running_gate is None:
-                    raise RuntimeError(
-                        f"Sensor layer {self.sensor_layer} did not execute before layer {idx}"
-                    )
-                gate = self._running_gate.to(hidden.device)
-                state.current_gate = gate.expand(*hidden.shape[:-1], 1)
-                self.last_gates[idx] = gate.detach().cpu()
-                return
-
-            prompt = self.token_mode == "last_prompt_token"
-            probe = hidden
-            if prompt:
-                kwargs = _forward_arguments(_mod, args, kwargs)
-                decode = (
-                    self._decode if self._decode is not None else _is_decode(kwargs)
-                )
-                latch = state.latched_gate
-                if (
-                    decode
-                    and hidden.shape[-2] == 1
-                    and latch is not None
-                    and latch.shape[:-2] == hidden.shape[:-2]
-                ):
-                    gate = latch.to(hidden.device)
-                    if self.gate_mode == "sticky_max":
-                        if (
-                            self._running_gate is not None
-                            and self._running_gate.shape == gate.shape
-                        ):
-                            gate = torch.maximum(
-                                self._running_gate.to(gate.device), gate
-                            )
-                        self._running_gate = gate.detach()
-                    elif self.gate_mode == "sensor" and idx == self.sensor_layer:
-                        self._running_gate = gate.detach()
-                    state.current_gate = gate.expand(*hidden.shape[:-1], 1)
-                    self.last_gates[idx] = gate.detach().cpu()
-                    return
-                mask = (
-                    self._prompt_mask
-                    if self._prompt_mask is not None
-                    else kwargs.get("attention_mask")
-                )
-                probe = _last_unmasked(hidden, mask)
-
-            if hidden.device not in cache:
-                with torch.inference_mode(False):
-                    cache[hidden.device] = bank.to(hidden.device).clone()
-                    if center is not None:
-                        center_cache[hidden.device] = center.to(hidden.device).clone()
-            if self.gate_scorer == "linear_probe":
-                sim = compute_linear_probe_score(
-                    probe,
-                    cache[hidden.device],
-                    bias=probe_bias,
-                    center=center_cache.get(hidden.device),
-                )
-            else:
-                sim = compute_cosine_similarity(
-                    probe,
-                    cache[hidden.device],
-                    center=center_cache.get(hidden.device),
-                )
-            gate = compute_gate(
-                sim,
-                threshold=cfg.threshold,
-                temperature=cfg.temperature,
-                deadzone=cfg.deadzone,
-            ).unsqueeze(-1)
-            if prompt:
-                gate = gate.unsqueeze(-1)
-
-            if self.gate_mode == "sticky_max":
-                if (
-                    self._running_gate is not None
-                    and self._running_gate.shape == gate.shape
-                ):
-                    gate = torch.maximum(self._running_gate.to(gate.device), gate)
-                self._running_gate = gate.detach()
-            elif self.gate_mode == "sensor" and idx == self.sensor_layer:
-                self._running_gate = gate.detach()
-
-            if prompt:
-                state.latched_gate = gate.detach()
-            # Preserve B and S even when the prompt gate is constant across S.
-            state.current_gate = gate.expand(*hidden.shape[:-1], 1)
-            self.last_similarities[idx] = sim.detach().cpu()
-            self.last_gates[idx] = gate.detach().cpu()
-
-        def post(_mod: nn.Module, _args: tuple[Any, ...], _output: Any) -> None:
-            state.current_gate = None
-            if idx == last_layer:
-                self._running_gate = None
-
-        self._handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
-        self._handles.append(layer.register_forward_hook(post, always_call=True))
-
-    def _hook_target(self, module: nn.Module, spec: GatedDeltaSpec, peft: bool) -> None:
-        state = self._layer_states[spec.layer_index]
-        factors: dict[torch.device, tuple[Tensor, Tensor]] = {}
-        rs_cache: dict[torch.device, Tensor] = {}
-
-        def _scale_rows_f32(
-            tensor_f32: Tensor,
-            g: Tensor,
-            bias: Tensor | None,
-        ) -> Tensor:
-            assert spec.row_scale is not None
-            if tensor_f32.device not in rs_cache:
-                with torch.inference_mode(False):
-                    rs_cache[tensor_f32.device] = spec.row_scale.to(
-                        device=tensor_f32.device, dtype=torch.float32
-                    ).clone()
-            s_g = 1.0 + g.float() * (rs_cache[tensor_f32.device] - 1.0)
-            if bias is not None:
-                b_dev = bias.detach().to(device=tensor_f32.device, dtype=torch.float32)
-                return b_dev + (tensor_f32 - b_dev) * s_g
-            return tensor_f32 * s_g
-
-        def _is_adapter_inactive(mod: nn.Module) -> bool:
-            if getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False):
-                return True
-            if isinstance(mod, LoraLayer):
-                return self.adapter_name not in mod.active_adapters
-            return False
-
-        def hook(
-            mod: nn.Module,
-            args: tuple[Any, ...],
-            kwargs: dict[str, Any],
-            output: Tensor,
-        ) -> Tensor:
-            if not peft and _is_adapter_inactive(mod):
-                return output
-            if state.current_gate is None:
-                return torch.zeros_like(output) if peft else output
-            g = _broadcast_gate(state.current_gate, output)
-            if peft:
-                return torch.where(
-                    g == 0, torch.zeros_like(output), output * g.to(output.dtype)
-                )
-            if not g.any():
-                return output
-            x = args[0] if args else kwargs.get("input", kwargs.get("x"))
-            if not isinstance(x, Tensor):
-                raise TypeError(f"Missing linear input for {spec.module_name!r}")
-            if output.device not in factors:
-                with torch.inference_mode(False):
-                    factors[output.device] = (
-                        spec.lora_a.to(output.device).clone(),
-                        spec.lora_b.to(output.device).clone(),
-                    )
-            a, b = factors[output.device]
-            with torch.amp.autocast(output.device.type, enabled=False):
-                delta = spec.scaling * F.linear(
-                    F.linear(x.to(output.device, torch.float32), a), b
-                )
-                steered_f32 = output.float() + g.float() * delta
-                if spec.row_scale is not None:
-                    base_layer = getattr(mod, "base_layer", mod)
-                    bias = getattr(base_layer, "bias", None)
-                    steered_f32 = _scale_rows_f32(steered_f32, g, bias)
-                steered = steered_f32.to(output.dtype)
-            return torch.where(g == 0, output, steered)
-
-        target = cast(LoraLayer, module).lora_B[self.adapter_name] if peft else module
-        self._handles.append(target.register_forward_hook(hook, with_kwargs=True))
-
-        if peft and spec.row_scale is not None:
-
-            def peft_row_scale_hook(
-                mod: nn.Module,
-                _args: tuple[Any, ...],
-                output: Tensor,
-            ) -> Tensor:
-                if _is_adapter_inactive(mod) or state.current_gate is None:
-                    return output
-                g = _broadcast_gate(state.current_gate, output)
-                if not g.any():
-                    return output
-                base_layer = getattr(mod, "base_layer", mod)
-                bias = getattr(base_layer, "bias", None)
-                with torch.amp.autocast(output.device.type, enabled=False):
-                    scaled = _scale_rows_f32(output.float(), g, bias).to(output.dtype)
-                return torch.where(g == 0, output, scaled)
-
-            self._handles.append(module.register_forward_hook(peft_row_scale_hook))
+    def request(self, request_id: str | None = None, **kwargs: Any) -> GateRun:
+        """Bind explicit request state, required for streaming generation."""
+        if self._stack is None:
+            raise RuntimeError("Attach the controller before starting a request")
+        return self._stack.request(request_id, **kwargs)
 
     def detach(self) -> None:
         """Remove hooks and cached prompt state, retaining the last successful snapshot."""
-        for handle in self._handles:
-            handle.remove()
-        self._handles.clear()
-        self._layer_states.clear()
-        self._prompt_mask = None
-        self._decode = None
-        self._running_gate = None
+        if self._stack is not None:
+            self._stack.detach()
+            self._stack = None
+
+    def snapshot_deltas(self) -> tuple[GatedDeltaSpec, ...]:
+        """Return independent copies of the fitted factors used by save()."""
+        return tuple(
+            _snapshot(spec) for spec in self._snapshots or (self.deltas or {}).values()
+        )
 
     def __enter__(self) -> Self:
         return self
@@ -1713,11 +1104,7 @@ class ConditionalGateController:
                 entry["has_row_scale"] = True
             delta_payload.append(entry)
 
-        schema_version = (
-            _GATE_LINEAR_PROBE_SCHEMA_VERSION
-            if self.gate_scorer == "linear_probe"
-            else _GATE_SCHEMA_VERSION
-        )
+        schema_version = self.schema_version
         config_payload: dict[str, Any] = {
             "version": schema_version,
             "threshold": self.threshold,
@@ -1743,6 +1130,13 @@ class ConditionalGateController:
                 staging / _GATE_TENSORS_FILENAME,
                 metadata={"format": "pt", "schema_version": schema_version},
             )
+            if schema_version == _GATE_POLICY_SCHEMA_VERSION:
+                config_payload["metadata"] = self.metadata
+                config_payload["streaming_policy"] = asdict(self.streaming_policy)
+                with (staging / _GATE_TENSORS_FILENAME).open("rb") as fp:
+                    config_payload["tensor_sha256"] = hashlib.file_digest(
+                        fp, "sha256"
+                    ).hexdigest()
             (staging / _GATE_CONFIG_FILENAME).write_text(
                 json.dumps(config_payload, indent=2, sort_keys=True, allow_nan=False)
                 + "\n",
@@ -1763,22 +1157,53 @@ class ConditionalGateController:
                 f"Expected {_GATE_CONFIG_FILENAME} and {_GATE_TENSORS_FILENAME} in {in_dir}"
             )
 
-        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        if any(path.is_symlink() for path in (in_dir, config_path, tensors_path)):
+            raise ValueError("Gate controller files must not be symbolic links")
+        cfg = json.loads(
+            config_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys
+        )
+        if not isinstance(cfg, dict):
+            raise TypeError("Expected a gate controller object")
         if str(cfg.get("version")) not in _SUPPORTED_GATE_SCHEMA_VERSIONS:
             raise ValueError(
                 f"Unsupported gate controller schema version {cfg.get('version')!r}"
             )
-        tensors = load_file(tensors_path)
+        v3 = str(cfg["version"]) == _GATE_POLICY_SCHEMA_VERSION
+        if "token_mode" not in cfg:
+            raise ValueError("Missing gate token_mode")
+        if not v3 and cfg.get("token_mode") == "streaming":
+            raise ValueError("Streaming requires gate schema v3")
+        policy = cfg.get("streaming_policy", {}) if v3 else {}
+        metadata = cfg.get("metadata", {}) if v3 else None
+        if not isinstance(policy, dict) or (v3 and not isinstance(metadata, dict)):
+            raise ValueError("Invalid v3 policy or metadata")
+        if v3:
+            payload = tensors_path.read_bytes()
+            if hashlib.sha256(payload).hexdigest() != cfg.get("tensor_sha256"):
+                raise ValueError("Gate tensor digest mismatch")
+            tensors = load(payload)
+        else:
+            tensors = load_file(tensors_path)
+        if any(not t.is_floating_point() for t in tensors.values()):
+            raise ValueError("Expected floating point gate tensors")
+        expected: set[str] = set()
 
         condition_vectors: dict[int, Tensor] = {}
         layer_configs: dict[int, LayerGateConfig] = {}
-        if not cfg.get("layers"):
+        if not isinstance(cfg.get("layers"), dict) or not cfg["layers"]:
             raise ValueError("Saved controller contains no condition layers")
         condition_centers: dict[int, Tensor] = {}
         probe_biases: dict[int, float] = {}
         for layer_str, layer_data in cfg["layers"].items():
             layer_idx = int(layer_str)
+            if (
+                not isinstance(layer_data, dict)
+                or layer_idx < 0
+                or str(layer_idx) != layer_str
+            ):
+                raise ValueError(f"Invalid condition layer {layer_str!r}")
             cond_key = f"cond.{layer_idx}"
+            expected.add(cond_key)
             if cond_key not in tensors:
                 raise ValueError(
                     f"Missing condition tensor {cond_key!r} in {tensors_path}"
@@ -1786,11 +1211,12 @@ class ConditionalGateController:
             condition_vectors[layer_idx] = tensors[cond_key]
             center_key = f"center.{layer_idx}"
             if center_key in tensors:
+                expected.add(center_key)
                 condition_centers[layer_idx] = tensors[center_key]
             layer_configs[layer_idx] = LayerGateConfig(
-                threshold=float(layer_data["threshold"]),
-                temperature=float(layer_data["temperature"]),
-                deadzone=float(layer_data["deadzone"]),
+                threshold=_saved_number(layer_data, "threshold"),
+                temperature=_saved_number(layer_data, "temperature"),
+                deadzone=_saved_number(layer_data, "deadzone"),
             )
             if "probe_bias" in layer_data:
                 probe_biases[layer_idx] = _validate_probe_bias(
@@ -1798,42 +1224,58 @@ class ConditionalGateController:
                 )
 
         raw_deltas = cfg.get("deltas")
-        if not raw_deltas:
+        if not isinstance(raw_deltas, list) or not raw_deltas:
             raise ValueError("Saved controller contains no deltas")
         deltas: dict[str, GatedDeltaSpec] = {}
         for entry in raw_deltas:
-            prefix = str(entry["key_prefix"])
+            if not isinstance(entry, dict) or type(entry.get("layer_index")) is not int:
+                raise ValueError("Expected delta with integer layer_index")
+            prefix = entry.get("key_prefix")
+            mod_name = entry.get("module_name")
+            if (
+                not isinstance(prefix, str)
+                or not prefix
+                or not isinstance(mod_name, str)
+                or not mod_name
+            ):
+                raise ValueError("Expected nonempty delta key_prefix and module_name")
             a_key, b_key = f"{prefix}.lora_a", f"{prefix}.lora_b"
+            if a_key in expected:
+                raise ValueError(f"Duplicate delta key_prefix {prefix!r}")
+            expected.update((a_key, b_key))
             if a_key not in tensors or b_key not in tensors:
                 raise ValueError(
                     f"Missing delta tensors {a_key!r}/{b_key!r} in {tensors_path}"
                 )
-            mod_name = str(entry["module_name"])
             if mod_name in deltas:
                 raise ValueError(f"Duplicate delta for {mod_name!r}")
             rs_key = f"{prefix}.row_scale"
             rs_tensor = tensors.get(rs_key)
+            if rs_tensor is not None:
+                expected.add(rs_key)
             if entry.get("has_row_scale") and rs_tensor is None:
                 raise ValueError(
                     f"Missing expected row_scale tensor {rs_key!r} in {tensors_path}"
                 )
             deltas[mod_name] = GatedDeltaSpec(
                 module_name=mod_name,
-                layer_index=int(entry["layer_index"]),
+                layer_index=entry["layer_index"],
                 lora_a=tensors[a_key],
                 lora_b=tensors[b_key],
-                scaling=float(entry["scaling"]),
+                scaling=_saved_number(entry, "scaling"),
                 row_scale=rs_tensor,
             )
+        if expected != set(tensors):
+            raise ValueError("Unexpected tensors in gate controller")
         raw_sensor = cfg.get("sensor_layer")
         parsed_sensor = (
             _validate_sensor_layer(raw_sensor) if raw_sensor is not None else None
         )
         return cls(
             condition_vectors=condition_vectors,
-            threshold=float(cfg["threshold"]),
-            temperature=float(cfg["temperature"]),
-            deadzone=float(cfg["deadzone"]),
+            threshold=_saved_number(cfg, "threshold"),
+            temperature=_saved_number(cfg, "temperature"),
+            deadzone=_saved_number(cfg, "deadzone"),
             token_mode=cast(TokenMode, cfg["token_mode"]),
             layer_configs=layer_configs,
             deltas=deltas,
@@ -1843,6 +1285,11 @@ class ConditionalGateController:
             sensor_layer=parsed_sensor,
             gate_scorer=cast(GateScorer, cfg.get("gate_scorer", "cosine")),
             probe_biases=probe_biases or None,
+            metadata=metadata,
+            ema_alpha=policy.get("ema_alpha", 0.25),
+            trigger_hits=policy.get("trigger_hits", 2),
+            release_low_hits=policy.get("release_low_hits"),
+            phase_mode=policy.get("phase_mode", "always"),
         )
 
 
@@ -2211,22 +1658,7 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
         if self.settings.inner_method == "ara":
             assert ara_good_io is not None and ara_bad_io is not None
             ara_cfg = ARASettings(
-                good_prompts=self.settings.good_prompts,
-                bad_prompts=self.settings.bad_prompts,
-                preserve_row_magnitudes=self.settings.preserve_row_magnitudes,
-                lora_rank=self.settings.lora_rank,
-                n_optimization_steps=self.settings.n_optimization_steps,
-                learning_rate=self.settings.learning_rate,
-                max_iter=self.settings.max_iter,
-                history_size=self.settings.history_size,
-                norm_penalty_weight=self.settings.norm_penalty_weight,
-                max_row_norm_ratio=self.settings.max_row_norm_ratio,
-                knn_epsilon=self.settings.knn_epsilon,
-                normalize_loss_scales=self.settings.normalize_loss_scales,
-                subspace_projection=self.settings.subspace_projection,
-                warm_start=self.settings.warm_start,
-                warm_start_ridge=self.settings.warm_start_ridge,
-                warm_start_steer_strength=self.settings.warm_start_steer_strength,
+                **self.settings.model_dump(include=set(ARASettings.model_fields))
             )
             self._ara_delegate = ARA(self.heathen_settings, ara_cfg)
             self._ara_delegate.good_prompt_count = ara_good_count
@@ -2242,25 +1674,9 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                 cascaded_good_prompts is not None and cascaded_bad_prompts is not None
             )
             cascaded_cfg = CascadedARASettings(
-                good_prompts=self.settings.good_prompts,
-                bad_prompts=self.settings.bad_prompts,
-                preserve_row_magnitudes=self.settings.preserve_row_magnitudes,
-                lora_rank=self.settings.lora_rank,
-                n_optimization_steps=self.settings.n_optimization_steps,
-                learning_rate=self.settings.learning_rate,
-                max_iter=self.settings.max_iter,
-                history_size=self.settings.history_size,
-                norm_penalty_weight=self.settings.norm_penalty_weight,
-                max_row_norm_ratio=self.settings.max_row_norm_ratio,
-                knn_epsilon=self.settings.knn_epsilon,
-                normalize_loss_scales=self.settings.normalize_loss_scales,
-                subspace_projection=self.settings.subspace_projection,
-                warm_start=self.settings.warm_start,
-                warm_start_ridge=self.settings.warm_start_ridge,
-                warm_start_steer_strength=self.settings.warm_start_steer_strength,
-                cascade_mode=self.settings.cascade_mode,
-                block_size=self.settings.block_size,
-                anchor_to_unmodified_good=self.settings.anchor_to_unmodified_good,
+                **self.settings.model_dump(
+                    include=set(CascadedARASettings.model_fields)
+                )
             )
             self._cascaded_delegate = CascadedARA(self.heathen_settings, cascaded_cfg)
             self._cascaded_delegate.set_prompts(
@@ -2549,6 +1965,10 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
                     temperature=parameters.temperature,
                     deadzone=parameters.deadzone,
                     token_mode=self.settings.token_mode,
+                    ema_alpha=self.settings.ema_alpha,
+                    trigger_hits=self.settings.trigger_hits,
+                    release_low_hits=self.settings.release_low_hits,
+                    phase_mode=self.settings.phase_mode,
                     layer_configs=layer_configs,
                     condition_centers=active_centers or None,
                     gate_mode=self.settings.gate_mode,
@@ -2580,10 +2000,67 @@ class GatedLoRA(Modifier[GatedLoRAParameters]):
             model.apply_lora(self.lora_rank)
 
 
+STATIC_WEIGHT_EXPORT_STRATEGIES: frozenset[ExportStrategy] = frozenset(
+    {
+        ExportStrategy.MERGE,
+        ExportStrategy.STREAMING_MERGE,
+        ExportStrategy.GGUF_LORA,
+        ExportStrategy.DORA_ADAPTER,
+    }
+)
+
+
+def find_gate_controller(modifier: Any) -> ConditionalGateController | None:
+    """Find the first saveable controller, including in cyclic composites."""
+    seen: set[int] = set()
+    pending = [modifier]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        controller = getattr(current, "controller", None)
+        if controller is not None and callable(getattr(controller, "save", None)):
+            return controller
+        entries = tuple(getattr(current, "entries", ()) or ())
+        pending.extend(getattr(entry, "modifier", None) for entry in reversed(entries))
+    return None
+
+
+def warn_static_gated_export(
+    strategy: ExportStrategy, modifier: Any, printer: Callable[[str], Any] | None = None
+) -> bool:
+    """Warn when an export cannot carry runtime gates."""
+    if strategy not in STATIC_WEIGHT_EXPORT_STRATEGIES:
+        return False
+    controller = find_gate_controller(modifier)
+    if controller is None:
+        return False
+    extra = (
+        " (including gated fixed-magnitude row scales)"
+        if getattr(controller, "row_scales", None)
+        else ""
+    )
+    message = (
+        f"Export strategy {strategy.value!r} writes static weights only and cannot preserve "
+        f"GatedLoRA's runtime conditional zero-tax gating{extra}. The exported weights "
+        "will behave as an always-on edit. Use 'adapter' export to save the gate_controller sidecar."
+    )
+    if printer is None:
+        warnings.warn(message, UserWarning, stacklevel=2)
+    else:
+        printer(message)
+    return True
+
+
 __all__ = [
+    "STATIC_WEIGHT_EXPORT_STRATEGIES",
     "ConditionalGateController",
     "GateMode",
+    "GateRun",
     "GateScorer",
+    "GateStack",
+    "GateSummary",
     "GatedDeltaSpec",
     "GatedLoRA",
     "GatedLoRAParameters",
@@ -2597,4 +2074,6 @@ __all__ = [
     "compute_gate",
     "compute_linear_probe",
     "compute_linear_probe_score",
+    "find_gate_controller",
+    "warn_static_gated_export",
 ]

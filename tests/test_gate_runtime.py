@@ -1,0 +1,666 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026  Heathen contributors
+
+"""CPU regressions for shared writers, independent KV streams and decode sensors."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from contextvars import Context
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
+
+import torch
+from torch import Tensor, nn
+from transformers import Qwen3Config, Qwen3ForCausalLM, StoppingCriteriaList
+
+from heathen.gate_math import compose_gated_deltas
+from heathen.gate_runtime import GateStack
+from heathen.modifiers.gated_lora import ConditionalGateController, GatedDeltaSpec
+
+
+class _Block(nn.Module):
+    def __init__(self, bias: float | None = None):
+        super().__init__()
+        self.proj = nn.Linear(1, 1, bias=bias is not None)
+        with torch.no_grad():
+            self.proj.weight.fill_(1)
+            if self.proj.bias is not None and bias is not None:
+                self.proj.bias.fill_(bias)
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        return self.proj(input=hidden_states)
+
+
+class _Decoder(nn.Module):
+    """IDs 1..5 have positive evidence. ID 6 gives negative evidence."""
+
+    def __init__(self, depth: int = 1, bias: float | None = None):
+        super().__init__()
+        self.layers = nn.ModuleList(_Block(bias) for _ in range(depth))
+
+    def forward(
+        self, input_ids: Tensor, *, fail: bool = False, **kwargs: Any
+    ) -> Tensor:
+        hidden = (
+            input_ids
+            if input_ids.ndim == 3
+            else torch.where(input_ids == 6, -1.0, 1.0).unsqueeze(-1)
+        )
+        for block in self.layers:
+            hidden = block(hidden)
+        if fail:
+            raise RuntimeError("model failed after sensor")
+        return hidden
+
+
+def _gate(
+    scale: float = 1,
+    delta: float = 1,
+    *,
+    writer: int = 0,
+    **options: Any,
+) -> ConditionalGateController:
+    module = f"layers.{writer}.proj"
+    spec = GatedDeltaSpec(
+        module, writer, torch.ones(1, 1), torch.ones(1, 1), delta, torch.tensor([scale])
+    )
+    conditions = {writer: torch.ones(1)}
+    if "sensor_layer" in options:
+        conditions[options["sensor_layer"]] = torch.ones(1)
+    return ConditionalGateController(
+        conditions,
+        threshold=0.5,
+        deadzone=0.25,
+        temperature=0.001,
+        deltas={module: spec},
+        **options,
+    )
+
+
+def _stream(**kwargs: Any) -> ConditionalGateController:
+    return _gate(token_mode="streaming", gate_mode="sensor", **kwargs)
+
+
+def _assert_bytes(a: Tensor, b: Tensor) -> None:
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert torch.isfinite(a).all() and torch.isfinite(b).all()
+    assert torch.equal(
+        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+    )
+
+
+def _hooks(model: nn.Module) -> int:
+    return sum(
+        len(m._forward_hooks) + len(m._forward_pre_hooks) for m in model.modules()
+    )
+
+
+class CompositionTests(unittest.TestCase):
+    def test_reverse_order_is_twelve_and_one_physical_writer(self) -> None:
+        model = _Decoder()
+        controllers = {"a": _gate(2, 1), "b": _gate(3, 2)}
+        x = torch.ones(1, 1, 1)
+        for name, result in (("a", 4), ("b", 9)):
+            with controllers[name].attach(model):
+                self.assertEqual(model(x).item(), result)
+        for order in (controllers, dict(reversed(controllers.items()))):
+            stack = GateStack(order)
+            self.assertEqual(stack.gate_names, ("a", "b"))
+            self.assertRegex(stack.fingerprint, r"^[0-9a-f]{16}$")
+            self.assertEqual(stack.fingerprint, GateStack(controllers).fingerprint)
+            with stack.attach(model), stack.request("cofire") as run:
+                self.assertEqual(_hooks(model), 5)
+                self.assertEqual(model(x).item(), 12)
+                self.assertEqual(run.summary().fired_gates, ("a", "b"))
+                self.assertEqual(run.summary().gate_count, 2)
+                self.assertEqual(run.summary().max_gate, 1)
+            self.assertEqual(_hooks(model), 0)
+            self.assertFalse(hasattr(model, "_heathen_gate_controller"))
+            self.assertEqual(run.summary().active_steps, {"a": 1, "b": 1})
+
+    def test_fractional_dense_dynamic_oracle_bias_and_disabled_gate(self) -> None:
+        model = _Decoder(bias=0.125)
+        x = torch.tensor([[[1.0], [-1.0]], [[2.0], [3.0]]])
+        base = model(x)
+        for reverse in (False, True):
+            gates = {"a": _gate(2, 1), "b": _gate(3, 2), "off": _gate(12, 100)}
+            if reverse:
+                gates = dict(reversed(gates.items()))
+            stack = GateStack(gates, weights={"a": 0.5, "b": 0, "off": 0})
+            with stack.attach(model), stack.request() as run:
+                self.assertEqual(model(x)[0, 0].item() - 0.125, 2.25)
+                stack.set_weight("b", 0.25)
+                actual = model(x)
+                expected = base.clone()
+                for weight, scale, d in ((0.5, 2, 1), (0.25, 3, 2)):
+                    g = (x > 0) * weight
+                    single = 0.125 + (1 + g * (scale - 1)) * (base - 0.125 + g * d * x)
+                    expected += single - base
+                _assert_bytes(actual, expected)
+                self.assertEqual(
+                    run.summary().per_gate_max, {"a": 0.5, "b": 0.25, "off": 0.0}
+                )
+                self.assertEqual(
+                    run.summary().first_fire_step, {"a": 0, "b": 1, "off": None}
+                )
+                self.assertEqual(run.summary().active_steps, {"a": 2, "b": 1, "off": 0})
+
+    def test_vector_scales_independent_probes_and_zero_total_scale(self) -> None:
+        model = _Decoder()
+        linear = nn.Linear(2, 2)
+        cast(_Block, model.layers[0]).proj = linear
+        with torch.no_grad():
+            linear.weight.copy_(torch.tensor([[2.0, -0.5], [0.25, 1.0]]))
+            assert linear.bias is not None
+            linear.bias.copy_(torch.tensor([0.75, -0.5]))
+        x = torch.tensor([[[1.0, 1.0], [1.0, -1.0]], [[-1.0, 1.0], [-1.0, -1.0]]])
+        base = model(x)
+        expected = base.clone()
+        controllers = {}
+        name = "layers.0.proj"
+        for idx, dial in enumerate((0.5, 0.75)):
+            a = torch.tensor([[2.0, -1.0]]) + idx
+            b = torch.tensor([[1.0], [0.5]]) - idx
+            scale = torch.tensor([0.5 if idx == 0 else 0.0, 1.25 + idx])
+            spec = GatedDeltaSpec(name, 0, a, b, 0.5, scale)
+            controllers[str(idx)] = ConditionalGateController(
+                {0: torch.eye(2)[idx]},
+                temperature=0.001,
+                deltas={name: spec},
+            )
+            # Dense independent changes. At [0,0,0] the two scale changes
+            # sum to -1, so a divide-by-total implementation would fail.
+            g = (x[..., idx : idx + 1] > 0) * dial
+            delta = 0.5 * (x @ (b @ a).T)
+            single = linear.bias + (1 + g * (scale - 1)) * (
+                base - linear.bias + g * delta
+            )
+            expected += single - base
+        with (
+            GateStack(controllers, weights={"0": 0.5, "1": 0.75}).attach(
+                model
+            ) as stack,
+            stack.request(),
+        ):
+            _assert_bytes(model(x), expected)
+
+    def test_mixed_inactive_bytes_signed_zero_and_inactive_overflow(self) -> None:
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            original = torch.tensor([[-0.0, 0.0], [1.0, 3.0]], dtype=dtype)
+            g = torch.tensor([[0.0], [1.0]])
+            off = torch.zeros_like(g)
+            overflow = torch.full_like(original, torch.inf)
+            self.assertIs(
+                compose_gated_deltas(original, None, [(off, overflow, None)]), original
+            )
+            actual = compose_gated_deltas(
+                original,
+                None,
+                [
+                    (g, torch.ones_like(original), None),
+                    (off, overflow, None),
+                    (g, torch.zeros_like(original), torch.ones(2)),
+                ],
+            )
+            _assert_bytes(actual[:1], original[:1])
+            _assert_bytes(actual[1:], original[1:] + 1)
+
+    def test_plan_snapshots_immutable_and_no_host_telemetry_in_hooks(self) -> None:
+        model = _Decoder()
+        gate = _gate(2)
+        stack = GateStack({"solo": gate})
+        with stack.attach(model), stack.request() as run:
+            gate.condition_vectors[0].zero_()
+            assert gate.deltas
+            gate.deltas["layers.0.proj"].lora_a.zero_()
+            with patch.object(Tensor, "cpu", side_effect=AssertionError("host copy")):
+                actual = model(torch.ones(1, 1, 1))
+            self.assertEqual(actual.item(), 4)
+            self.assertEqual(gate.last_gates, {})
+            self.assertEqual(run.summary().fired_gates, ("solo",))
+
+    def test_bad_target_sensor_and_registration_rollback(self) -> None:
+        model = _Decoder(2)
+        for invalid, reason in (
+            (_gate(writer=2), "out of range"),
+            (_gate(writer=1, gate_mode="sensor"), "earliest"),
+        ):
+            with self.assertRaisesRegex(ValueError, reason):
+                GateStack({"a": _gate(), "b": invalid}).attach(model)
+            self.assertEqual(_hooks(model), 0)
+        stack = GateStack({"a": _gate()})
+        with (
+            patch.object(
+                model.layers[0].proj,
+                "register_forward_hook",
+                side_effect=RuntimeError("boom"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            stack.attach(model)
+        self.assertEqual(_hooks(model), 0)
+        with stack.attach(model):
+            with self.assertRaisesRegex(ValueError, "already"):
+                GateStack({"b": _gate()}).attach(model)
+        for weight in (float("inf"), float("nan"), -1.0):
+            with self.assertRaises(ValueError):
+                stack.set_weight("a", weight)
+        with self.assertRaises(KeyError):
+            stack.set_weight("missing", 1.0)
+
+    def test_load_parent_direct_duplicate_and_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            direct = _gate().save(root / "alpha" / "gate_controller")
+            stream = _stream(release_low_hits=4, metadata={"trait_id": "reason"})
+            v3 = stream.save(root / "beta")
+            loaded = ConditionalGateController.load(v3)
+            self.assertEqual(loaded.streaming_policy, stream.streaming_policy)
+            self.assertEqual(loaded.metadata, stream.metadata)
+            self.assertEqual(
+                GateStack.load([direct.parent, v3]).gate_names, ("alpha", "reason")
+            )
+            self.assertEqual(
+                GateStack.load([direct]).fingerprint,
+                GateStack.load([direct.parent]).fingerprint,
+            )
+            stack = GateStack.load({"renamed": direct}, weights={"renamed": 0.5})
+            model = _Decoder()
+            with stack.attach(model), stack.request():
+                self.assertEqual(model(torch.ones(1, 1, 1)).item(), 1.5)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                GateStack.load([direct, direct.parent])
+            cfg = v3 / "gate_config.json"
+            self.assertEqual(json.loads(cfg.read_text())["version"], "3")
+            (v3 / "gate_tensors.safetensors").write_bytes(b"torn")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                GateStack.load([v3])
+            cfg.write_text('{"version":"1","version":"2"}')
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                GateStack.load([v3])
+
+    def test_loader_rejects_late_sensor_and_invalid_tensor_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            early = _gate().save(root / "early")
+            late = _gate(writer=1, gate_mode="sensor").save(root / "late")
+            with self.assertRaisesRegex(ValueError, "earliest"):
+                GateStack.load([early, late])
+            cfg = early / "gate_config.json"
+            original = json.loads(cfg.read_text())
+            delta = original["deltas"][0]
+            for bad in (
+                {"threshold": True},
+                {"deltas": [delta, {**delta, "module_name": "other"}]},
+                {"deltas": [{**delta, "layer_index": 0.5}]},
+                {"layers": {"00": original["layers"]["0"]}},
+            ):
+                cfg.write_text(json.dumps({**original, **bad}))
+                with self.assertRaises(ValueError):
+                    GateStack.load([early])
+            from safetensors.torch import load_file, save_file
+
+            cfg.write_text(json.dumps(original))
+            tensors = early / "gate_tensors.safetensors"
+            save_file({**load_file(tensors), "unused": torch.ones(1)}, tensors)
+            with self.assertRaisesRegex(ValueError, "Unexpected tensors"):
+                GateStack.load([early])
+
+
+class CachedQwenTests(unittest.TestCase):
+    def setUp(self) -> None:
+        torch.manual_seed(7)
+        config = Qwen3Config(
+            vocab_size=48,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            max_position_embeddings=64,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=None,
+        )
+        config._attn_implementation = "eager"
+        self.model = Qwen3ForCausalLM(config).eval()
+        self.a = torch.tensor([[1, 8, 9]])
+        self.b = torch.tensor([[1, 8, 7]])
+        self.next_id = torch.tensor([[36]])
+
+    def _stack(self, mode: str) -> GateStack:
+        name = "model.layers.0.self_attn.o_proj"
+        spec = GatedDeltaSpec(name, 0, torch.ones(1, 16), torch.arange(16)[:, None])
+        vector = cast(Tensor, self.model.get_input_embeddings().weight)[9]
+        gate = ConditionalGateController(
+            {0: vector},
+            threshold=0.999,
+            deadzone=0.994,
+            temperature=0.01,
+            token_mode=cast(Any, mode),
+            gate_mode="sensor" if mode == "streaming" else "sticky_max",
+            deltas={name: spec},
+        )
+        return GateStack({"edit": gate})
+
+    @torch.inference_mode()
+    def test_interleaved_prefills_reuse_only_their_own_latches_and_kv(self) -> None:
+        model = self.model
+        stack = self._stack("last_prompt_token")
+
+        def consume(past: Any) -> Tensor:
+            return model(
+                input_ids=self.next_id, past_key_values=past, use_cache=True
+            ).logits
+
+        def other_request() -> None:
+            with stack.request("B") as b:
+                model(input_ids=self.b, use_cache=True)
+                self.assertEqual(b.summary().fired_gates, ())
+
+        with stack.attach(model):
+            with stack.request("isolated"):
+                reference = consume(
+                    model(input_ids=self.a, use_cache=True).past_key_values
+                )
+            with stack.request("A") as a:
+                own_kv = model(input_ids=self.a, use_cache=True).past_key_values
+                with (
+                    self.assertRaisesRegex(RuntimeError, "Nested"),
+                    stack.request("nested"),
+                ):
+                    pass
+                Context().run(other_request)
+                _assert_bytes(consume(own_kv), reference)
+            self.assertEqual(a.request_id, "A")
+            self.assertEqual(a.summary().active_steps, {"edit": 2})
+            self.assertAlmostEqual(a.summary().max_gate, 0.5249774, places=4)
+            # Force only the decode gate off, preserving A's edited prefill KV.
+            with stack.request("negative-control"):
+                past = model(input_ids=self.a, use_cache=True).past_key_values
+                stack.set_weight("edit", 0)
+                self.assertGreater((consume(past) - reference).abs().max().item(), 0.1)
+                stack.set_weight("edit", 1)
+            with stack.request("cold") as cold:
+                cold_result = consume(
+                    model(input_ids=self.b, use_cache=True).past_key_values
+                )
+                self.assertFalse(torch.equal(cold_result, reference))
+                self.assertEqual(cold.summary().active_steps, {"edit": 0})
+
+    @torch.inference_mode()
+    def test_prompt_teacher_forcing_and_old_kv_are_not_decode_replay(self) -> None:
+        model = self.model
+        stock = model(input_ids=self.a, use_cache=True)
+        unedited = model(
+            input_ids=self.next_id,
+            past_key_values=stock.past_key_values,
+            use_cache=True,
+        )
+        with self._stack("per_token").attach(model) as stack, stack.request() as run:
+            past = model(input_ids=self.a, use_cache=True).past_key_values
+            replay = model(input_ids=self.next_id, past_key_values=past, use_cache=True)
+            self.assertEqual(run.summary().active_steps["edit"], 1)
+            # Even with a zero current gate, downstream KV retains the prefill edit.
+            self.assertGreater(
+                (unedited.logits - replay.logits).abs().max().item(), 1e-4
+            )
+        with self._stack("last_prompt_token").attach(model) as stack:
+            with stack.request():
+                cached = model(input_ids=self.a, use_cache=True).logits[:, -1]
+            with stack.request() as forced:
+                full = model(
+                    input_ids=torch.cat([self.a, self.next_id], dim=1), use_cache=False
+                )
+                self.assertEqual(forced.summary().fired_gates, ())
+                self.assertGreater(
+                    (cached - full.logits[:, -2]).abs().max().item(), 0.1
+                )
+
+    @torch.inference_mode()
+    def test_greedy_mixed_batch_every_inactive_raw_logit_matches_stock(self) -> None:
+        model = cast(Any, self.model)
+        ids = torch.tensor([[0, 1, 7], [1, 8, 9]])
+        kwargs = {
+            "input_ids": ids,
+            "attention_mask": ids.ne(0).long(),
+            "max_new_tokens": 4,
+            "use_cache": True,
+            "do_sample": False,
+            "return_dict_in_generate": True,
+            "output_logits": True,
+        }
+        stock = model.generate(**kwargs)
+        for mode, count in (
+            ("last_prompt_token", 4),
+            ("per_token", 1),
+            ("streaming", 0),
+        ):
+            stack = self._stack(mode)
+            with stack.attach(model), stack.request(prompt_lengths=[2, 3]) as run:
+                stop = stack.make_stopping_criteria(run, [])
+                result = model.generate(
+                    **kwargs, stopping_criteria=StoppingCriteriaList([stop])
+                )
+            self.assertEqual(len(result.logits), 4)
+            for raw, actual in zip(stock.logits, result.logits, strict=True):
+                _assert_bytes(raw[0], actual[0])
+                if mode == "streaming":
+                    _assert_bytes(raw, actual)
+            if count:
+                self.assertFalse(torch.equal(stock.logits[0][1], result.logits[0][1]))
+            self.assertEqual(run.summary().active_steps["edit"], count)
+
+
+class StreamingTests(unittest.TestCase):
+    def test_split_open_nested_close_and_template_prefill(self) -> None:
+        model = _Decoder(depth=2)
+        stack = GateStack(
+            {"late": _stream(phase_mode="inside_think", sensor_layer=0, writer=1)}
+        )
+        with stack.attach(model):
+            with self.assertRaisesRegex(RuntimeError, "request"):
+                model(torch.tensor([[1]]))
+            with self.assertRaisesRegex(ValueError, "phase_open_ids"), stack.request():
+                pass
+            with stack.request(phase_open_ids=[2, 3], phase_close_ids=[4, 5]) as run:
+                ids = torch.tensor([[2, 3, 1], [1, 2, 3]])
+                _assert_bytes(model(ids), torch.ones(2, 3, 1))
+                # Historical opener is ignored in row 0. Row 1 ends at a template opener.
+                steps = [
+                    (1, [1, 1]),
+                    (1, [1, 2]),
+                    (2, [1, 2]),
+                    (3, [1, 2]),
+                    (1, [2, 2]),
+                    (4, [2, 2]),
+                    (5, [1, 2]),
+                    (4, [1, 2]),
+                    (5, [1, 1]),
+                    (1, [1, 1]),
+                    (2, [1, 1]),
+                    (3, [1, 1]),
+                    (1, [2, 2]),
+                ]
+                for i, (token, expected) in enumerate(steps, start=1):
+                    actual = model(torch.full((2, 1), token), cache_position=[i + 2])
+                    self.assertEqual(
+                        actual.flatten().tolist(), expected, f"decode step {i}"
+                    )
+            self.assertEqual(run.summary().first_fire_step, {"late": 2})
+            self.assertEqual(run.summary().active_steps, {"late": 8})
+            self.assertIsNone(run._scratch)
+            self.assertEqual(
+                json.loads(json.dumps(run.summary().to_dict()))["fired_gates"], ["late"]
+            )
+
+    def test_saved_thought_markers_and_prompt_cartridge_share_one_sensor_block(
+        self,
+    ) -> None:
+        gate = _stream(
+            phase_mode="inside_think",
+            metadata={"phase_open_ids": [2], "phase_close_ids": [3]},
+        )
+        model = _Decoder()
+        with tempfile.TemporaryDirectory() as tmp:
+            late = gate.save(Path(tmp) / "late")
+            prompt = _gate(token_mode="last_prompt_token", gate_mode="sticky_max").save(
+                Path(tmp) / "prompt"
+            )
+            stack = GateStack.load([prompt, late])
+            with stack.attach(model), stack.request() as run:
+                self.assertEqual(_hooks(model), 5)
+                self.assertEqual(model(torch.tensor([[2]])).item(), 2)
+                self.assertEqual(
+                    model(torch.tensor([[1]]), cache_position=[1]).item(), 2
+                )
+                self.assertEqual(
+                    model(torch.tensor([[1]]), cache_position=[2]).item(), 3
+                )
+                self.assertEqual(
+                    model(torch.tensor([[3]]), cache_position=[3]).item(), 2
+                )
+                self.assertEqual(
+                    run.summary().first_fire_step, {"late": 2, "prompt": 0}
+                )
+                self.assertEqual(run.summary().active_steps, {"late": 1, "prompt": 4})
+
+    def test_ema_release_after_four_consecutive_lows_and_new_turn(self) -> None:
+        model = _Decoder()
+        high, low = torch.tensor([[1]]), torch.tensor([[6]])
+        for release in (4, None):
+            stack = GateStack({"late": _stream(release_low_hits=release)})
+            with stack.attach(model):
+                with stack.request() as run:
+                    self.assertEqual(model(high).item(), 1)
+                    self.assertEqual(model(high, cache_position=[1]).item(), 1)
+                    self.assertEqual(model(high, cache_position=[2]).item(), 2)
+                    # EMA from +1 is .5, .125, -.15625, -.367..., -.525...
+                    # Only the last four are at/below the .25 deadzone.
+                    outputs = [
+                        model(low, cache_position=[step]).item() for step in range(3, 8)
+                    ]
+                    self.assertEqual(outputs[:4], [-2.0] * 4)
+                    self.assertEqual(outputs[-1], -1 if release else -2)
+                    self.assertEqual(
+                        model(high, cache_position=[8]).item(), 1 if release else 2
+                    )
+                    self.assertEqual(model(high, cache_position=[9]).item(), 2)
+                    self.assertEqual(run.summary().first_fire_step["late"], 2)
+                with stack.request() as fresh:
+                    self.assertEqual(model(high).item(), 1)
+                    self.assertEqual(model(high, cache_position=[1]).item(), 1)
+                    self.assertEqual(fresh.summary().fired_gates, ())
+
+    def test_signed_probe_ema_reset_and_hold_max_amplitude(self) -> None:
+        model = _Decoder()
+        name = "layers.0.proj"
+        gate = ConditionalGateController(
+            {0: torch.ones(1)},
+            threshold=0.4,
+            temperature=0.1,
+            deadzone=0.2,
+            gate_mode="sensor",
+            token_mode="streaming",
+            gate_scorer="linear_probe",
+            deltas={name: GatedDeltaSpec(name, 0, torch.ones(1, 1), torch.ones(1, 1))},
+        )
+        with gate.attach(model), gate.request() as run:
+            model(torch.tensor([[1, 1]]))
+            # tanh(1) * (1, .5, .625, .71875, .7890625, .341796875)
+            # The second score breaks the streak. The sixth cannot reduce the latch.
+            outputs = [
+                model(torch.tensor([[token]]), cache_position=[i]).abs().item()
+                for i, token in enumerate((1, 6, 1, 1, 1, 6), start=2)
+            ]
+            self.assertEqual(outputs[:3], [1, 1, 1])
+            peak = torch.sigmoid(
+                (torch.tanh(torch.tensor(1.0)) * 0.7890625 - 0.4) / 0.1
+            )
+            self.assertGreater(outputs[4], outputs[3])
+            self.assertAlmostEqual(outputs[4], 1 + peak.item(), places=6)
+            self.assertEqual(outputs[5], outputs[4])
+            self.assertEqual(run.summary().first_fire_step["default"], 4)
+
+    def test_per_row_eos_pad_cancel_and_error_cleanup(self) -> None:
+        model = _Decoder()
+        stack = GateStack({"late": _stream()})
+        ids = torch.tensor([[1], [1]])
+        event = threading.Event()
+        with stack.attach(model):
+            with stack.request("cancel") as run:
+                stop = stack.make_stopping_criteria(run, {0, 7}, cancel_event=event)
+                model(ids)
+                self.assertEqual(stop(ids, None).tolist(), [False, False])
+                model(ids, cache_position=[1])
+                self.assertEqual(
+                    stop(torch.tensor([[7], [1]]), None).tolist(), [True, False]
+                )
+                # The first row is finished, even when PAD and EOS coincide.
+                actual = model(torch.tensor([[0], [1]]), cache_position=[2])
+                self.assertEqual(actual.flatten().tolist(), [1, 2])
+                self.assertEqual(stop(ids, None).tolist(), [True, False])
+                event.set()
+                self.assertEqual(stop(ids, None).tolist(), [True, True])
+                self.assertEqual(
+                    model(ids, cache_position=[3]).flatten().tolist(), [1, 1]
+                )
+            self.assertIsNone(run._scratch)
+            with self.assertRaisesRegex(RuntimeError, "active"):
+                stop(ids, None)
+            self.assertEqual(run.summary().active_steps["late"], 1)
+            with (
+                self.assertRaisesRegex(RuntimeError, "model failed"),
+                stack.request("error") as failed,
+            ):
+                model(ids)
+                model(ids, cache_position=[1])
+                model(ids, cache_position=[2], fail=True)
+            self.assertIsNone(failed._scratch)
+            self.assertFalse(failed.summary().fired_gates)
+            with stack.request("retry") as retry:
+                model(ids)
+                model(ids, cache_position=[1])
+                self.assertFalse(retry.summary().fired_gates)
+            self.assertEqual(_hooks(model), 5)
+        self.assertEqual(_hooks(model), 0)
+
+    def test_reject_unsupported_streams_and_reset_after_pre_hook_error(self) -> None:
+        model = _Decoder()
+        ids = torch.tensor([[1, 2]])
+        with GateStack({"late": _stream()}).attach(model) as stack:
+            for kwargs in (
+                {"cache_position": [3]},
+                {"use_cache": False},
+                {"num_beams": 2},
+                {"attention_mask": torch.tensor([[1, 0]])},
+                {"attention_mask": torch.tensor([[0, 0]])},
+            ):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaises(ValueError),
+                    stack.request(),
+                ):
+                    model(ids, **kwargs)
+            with (
+                self.assertRaisesRegex(ValueError, "prompt_lengths"),
+                stack.request(prompt_lengths=[1, 2]),
+            ):
+                model(ids)
+            for suffix in (ids, ids.T):
+                with self.assertRaisesRegex(ValueError, "fixed batch"), stack.request():
+                    model(ids)
+                    model(suffix, cache_position=[2])
+            with stack.request() as run:
+                self.assertEqual(model(ids).flatten().tolist(), [1, 1])
+                self.assertFalse(run.summary().fired_gates)
+
+
+if __name__ == "__main__":
+    unittest.main()

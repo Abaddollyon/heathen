@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -22,17 +23,21 @@ from torch import Tensor, nn
 from transformers import BatchEncoding, LlamaConfig, LlamaForCausalLM, PreTrainedModel
 
 from heathen.composite import _DeferredLoraModelProxy
-from heathen.config import InitOnlySettings
+from heathen.config import ExportStrategy, InitOnlySettings
 from heathen.export.gguf_lora import export_peft_to_gguf_lora, read_gguf_lora
 from heathen.model import Model
 from heathen.modifier import Modifier
 from heathen.modifiers.abliteration import WeightDistribution
 from heathen.modifiers.ara import Parameters as ARAParameters
 from heathen.modifiers.gated_lora import (
+    STATIC_WEIGHT_EXPORT_STRATEGIES,
     ConditionalGateController,
     GatedDeltaSpec,
     GatedLoRA,
     GatedLoRAParameters,
+    GateRun,
+    GateStack,
+    GateSummary,
     Settings,
     _compute_layer_projection,
     compute_condition_vectors,
@@ -40,6 +45,8 @@ from heathen.modifiers.gated_lora import (
     compute_gate,
     compute_linear_probe,
     compute_linear_probe_score,
+    find_gate_controller,
+    warn_static_gated_export,
 )
 from heathen.plugin import Context, load_plugin
 from heathen.utils import Prompt
@@ -265,6 +272,73 @@ class _TinyDecoder(nn.Module):
 
     def forward(self, x: Tensor, **kwargs: Any) -> Tensor:
         return self.layers[0](hidden_states=x, **kwargs)
+
+
+class GateExportTests(unittest.TestCase):
+    def test_cyclic_composite_lookup_and_static_export_warning(self) -> None:
+        controller = ConditionalGateController(
+            {0: torch.ones(1)}, row_scales={"proj": torch.ones(1)}
+        )
+        parent = SimpleNamespace(entries=[])
+        parent.entries.append(SimpleNamespace(modifier=parent))
+        self.assertIsNone(find_gate_controller(parent))
+        self.assertFalse(warn_static_gated_export(ExportStrategy.MERGE, parent))
+        parent.entries.append(
+            SimpleNamespace(modifier=SimpleNamespace(controller=controller))
+        )
+        self.assertIs(find_gate_controller(parent), controller)
+        messages: list[str] = []
+        for strategy in ExportStrategy:
+            self.assertEqual(
+                warn_static_gated_export(strategy, parent, messages.append),
+                strategy in STATIC_WEIGHT_EXPORT_STRATEGIES,
+            )
+        self.assertEqual(len(messages), 4)
+        self.assertTrue(
+            all(
+                "always-on" in m and "row scales" in m and "gate_controller" in m
+                for m in messages
+            )
+        )
+        with self.assertWarnsRegex(UserWarning, "always-on"):
+            warn_static_gated_export(ExportStrategy.MERGE, parent)
+
+    def test_streaming_settings_and_public_reexports(self) -> None:
+        from heathen import gate_runtime
+
+        self.assertIs(GateRun, gate_runtime.GateRun)
+        self.assertIs(GateSummary, gate_runtime.GateSummary)
+        self.assertIs(GateStack, gate_runtime.GateStack)
+        settings = Settings(
+            token_mode="streaming", gate_mode="sensor", release_low_hits=4
+        )
+        self.assertEqual(
+            (settings.ema_alpha, settings.trigger_hits, settings.phase_mode),
+            (0.25, 2, "always"),
+        )
+        for mode in ("per_layer", "sticky_max"):
+            with self.assertRaisesRegex(ValueError, "sensor"):
+                ConditionalGateController(
+                    {0: torch.ones(1)},
+                    token_mode="streaming",
+                    gate_mode=cast(Any, mode),
+                )
+            with self.assertRaisesRegex(ValueError, "sensor"):
+                Settings(token_mode="streaming", gate_mode=cast(Any, mode))
+        for bad in (
+            {"trigger_hits": 0},
+            {"ema_alpha": 1.1},
+            {"ema_alpha": float("nan")},
+            {"release_low_hits": False},
+            {"phase_mode": "other"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ConditionalGateController(
+                    {0: torch.ones(1)},
+                    token_mode="streaming",
+                    gate_mode="sensor",
+                    **cast(Any, bad),
+                )
 
 
 class GateHookTests(unittest.TestCase):
